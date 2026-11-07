@@ -1,0 +1,197 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { request } from '@/lib/api'
+import type { Release, Service } from '@/lib/types'
+import PublishDialog from '@/components/PublishDialog.vue'
+import { useAuthStore } from '@/stores/auth'
+
+const router = useRouter()
+const auth = useAuthStore()
+const queryClient = useQueryClient()
+
+const { data, isLoading, isFetching, refetch } = useQuery({
+  queryKey: ['services'],
+  queryFn: () => request<{ items: Service[] }>('/api/services'),
+})
+
+// ── 参数化发布 ──────────────────────────────────────────────
+// 点服务的「发布」直接打开参数化弹窗：K8s 选命名空间 + 服务名称，
+// 虚拟机选版本，其余沿用上一次发布。
+const quickVisible = ref(false)
+const quickService = ref<Service | null>(null)
+const quickEnv = ref('')
+
+function openQuick(svc: Service) {
+  quickService.value = svc
+  quickEnv.value = svc.targets[0]?.env ?? 'prod'
+  quickVisible.value = true
+}
+
+function onQuickDeployed(release: Release) {
+  void queryClient.invalidateQueries({ queryKey: ['releases'] })
+  void router.push({ name: 'release-detail', params: { id: release.id } })
+}
+
+const ARTIFACT_LABEL: Record<string, string> = { image: '镜像', jar: 'JAR 包', war: 'WAR 包' }
+function artifactLabel(t: string) {
+  return ARTIFACT_LABEL[t] ?? t
+}
+</script>
+
+<template>
+  <div class="page">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">服务目录</h1>
+        <p class="page-desc">平台里可发布的服务及其在各环境的 Ansible 目标组；已发布过的服务支持一键复用配置</p>
+      </div>
+      <div class="page-actions">
+        <el-button :loading="isFetching" @click="refetch()">
+          <el-icon><Refresh /></el-icon>
+        </el-button>
+      </div>
+    </div>
+
+    <div v-loading="isLoading" class="cards">
+      <div v-for="svc in data?.items ?? []" :key="svc.id" class="card panel">
+        <div class="card-head">
+          <div>
+            <div class="card-title">{{ svc.name }}</div>
+            <div class="card-key mono">{{ svc.key }}</div>
+          </div>
+          <div class="card-tags">
+            <el-tag size="small" effect="plain">{{ svc.runtime }}</el-tag>
+            <el-tag size="small" :type="svc.artifactType === 'image' ? 'info' : 'warning'" effect="plain">
+              {{ artifactLabel(svc.artifactType) }}
+            </el-tag>
+          </div>
+        </div>
+
+        <div class="card-meta">
+          <div class="meta-row"><span class="meta-label">负责人</span><span>{{ svc.owner }}</span></div>
+          <div class="meta-row"><span class="meta-label">Jenkins</span><span class="mono tiny">{{ svc.jenkinsJob }}</span></div>
+          <div class="meta-row"><span class="meta-label">部署方式</span><span>{{ svc.deployMode }}</span></div>
+        </div>
+
+        <div class="targets">
+          <div class="targets-title tiny muted">环境目标</div>
+          <div v-for="target in svc.targets" :key="target.env" class="target">
+            <el-tag size="small" :type="target.env === 'prod' ? 'danger' : target.env === 'staging' ? 'warning' : 'info'" effect="light">
+              {{ target.env }}
+            </el-tag>
+            <span class="mono tiny">{{ target.ansibleGroup }}-{{ target.env }}</span>
+            <span class="tiny muted">:{{ target.port }} × {{ target.replicas }}</span>
+          </div>
+          <div v-if="!svc.targets.length" class="tiny muted">未配置环境目标</div>
+        </div>
+
+        <div class="card-foot">
+          <el-button
+            v-if="auth.canWrite"
+            size="small"
+            type="success"
+            plain
+            @click="openQuick(svc)"
+          >发布</el-button>
+          <el-link type="primary" :underline="false" @click="$router.push({ path: '/releases', query: { service: svc.id } })">
+            查看发布记录 →
+          </el-link>
+        </div>
+      </div>
+
+      <div v-if="!isLoading && !(data?.items ?? []).length" class="empty panel">暂无服务</div>
+    </div>
+
+    <PublishDialog
+      v-model="quickVisible"
+      :service-id="quickService?.id"
+      :env="quickEnv"
+      @deployed="onQuickDeployed"
+    />
+  </div>
+</template>
+
+<style scoped>
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+.card {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.card-title {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.card-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.card-key {
+  color: var(--ink-3);
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.card-meta {
+  display: grid;
+  gap: 6px;
+}
+
+.meta-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.meta-label {
+  color: var(--ink-3);
+}
+
+.targets {
+  border-top: 1px dashed var(--line);
+  padding-top: 12px;
+  display: grid;
+  gap: 7px;
+}
+
+.targets-title {
+  margin-bottom: 2px;
+}
+
+.target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-foot {
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+</style>

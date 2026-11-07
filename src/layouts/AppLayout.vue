@@ -1,0 +1,435 @@
+<script setup lang="ts">
+import { computed, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useQuery } from '@tanstack/vue-query'
+import { ElMessage } from 'element-plus'
+import { useAuthStore } from '@/stores/auth'
+import { request } from '@/lib/api'
+import type { ApprovalList } from '@/lib/types'
+
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const collapsed = ref(false)
+
+const title = computed(() => (route.meta.title as string | undefined) ?? 'devops运维平台')
+
+// 待办角标：只有审批人和管理员需要看，viewer/operator 不发这个请求。
+const { data: approvals } = useQuery({
+  queryKey: ['approvals', 'pending-badge'],
+  queryFn: () => request<ApprovalList>('/api/approvals?status=pending'),
+  enabled: computed(() => auth.canApprove),
+  refetchInterval: 30_000,
+})
+
+const pendingCount = computed(() => approvals.value?.pendingCount ?? 0)
+
+const roleLabel: Record<string, string> = {
+  admin: '管理员',
+  operator: '运维',
+  approver: '审批人',
+  viewer: '只读',
+}
+
+const passwordVisible = ref(false)
+const pwSaving = ref(false)
+const pwForm = reactive({ oldPassword: '', newPassword: '', confirm: '' })
+
+async function handleCommand(command: string) {
+  if (command === 'logout') {
+    await auth.logout()
+    ElMessage.success('已退出登录')
+    router.push({ name: 'login' })
+    return
+  }
+  if (command === 'password') {
+    Object.assign(pwForm, { oldPassword: '', newPassword: '', confirm: '' })
+    passwordVisible.value = true
+  }
+}
+
+/** 改密后服务端会撤销全部会话（含当前），因此这里主动退出并回到登录页。 */
+async function submitPassword() {
+  if (!pwForm.oldPassword) { ElMessage.warning('请输入原密码'); return }
+  if (pwForm.newPassword.length < 8) { ElMessage.warning('新密码至少 8 个字符'); return }
+  if (pwForm.newPassword !== pwForm.confirm) { ElMessage.warning('两次输入的新密码不一致'); return }
+  pwSaving.value = true
+  try {
+    await request('/api/auth/password', {
+      method: 'POST',
+      body: { oldPassword: pwForm.oldPassword, newPassword: pwForm.newPassword },
+    })
+    passwordVisible.value = false
+    ElMessage.success('密码已修改，请重新登录')
+    await auth.logout()
+    router.push({ name: 'login' })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '修改失败')
+  } finally {
+    pwSaving.value = false
+  }
+}
+</script>
+
+<template>
+  <el-container class="shell">
+    <el-aside :width="collapsed ? '64px' : '212px'" class="side">
+      <div class="brand" :class="{ compact: collapsed }">
+        <div class="logo">OP</div>
+        <div v-if="!collapsed" class="brand-text">
+          <div class="brand-name">devops运维平台</div>
+          <div class="brand-sub">发布 · 监控 · K8s · AIOps</div>
+        </div>
+      </div>
+
+      <el-menu
+        :default-active="route.path"
+        :collapse="collapsed"
+        :collapse-transition="false"
+        background-color="transparent"
+        text-color="#a9b6c9"
+        active-text-color="#ffffff"
+        router
+        class="nav"
+      >
+        <el-menu-item index="/">
+          <el-icon><Odometer /></el-icon>
+          <template #title>运行总览</template>
+        </el-menu-item>
+
+        <el-menu-item-group title="基础设施">
+          <el-menu-item index="/hosts">
+            <el-icon><Monitor /></el-icon>
+            <template #title>主机管理</template>
+          </el-menu-item>
+          <el-menu-item index="/k8s">
+            <el-icon><Connection /></el-icon>
+            <template #title>K8s 集群</template>
+          </el-menu-item>
+          <el-menu-item index="/monitor">
+            <el-icon><DataLine /></el-icon>
+            <template #title>监控大屏</template>
+          </el-menu-item>
+          <el-menu-item index="/monitor-config">
+            <el-icon><TrendCharts /></el-icon>
+            <template #title>自定义监控</template>
+          </el-menu-item>
+        </el-menu-item-group>
+
+        <el-menu-item-group title="服务发布">
+          <el-menu-item index="/services">
+            <el-icon><Grid /></el-icon>
+            <template #title>服务目录</template>
+          </el-menu-item>
+          <el-menu-item index="/releases">
+            <el-icon><Promotion /></el-icon>
+            <template #title>服务发布</template>
+          </el-menu-item>
+          <el-menu-item index="/approvals">
+            <el-icon><Stamp /></el-icon>
+            <template #title>
+              <span class="nav-row">
+                <span>审批中心</span>
+                <el-badge v-if="pendingCount > 0" :value="pendingCount" type="danger" class="nav-badge" />
+              </span>
+            </template>
+          </el-menu-item>
+          <el-menu-item index="/configs">
+            <el-icon><Document /></el-icon>
+            <template #title>配置管理</template>
+          </el-menu-item>
+          <el-menu-item index="/integrations">
+            <el-icon><Link /></el-icon>
+            <template #title>Jenkins / GitLab</template>
+          </el-menu-item>
+          <el-menu-item index="/registries">
+            <el-icon><Box /></el-icon>
+            <template #title>镜像仓库</template>
+          </el-menu-item>
+        </el-menu-item-group>
+
+        <el-menu-item-group title="智能运维">
+          <el-menu-item index="/aiops">
+            <el-icon><MagicStick /></el-icon>
+            <template #title>AIOps 智能运维</template>
+          </el-menu-item>
+        </el-menu-item-group>
+
+        <el-menu-item-group v-if="auth.isAdmin" title="系统管理">
+          <el-menu-item index="/users">
+            <el-icon><UserFilled /></el-icon>
+            <template #title>用户与权限</template>
+          </el-menu-item>
+          <el-menu-item index="/audit">
+            <el-icon><Tickets /></el-icon>
+            <template #title>操作审计</template>
+          </el-menu-item>
+        </el-menu-item-group>
+      </el-menu>
+
+      <div class="side-foot">
+        <el-button text class="collapse-btn" @click="collapsed = !collapsed">
+          <el-icon><component :is="collapsed ? 'Expand' : 'Fold'" /></el-icon>
+        </el-button>
+      </div>
+    </el-aside>
+
+    <el-container>
+      <el-header class="topbar">
+        <div class="topbar-left">
+          <span class="topbar-title">{{ title }}</span>
+        </div>
+
+        <div class="topbar-right">
+          <el-tag v-if="pendingCount > 0" type="danger" effect="light" round size="small" class="pending-tag">
+            {{ pendingCount }} 条待审批
+          </el-tag>
+
+          <el-dropdown trigger="click" @command="handleCommand">
+            <div class="user">
+              <el-avatar :size="28" class="avatar">{{ auth.user?.name?.slice(0, 1) }}</el-avatar>
+              <div class="user-meta">
+                <div class="user-name">{{ auth.user?.name }}</div>
+                <div class="user-role">{{ roleLabel[auth.user?.role ?? 'viewer'] }}</div>
+              </div>
+              <el-icon class="chev"><ArrowDown /></el-icon>
+            </div>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item disabled>{{ auth.user?.email }}</el-dropdown-item>
+                <el-dropdown-item divided command="password">修改我的密码</el-dropdown-item>
+                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </el-header>
+
+      <el-main class="main">
+        <router-view v-slot="{ Component }">
+          <transition name="fade" mode="out-in">
+            <component :is="Component" />
+          </transition>
+        </router-view>
+      </el-main>
+    </el-container>
+  </el-container>
+
+  <el-dialog v-model="passwordVisible" title="修改我的密码" width="420px" append-to-body>
+    <p class="pw-tip">修改成功后当前账号的所有会话都会失效，需要重新登录。</p>
+    <el-form label-width="92px" @submit.prevent="submitPassword">
+      <el-form-item label="原密码">
+        <el-input v-model="pwForm.oldPassword" type="password" show-password autocomplete="current-password" />
+      </el-form-item>
+      <el-form-item label="新密码">
+        <el-input v-model="pwForm.newPassword" type="password" show-password autocomplete="new-password" placeholder="至少 8 个字符" />
+      </el-form-item>
+      <el-form-item label="确认新密码">
+        <el-input v-model="pwForm.confirm" type="password" show-password autocomplete="new-password" />
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="passwordVisible = false">取消</el-button>
+      <el-button type="primary" :loading="pwSaving" @click="submitPassword">确认修改</el-button>
+    </template>
+  </el-dialog>
+</template>
+
+<style scoped>
+.pw-tip {
+  margin: 0 0 16px;
+  color: var(--ink-3, #8a94a6);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.shell {
+  height: 100vh;
+}
+
+.side {
+  background: #0d1626;
+  display: flex;
+  flex-direction: column;
+  transition: width 0.16s ease;
+  overflow: hidden;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 18px 14px;
+}
+
+.brand.compact {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.logo {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #2f6fed, #22b8cf);
+  color: #fff;
+  font-weight: 700;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  letter-spacing: 0.04em;
+}
+
+.brand-name {
+  color: #fff;
+  font-weight: 650;
+  font-size: 14px;
+  letter-spacing: 0.01em;
+}
+
+.brand-sub {
+  color: #64748b;
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.nav {
+  border-right: none;
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.nav::-webkit-scrollbar {
+  width: 4px;
+}
+
+.nav::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+}
+
+.nav :deep(.el-menu-item-group__title) {
+  padding: 12px 18px 4px;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  color: #4d6280;
+  text-transform: uppercase;
+}
+
+.nav :deep(.el-menu-item) {
+  height: 42px;
+  line-height: 42px;
+  margin: 2px 8px;
+  border-radius: 8px;
+}
+
+.nav :deep(.el-menu-item.is-active) {
+  background: rgba(47, 111, 237, 0.22);
+}
+
+.nav :deep(.el-menu-item:hover) {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.nav-badge {
+  margin-left: 8px;
+}
+
+.side-foot {
+  padding: 8px 12px 14px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.collapse-btn {
+  color: #64748b;
+}
+
+.topbar {
+  height: 56px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 22px;
+}
+
+.topbar-title {
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.pending-tag {
+  cursor: default;
+}
+
+.user {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 8px;
+}
+
+.user:hover {
+  background: #f3f5f9;
+}
+
+.avatar {
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.user-meta {
+  line-height: 1.25;
+}
+
+.user-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.user-role {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.chev {
+  color: var(--ink-3);
+}
+
+.main {
+  padding: 0;
+  overflow-y: auto;
+  background: var(--bg);
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.12s ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+</style>

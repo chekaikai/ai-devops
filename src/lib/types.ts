@@ -1,0 +1,528 @@
+/** 与后端 View 结构一一对应的类型。字段名保持与 API 一致，避免中间层再做映射。 */
+
+export type Role = 'viewer' | 'approver' | 'operator' | 'admin'
+
+export interface User {
+  id: string
+  email: string
+  name: string
+  role: Role
+}
+
+export interface LoginResponse {
+  accessToken: string
+  user: User
+}
+
+export interface HostSSH {
+  user: string
+  hasPassword: boolean
+  port: number
+  credentialSource: 'host' | 'global'
+}
+
+export interface HostMetrics {
+  cpuPct: number
+  memPct: number
+  diskPct: number
+  load1: number
+  netInMbps: number
+  netOutMbps: number
+  uptimeHours: number
+  collectedAt: string
+}
+
+export interface Host {
+  id: string
+  name: string
+  ip: string
+  env: 'prod' | 'staging' | 'test'
+  group: string
+  os: string
+  cpuCores: number
+  memMb: number
+  agentVersion: string
+  status: 'online' | 'offline' | 'degraded'
+  ssh: HostSSH
+  metrics?: HostMetrics | null
+  metricsError?: string | null
+  created_at?: string
+  createdAt?: string
+}
+
+export interface HostSummary {
+  total: number
+  online: number
+  offline: number
+  degraded: number
+  cpuPct: number
+  memPct: number
+  diskPct: number
+}
+
+export interface HostOverview {
+  items: Host[]
+  summary: HostSummary
+  metricsMode: string
+  metricsSource: string
+  cached: boolean
+}
+
+export interface HostProbe {
+  reachable: boolean
+  sshPort: { reachable: boolean; port: number; error?: string }
+  latencyMs?: number
+  error?: string
+  hostname?: string
+}
+
+export interface ServiceTarget {
+  env: string
+  ansibleGroup: string
+  port: number
+  replicas: number
+}
+
+export interface Service {
+  id: string
+  key: string
+  name: string
+  owner: string
+  repoUrl: string
+  jenkinsJob: string
+  runtime: string
+  deployMode: string
+  /** 制品类型：image / jar / war */
+  artifactType: string
+  healthCheckUrl: string
+  targets: ServiceTarget[]
+}
+
+export type ReleaseStatus =
+  | 'pending_approval'
+  | 'approved'
+  | 'deploying'
+  | 'success'
+  | 'failed'
+  | 'rejected'
+  | 'cancelled'
+
+export type DeployTargetType = 'k8s' | 'vm'
+
+export interface DeployTarget {
+  type: DeployTargetType
+  clusterId?: string
+  namespace?: string
+  deployment?: string
+  container?: string
+  imageRepo?: string
+  registryId?: string
+  hostIds?: string[]
+  ansibleGroup?: string
+  deployCmd?: string
+  restartCmd?: string
+  healthUrl?: string
+  /** 制品类型：image / jar / war，虚拟机非镜像部署时用 */
+  artifactType?: string
+  /** jar / war 部署时的制品下载地址或文件名 */
+  artifact?: string
+}
+
+export interface K8sOptions {
+  namespaces: { name: string; status: string; age: string }[]
+  deployments: { name: string; namespace: string; image: string; replicas: number }[]
+  defaultNamespace: string
+}
+
+export interface ReleaseStep {
+  id: string
+  seq: number
+  name: string
+  status: 'pending' | 'running' | 'success' | 'failed' | 'skipped'
+  detail: string
+  startedAt: string | null
+  finishedAt: string | null
+}
+
+export interface Release {
+  id: string
+  serviceId: string
+  serviceName: string
+  serviceKey: string
+  jenkinsJob: string
+  env: string
+  version: string
+  branch: string
+  commitSha: string
+  status: ReleaseStatus
+  requestedBy: string
+  requestedByName: string
+  approvedByName: string | null
+  approvedAt: string | null
+  rejectReason: string | null
+  jenkinsBuildNo: number | null
+  failureReason: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  createdAt: string
+  updatedAt: string
+  steps: ReleaseStep[]
+  running: boolean
+  targetType: DeployTargetType
+  target: DeployTarget
+  dryRun: boolean
+  skipBuild: boolean
+  registryId: string
+  redeployFrom: string
+  image: string
+  /** 用户编辑过的 Jenkinsfile；空串表示平台默认生成 */
+  pipeline?: string
+}
+
+export interface ReleaseStats {
+  total: number
+  success: number
+  failed: number
+  running: number
+  pending: number
+  successRate: number
+}
+
+export interface Approval {
+  id: string
+  releaseId: string
+  status: 'pending' | 'approved' | 'rejected'
+  serviceName: string
+  serviceKey: string
+  env: string
+  version: string
+  releaseStatus: string
+  requestedById: string
+  requestedByName: string
+  decidedByName: string | null
+  comment: string
+  decidedAt: string | null
+  createdAt: string
+}
+
+export interface ApprovalList {
+  items: Approval[]
+  pendingCount: number
+}
+
+export interface DeploymentBrief {
+  id: string
+  status: string
+  operatorName: string
+  createdAt: string
+  finishedAt?: string
+  output?: string
+}
+
+export interface ConfigItem {
+  id: string
+  serviceId: string
+  serviceName: string
+  serviceKey: string
+  env: string
+  name: string
+  format: string
+  version: number
+  updatedBy: string
+  updatedAt: string
+  lineCount: number
+  hasSecrets: boolean
+  lastDeployment: DeploymentBrief | null
+}
+
+export interface ConfigDetail extends ConfigItem {
+  content: string
+  deployments: DeploymentBrief[]
+}
+
+export interface AuditEntry {
+  id: string
+  actorId: string
+  actorName: string
+  action: string
+  targetType: string
+  targetId: string
+  detail: string
+  ip: string
+  createdAt: string
+}
+
+export interface OverviewResponse {
+  hosts: HostSummary
+  metricsMode: string
+  metricsSource: string
+  releases: ReleaseStats
+  approvals: { pending: number }
+  recentReleases: Release[]
+}
+
+export interface TerminalTicket {
+  ticket: string
+  path: string
+  expiresInSec: number
+  host: { id: string; name: string; ip: string }
+}
+
+// ── 外部集成（Jenkins / GitLab） ─────────────────────────────
+
+export interface Integration {
+  id: string
+  kind: 'jenkins' | 'gitlab'
+  name: string
+  baseUrl: string
+  username: string
+  hasSecret: boolean
+  verifySsl: boolean
+  enabled: boolean
+  lastStatus: string
+  lastCheckedAt: string | null
+  lastError: string
+  createdAt: string
+}
+
+export interface IntegrationTest {
+  ok: boolean
+  message: string
+  identity: string
+  version: string
+  latencyMs: number
+  checkedAt: string
+}
+
+export interface ServiceBindings {
+  jenkinsIntegrationId: string
+  gitlabIntegrationId: string
+  gitlabProject: string
+  defaultBranch: string
+  jenkinsName: string
+  gitlabName: string
+}
+
+export interface GitLabBranch {
+  name: string
+  default: boolean
+  protected: boolean
+  commit: { id: string; shortId: string; title: string; createdAt: string }
+}
+
+// ── 自定义监控 / 大屏 ───────────────────────────────────────
+
+export interface Datasource {
+  id: string
+  name: string
+  baseUrl: string
+  authType: string
+  username: string
+  hasSecret: boolean
+  isDefault: boolean
+  enabled: boolean
+  lastStatus: string
+  lastCheckedAt: string | null
+  lastError: string
+  panelCount: number
+  createdAt: string
+}
+
+export interface MonitorPanel {
+  id: string
+  datasourceId: string
+  title: string
+  query: string
+  unit: string
+  kind: string
+  span: number
+  sort: number
+  warn: number
+  crit: number
+  datasource?: string
+  series?: MetricSeries[]
+  value?: number
+  level?: string
+  error?: string
+}
+
+export interface MetricSeries {
+  labels: Record<string, string>
+  value: number
+  points: { ts: string; value: number }[]
+}
+
+export interface BigScreen {
+  generatedAt: string
+  kpi: {
+    hosts: number
+    onlineHosts: number
+    services: number
+    clusters: number
+    datasources: number
+    runningRelease: number
+    pendingApprove: number
+    failedRelease: number
+    openFindings: number
+  }
+  hosts: {
+    name: string; ip: string; env: string; status: string
+    cpuPct: number; memPct: number; diskPct: number; hasData: boolean
+  }[]
+  panels: MonitorPanel[]
+  datasources: Datasource[]
+  metricsSource: string
+}
+
+// ── K8s ─────────────────────────────────────────────────────
+
+export interface K8sCluster {
+  id: string
+  name: string
+  apiServer: string
+  authType: string
+  hasCredential: boolean
+  skipTlsVerify: boolean
+  defaultNamespace: string
+  enabled: boolean
+  lastStatus: string
+  lastCheckedAt: string | null
+  lastError: string
+  createdAt: string
+}
+
+export interface K8sSummary {
+  nodes: { name: string; status: string; roles: string[]; version: string; cpu: string; memory: string; internalIp: string; age: string; unschedulable: boolean }[]
+  namespaces: { name: string; status: string; age: string }[]
+  deployments: { name: string; namespace: string; image: string; replicas: number; readyReplicas: number; availableReplicas: number; status: string; age: string }[]
+  pods: { name: string; namespace: string; node: string; phase: string; ready: string; restarts: number; ip: string; age: string; reason: string }[]
+  events: { namespace: string; kind: string; name: string; type: string; reason: string; message: string; count: number; lastSeen: string }[]
+  warnings: string[]
+  generatedAt: string
+}
+
+// ── AIOps ───────────────────────────────────────────────────
+
+export interface Finding {
+  id: string
+  fingerprint: string
+  title: string
+  severity: 'critical' | 'warning' | 'info'
+  category: string
+  target: string
+  metric: string
+  value: number
+  threshold: number
+  evidence: string
+  analysis: string
+  suggestion: string
+  status: 'open' | 'acknowledged' | 'resolved'
+  detectedAt: string
+  updatedAt: string
+}
+
+export interface AiopsRun {
+  engine: string
+  scanned: number
+  newCount: number
+  resolved: number
+  durationMs: number
+  warnings: string[]
+  findings: Finding[]
+  rules: Record<string, number>
+  llmEnabled: boolean
+  llmModel: string
+  lastRunAt: string
+}
+
+export interface AiopsModel {
+  id: string
+  name: string
+  baseUrl: string
+  hasApiKey: boolean
+  model: string
+  timeoutMs: number
+  isDefault: boolean
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AiopsMcpAgent {
+  id: string
+  name: string
+  transport: 'sse' | 'http'
+  url: string
+  hasToken: boolean
+  description: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+// ── 镜像仓库 ──────────────────────────────────────────────
+
+export interface ImageRegistry {
+  id: string
+  name: string
+  kind: 'docker' | 'harbor'
+  url: string
+  username: string
+  project: string
+  imagePrefix: string
+  hasCredential: boolean
+  insecureTls: boolean
+  isDefault: boolean
+  demo: boolean
+  enabled: boolean
+  lastStatus: string
+  lastCheckedAt: string | null
+  lastError: string
+  createdAt: string
+}
+
+export interface RegistryOptions {
+  items: { id: string; name: string; kind: string; host: string; imagePrefix: string; demo: boolean }[]
+  defaultId: string
+  defaultName: string
+  demo: boolean
+}
+
+export interface RegistryImage {
+  name: string
+  project: string
+  artifactCount: number
+  updatedAt: string
+  demo: boolean
+}
+
+export interface RegistryTag {
+  name: string
+  digest: string
+  size: number
+  pushedAt: string
+  demo: boolean
+}
+
+export interface RegistryTest {
+  ok: boolean
+  message: string
+  version: string
+  latencyMs: number
+  checkedAt: string
+  demo: boolean
+}
+
+// ── 用户与权限 ────────────────────────────────────────────
+export interface UserAccount {
+  id: string
+  email: string
+  name: string
+  role: Role
+  roleLabel: string
+  createdAt: string
+}
+
+export interface UserList {
+  items: UserAccount[]
+}

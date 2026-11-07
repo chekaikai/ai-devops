@@ -1,0 +1,527 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { openStream, request } from '@/lib/api'
+import type { Approval, ApprovalList, Release } from '@/lib/types'
+import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
+import PipelineStages from '@/components/PipelineStages.vue'
+import PublishDialog from '@/components/PublishDialog.vue'
+import { useAuthStore } from '@/stores/auth'
+
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const queryClient = useQueryClient()
+
+const releaseId = computed(() => route.params.id as string)
+
+const { data, isLoading, refetch } = useQuery({
+  queryKey: ['release', releaseId],
+  queryFn: () => request<{ release: Release }>(`/api/releases/${releaseId.value}`).then((r) => r.release),
+  refetchInterval: (query) => {
+    const status = query.state.data?.status
+    return status === 'deploying' || status === 'approved' ? 4000 : false
+  },
+})
+
+const release = computed(() => data.value ?? null)
+
+// 审批人打开待审批的单时，需要拿到审批单 id 才能操作
+const { data: approvals } = useQuery({
+  queryKey: ['approvals', 'pending', releaseId],
+  queryFn: () => request<ApprovalList>('/api/approvals?status=pending'),
+  enabled: computed(() => release.value?.status === 'pending_approval' && auth.canApprove),
+})
+
+const pendingApproval = computed<Approval | undefined>(() =>
+  approvals.value?.items.find((item) => item.releaseId === releaseId.value),
+)
+
+// ── 流水线进度 ──────────────────────────────────────────────
+
+// 阶段视图直接用后端落库的步骤：执行中的阶段耗时需要每 4 秒重算一次。
+const tick = ref(Date.now())
+let tickTimer: number | null = null
+
+const stageSteps = computed(() =>
+  (release.value?.steps ?? []).map((step) => ({
+    name: step.name,
+    status: step.status,
+    startedAt: step.startedAt,
+    finishedAt: step.finishedAt,
+  })),
+)
+
+function duration(start: string | null, end: string | null) {
+  if (!start) return ''
+  const from = new Date(start).getTime()
+  const to = end ? new Date(end).getTime() : Date.now()
+  const sec = Math.max(0, Math.round((to - from) / 1000))
+  if (sec < 60) return `${sec}s`
+  return `${Math.floor(sec / 60)}m${sec % 60}s`
+}
+
+// ── 实时日志 ────────────────────────────────────────────────
+
+interface LogLine {
+  seq: number
+  line: string
+  kind: 'info' | 'dim' | 'err'
+}
+
+const logs = ref<LogLine[]>([])
+const streaming = ref(false)
+const lastEventId = ref(0)
+const logBox = ref<HTMLElement | null>(null)
+
+let controller: AbortController | null = null
+let reconnectTimer: number | null = null
+let manualStop = false
+
+function pushLog(seq: number, line: string) {
+  const kind = /^(ERROR|fatal|failed)/i.test(line) ? 'err' : line.startsWith('==>') ? 'info' : 'dim'
+  logs.value.push({ seq, line, kind })
+  // 日志可能上千行，超出后裁掉老的，避免 DOM 越来越大。
+  if (logs.value.length > 1200) logs.value.splice(0, logs.value.length - 1200)
+}
+
+async function scrollToEnd() {
+  await nextTick()
+  if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+}
+
+function handleEvent(payload: Record<string, unknown>) {
+  const type = payload.type as string
+
+  if (type === 'release.log') {
+    pushLog(Number(payload.seq ?? 0), String(payload.line ?? ''))
+    void scrollToEnd()
+    return
+  }
+
+  if (type === 'release.step') {
+    const seq = Number(payload.seq ?? 0)
+    const status = String(payload.status ?? '')
+    if (status === 'running') pushLog(seq, `—— 步骤 ${seq} 开始 ——`)
+    if (status === 'failed') pushLog(seq, `ERROR: 步骤 ${seq} 失败（${payload.detail ?? ''}）`)
+    if (status === 'success') pushLog(seq, `—— 步骤 ${seq} 完成 ——`)
+    void refetch()
+    return
+  }
+
+  if (type === 'release.updated' || type === 'release.finished') {
+    void refetch()
+    void queryClient.invalidateQueries({ queryKey: ['releases'] })
+  }
+}
+
+async function startStream() {
+  if (controller) controller.abort()
+  controller = new AbortController()
+  streaming.value = true
+  manualStop = false
+
+  try {
+    await openStream(
+      `/api/releases/${releaseId.value}/stream`,
+      (event) => {
+        if (event.id) lastEventId.value = event.id
+        handleEvent(event.data)
+        if (event.data.type === 'release.finished') {
+          streaming.value = false
+          return false
+        }
+      },
+      { signal: controller.signal, lastEventId: lastEventId.value },
+    )
+  } catch (e) {
+    if (manualStop || (e instanceof DOMException && e.name === 'AbortError')) return
+    streaming.value = false
+    // 发布还在跑就自动重连：用 lastEventId 续传，不会重复也不会丢。
+    const status = release.value?.status
+    if (status === 'deploying' || status === 'approved') {
+      reconnectTimer = window.setTimeout(startStream, 2000)
+    }
+  } finally {
+    streaming.value = false
+  }
+}
+
+function stopStream() {
+  manualStop = true
+  controller?.abort()
+  controller = null
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+onMounted(() => {
+  void startStream()
+  tickTimer = window.setInterval(() => { tick.value = Date.now() }, 1000)
+})
+
+onBeforeUnmount(() => {
+  stopStream()
+  if (tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = null
+  }
+})
+
+// 「立即发布」会跳转到新发布单的同一路由，组件不会重新挂载，
+// 必须显式切流，否则日志区还挂着上一条发布的 SSE。
+watch(releaseId, () => {
+  stopStream()
+  logs.value = []
+  lastEventId.value = 0
+  void startStream()
+})
+
+watch(
+  () => release.value?.status,
+  (status) => {
+    // 从「待审批」被批准后，流水线才会开始产生事件。
+    if ((status === 'approved' || status === 'deploying') && !streaming.value) {
+      void startStream()
+    }
+  },
+)
+
+// ── 审批 / 重试 / 取消 ──────────────────────────────────────
+
+async function approve() {
+  if (!pendingApproval.value) return
+  const { value } = await ElMessageBox.prompt('审批备注（可选）', '通过审批', {
+    confirmButtonText: '通过并发布',
+    cancelButtonText: '取消',
+    inputPlaceholder: '例如：已验证测试环境',
+  }).catch(() => ({ value: null }) as { value: string | null })
+
+  if (value === null) return
+
+  try {
+    await request(`/api/approvals/${pendingApproval.value.id}/approve`, {
+      method: 'POST',
+      body: { comment: value ?? '' },
+    })
+    ElMessage.success('已通过，流水线开始执行')
+    void refetch()
+    void startStream()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '审批失败')
+  }
+}
+
+async function reject() {
+  if (!pendingApproval.value) return
+  const { value } = await ElMessageBox.prompt('驳回原因（必填，至少 2 个字）', '驳回发布', {
+    confirmButtonText: '确认驳回',
+    cancelButtonText: '取消',
+    inputValidator: (val) => (val && val.trim().length >= 2 ? true : '请填写驳回原因'),
+  }).catch(() => ({ value: null }) as { value: string | null })
+
+  if (value === null) return
+
+  try {
+    await request(`/api/approvals/${pendingApproval.value.id}/reject`, { method: 'POST', body: { comment: value } })
+    ElMessage.success('已驳回')
+    void refetch()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '驳回失败')
+  }
+}
+
+async function retry() {
+  try {
+    await request(`/api/releases/${releaseId.value}/retry`, { method: 'POST' })
+    ElMessage.success('已重新排队')
+    logs.value = []
+    lastEventId.value = 0
+    void refetch()
+    void startStream()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '重试失败')
+  }
+}
+
+/** 立即发布：以当前这条终态发布单为模板，改完参数直接执行。 */
+const quickVisible = ref(false)
+
+function quickDeploy() {
+  if (!release.value) return
+  quickVisible.value = true
+}
+
+function onQuickDeployed(created: Release) {
+  void queryClient.invalidateQueries({ queryKey: ['releases'] })
+  void router.push({ name: 'release-detail', params: { id: created.id } })
+}
+
+async function cancel() {
+  try {
+    await ElMessageBox.confirm('取消后该发布单会停止推进，可在结束后重试。', '确认取消', {
+      type: 'warning',
+      confirmButtonText: '取消发布',
+      cancelButtonText: '再想想',
+    })
+  } catch {
+    return
+  }
+
+  try {
+    await request(`/api/releases/${releaseId.value}/cancel`, { method: 'POST' })
+    ElMessage.success('已请求取消')
+    void refetch()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '取消失败')
+  }
+}
+
+function fmt(value: string | null) {
+  if (!value) return '—'
+  const d = new Date(value)
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+</script>
+
+<template>
+  <div class="page" v-loading="isLoading">
+    <div class="page-head">
+      <div>
+        <div class="crumb">
+          <el-link :underline="false" @click="router.push('/releases')">发布</el-link>
+          <el-icon><ArrowRight /></el-icon>
+          <span class="mono">{{ release?.version ?? '' }}</span>
+        </div>
+        <h1 class="page-title">
+          {{ release?.serviceName }}
+          <el-tag size="small" effect="plain" class="env">{{ release?.env }}</el-tag>
+          <ReleaseStatusTag v-if="release" :status="release.status" class="status" />
+        </h1>
+        <p class="page-desc mono">
+          {{ release?.serviceKey }} · {{ release?.version }} · {{ release?.branch }} · {{ release?.commitSha }}
+        </p>
+        <div v-if="release" class="target-bar">
+          <el-tag size="small" :type="release.targetType === 'k8s' ? 'success' : 'warning'" effect="light">
+            {{ release.targetType === 'k8s' ? 'K8s 集群' : '虚拟机' }}
+          </el-tag>
+          <el-tag size="small" :type="release.dryRun ? 'info' : 'danger'" effect="plain">
+            {{ release.dryRun ? '预演 · 不触碰目标' : '真实执行' }}
+          </el-tag>
+          <el-tag v-if="release.skipBuild" size="small" type="warning" effect="plain">跳过构建 · 复用镜像</el-tag>
+          <el-tag v-if="release.redeployFrom" size="small" type="success" effect="plain">一键重新发布</el-tag>
+          <span class="mono target-text">
+            <template v-if="release.targetType === 'k8s'">
+              {{ release.target.clusterId }} / {{ release.target.namespace }} / {{ release.target.deployment }}
+            </template>
+            <template v-else>
+              {{ release.target.hostIds?.length ? release.target.hostIds.length + ' 台主机' : (release.target.ansibleGroup || '未指定主机') }}
+            </template>
+          </span>
+          <span class="mono target-text">{{ release.image }}</span>
+        </div>
+      </div>
+
+      <div class="page-actions">
+        <el-button
+          v-if="auth.canWrite && ['success', 'failed', 'cancelled', 'rejected'].includes(release?.status ?? '')"
+          type="success"
+          plain
+          @click="quickDeploy"
+        >立即发布</el-button>
+        <el-button v-if="auth.canApprove && release?.status === 'pending_approval'" type="danger" plain @click="reject">
+          驳回
+        </el-button>
+        <el-button v-if="auth.canApprove && release?.status === 'pending_approval'" type="primary" @click="approve">
+          通过审批
+        </el-button>
+        <el-button
+          v-if="auth.canWrite && ['failed', 'cancelled'].includes(release?.status ?? '')"
+          type="primary"
+          @click="retry"
+        >重试</el-button>
+        <el-button
+          v-if="auth.canWrite && ['pending_approval', 'approved', 'deploying'].includes(release?.status ?? '')"
+          @click="cancel"
+        >取消</el-button>
+      </div>
+    </div>
+
+    <div class="layout">
+      <div class="panel">
+        <div class="panel-title">
+          <span>流水线</span>
+          <span class="tiny muted">{{ release?.steps.filter((s) => s.status === 'success').length ?? 0 }}/5 完成</span>
+        </div>
+        <div class="panel-pad">
+          <PipelineStages :steps="stageSteps" :now="tick" />
+
+          <el-alert
+            v-if="release?.failureReason"
+            type="error"
+            show-icon
+            :closable="false"
+            :title="release.failureReason"
+            class="fail-alert"
+          />
+          <el-alert
+            v-if="release?.rejectReason"
+            type="warning"
+            show-icon
+            :closable="false"
+            :title="'驳回原因：' + release.rejectReason"
+            class="fail-alert"
+          />
+        </div>
+      </div>
+
+      <div class="right">
+        <div class="panel meta">
+          <div class="panel-pad meta-grid">
+            <div class="meta-item">
+              <div class="meta-label">提交人</div>
+              <div class="meta-value">{{ release?.requestedByName }}</div>
+            </div>
+            <div class="meta-item">
+              <div class="meta-label">审批人</div>
+              <div class="meta-value">{{ release?.approvedByName ?? '待审批' }}</div>
+            </div>
+            <div class="meta-item">
+              <div class="meta-label">Jenkins 构建</div>
+              <div class="meta-value mono">{{ release?.jenkinsBuildNo ? '#' + release.jenkinsBuildNo : '—' }}</div>
+            </div>
+            <div class="meta-item">
+              <div class="meta-label">开始时间</div>
+              <div class="meta-value tiny">{{ fmt(release?.startedAt ?? null) }}</div>
+            </div>
+            <div class="meta-item">
+              <div class="meta-label">结束时间</div>
+              <div class="meta-value tiny">{{ fmt(release?.finishedAt ?? null) }}</div>
+            </div>
+            <div class="meta-item">
+              <div class="meta-label">总耗时</div>
+              <div class="meta-value">{{ duration(release?.startedAt ?? null, release?.finishedAt ?? null) || '—' }}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>实时日志</span>
+            <span class="tiny muted">
+              <span class="dot" :class="streaming ? 'dot-ok' : 'dot-idle'"></span>
+              {{ streaming ? '接收中' : '已结束' }}
+              <template v-if="lastEventId"> · 事件 #{{ lastEventId }}</template>
+            </span>
+          </div>
+          <div class="panel-pad">
+            <div v-if="logs.length === 0" class="empty">暂无日志</div>
+            <div v-else ref="logBox" class="log-view">
+              <span v-for="(item, index) in logs" :key="index" class="log-line" :class="item.kind">{{ item.line }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <PublishDialog
+      v-model="quickVisible"
+      :release-id="release?.id"
+      @deployed="onQuickDeployed"
+    />
+  </div>
+</template>
+
+<style scoped>
+.crumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+
+.env {
+  margin-left: 8px;
+  vertical-align: 2px;
+}
+
+.status {
+  margin-left: 6px;
+  vertical-align: 2px;
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 340px 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.right {
+  display: grid;
+  gap: 14px;
+}
+
+.steps {
+  height: auto;
+}
+
+.steps :deep(.el-step__title) {
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.steps :deep(.el-step__description) {
+  padding-bottom: 10px;
+}
+
+.step-desc {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fail-alert {
+  margin-top: 8px;
+}
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+}
+
+.meta-label {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.meta-value {
+  margin-top: 3px;
+  font-weight: 550;
+}
+.target-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.target-text {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+</style>

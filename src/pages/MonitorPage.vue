@@ -1,0 +1,255 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useQuery } from '@tanstack/vue-query'
+import { ElMessage } from 'element-plus'
+import { useRouter } from 'vue-router'
+import { request } from '@/lib/api'
+import type { BigScreen, MonitorPanel, MetricSeries } from '@/lib/types'
+
+const router = useRouter()
+const autoRefresh = ref(true)
+const fullscreen = ref(false)
+const clock = ref(new Date())
+
+const { data, isLoading, refetch, isFetching, dataUpdatedAt } = useQuery({
+  queryKey: ['big-screen'],
+  queryFn: () => request<{ screen: BigScreen }>('/api/monitoring/screen'),
+  refetchInterval: computed(() => (autoRefresh.value ? 15_000 : false)),
+})
+
+const screen = computed(() => data.value?.screen)
+const updatedAt = computed(() => dataUpdatedAt.value ? new Date(dataUpdatedAt.value).toLocaleTimeString('zh-CN') : '—')
+
+let timer: number | undefined
+onMounted(() => {
+  timer = window.setInterval(() => { clock.value = new Date() }, 1000)
+  document.addEventListener('fullscreenchange', onFsChange)
+})
+onBeforeUnmount(() => {
+  if (timer) window.clearInterval(timer)
+  document.removeEventListener('fullscreenchange', onFsChange)
+})
+
+function onFsChange() { fullscreen.value = Boolean(document.fullscreenElement) }
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await document.documentElement.requestFullscreen()
+  } catch {
+    ElMessage.warning('当前浏览器不支持全屏或已拒绝')
+  }
+}
+
+const kpis = computed(() => {
+  const k = screen.value?.kpi
+  return [
+    { label: '纳管主机', value: k?.hosts ?? 0, sub: `在线 ${k?.onlineHosts ?? 0}`, tone: 'blue' },
+    { label: '业务服务', value: k?.services ?? 0, sub: '服务目录', tone: 'cyan' },
+    { label: 'K8s 集群', value: k?.clusters ?? 0, sub: `数据源 ${k?.datasources ?? 0}`, tone: 'purple' },
+    { label: '发布中', value: k?.runningRelease ?? 0, sub: `待审批 ${k?.pendingApprove ?? 0}`, tone: 'green' },
+    { label: '失败发布', value: k?.failedRelease ?? 0, sub: '近期需关注', tone: 'orange' },
+    { label: '待处置发现', value: k?.openFindings ?? 0, sub: 'AIOps 巡检', tone: 'red' },
+  ]
+})
+
+function sparkline(series?: MetricSeries[]) {
+  const points = series?.[0]?.points ?? []
+  if (points.length < 2) return ''
+  const values = points.map((p) => p.value)
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  const span = max - min || 1
+  const width = 240
+  const height = 56
+  return values.map((v, i) => {
+    const x = (i / (values.length - 1)) * width
+    const y = height - ((v - min) / span) * (height - 8) - 4
+    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+  }).join(' ')
+}
+
+function levelClass(panel: MonitorPanel) {
+  if (panel.error) return 'unknown'
+  return panel.level ?? 'normal'
+}
+
+function hostTone(value: number) {
+  return value >= 90 ? 'crit' : value >= 75 ? 'warn' : 'ok'
+}
+</script>
+
+<template>
+  <div class="screen" v-loading="isLoading">
+    <header class="screen-head">
+      <div class="head-left">
+        <div class="head-logo">DV</div>
+        <div>
+          <h1>devops运维平台 · 监控大屏</h1>
+          <p>Prometheus 自定义面板 + 主机实时水位 + 发布健康度</p>
+        </div>
+      </div>
+      <div class="head-right">
+        <span class="clock">{{ clock.toLocaleTimeString('zh-CN') }}</span>
+        <span class="sep">|</span>
+        <span class="tiny">更新于 {{ updatedAt }}</span>
+        <el-switch v-model="autoRefresh" size="small" active-text="自动刷新" />
+        <el-button size="small" :loading="isFetching" @click="refetch()"><el-icon><Refresh /></el-icon></el-button>
+        <el-button size="small" @click="toggleFullscreen"><el-icon><FullScreen /></el-icon>{{ fullscreen ? '退出' : '全屏' }}</el-button>
+        <el-button size="small" @click="router.push('/monitor-config')"><el-icon><Setting /></el-icon>配置</el-button>
+      </div>
+    </header>
+
+    <section class="kpi-row">
+      <div v-for="k in kpis" :key="k.label" class="kpi" :class="k.tone">
+        <div class="kpi-label">{{ k.label }}</div>
+        <div class="kpi-value">{{ k.value }}</div>
+        <div class="kpi-sub">{{ k.sub }}</div>
+      </div>
+    </section>
+
+    <section class="panel-section">
+      <div class="section-title">
+        <span>自定义监控面板</span>
+        <span class="tiny">{{ screen?.panels.length ?? 0 }} 个面板 · 数据源 {{ screen?.datasources.length ?? 0 }} 个</span>
+        <el-link type="primary" :underline="false" class="tiny" @click="router.push('/monitor-config')">添加 / 编辑 →</el-link>
+      </div>
+
+      <div v-if="!screen?.panels.length" class="empty-state">
+        <el-icon :size="34"><TrendCharts /></el-icon>
+        <p>还没有自定义面板</p>
+        <span>到「自定义监控」填入 Prometheus 地址并添加一条 PromQL，数据会自动出现在这里</span>
+        <el-button type="primary" size="small" @click="router.push('/monitor-config')">去配置</el-button>
+      </div>
+
+      <div v-else class="panel-grid">
+        <div v-for="p in screen.panels" :key="p.id" class="mcard" :class="[levelClass(p), p.span > 1 ? 'wide' : '']">
+          <div class="mcard-head">
+            <span class="mcard-title">{{ p.title }}</span>
+            <el-tag size="small" effect="dark" :type="levelClass(p) === 'critical' ? 'danger' : levelClass(p) === 'warning' ? 'warning' : levelClass(p) === 'unknown' ? 'info' : 'success'">
+              {{ levelClass(p) === 'unknown' ? '无数据' : levelClass(p) === 'critical' ? '严重' : levelClass(p) === 'warning' ? '警告' : '正常' }}
+            </el-tag>
+          </div>
+          <div class="mcard-value">
+            {{ (p.value ?? 0).toFixed(1) }}<small>{{ p.unit }}</small>
+          </div>
+          <svg v-if="sparkline(p.series)" viewBox="0 0 240 56" preserveAspectRatio="none" class="spark">
+            <defs>
+              <linearGradient :id="'g' + p.id" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#4b8bff" stop-opacity="0.45" />
+                <stop offset="100%" stop-color="#4b8bff" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+            <path :d="sparkline(p.series) + ' L240,56 L0,56 Z'" :fill="'url(#g' + p.id + ')'" />
+            <path :d="sparkline(p.series)" fill="none" stroke="#61a5ff" stroke-width="1.8" vector-effect="non-scaling-stroke" />
+          </svg>
+          <div v-else class="mcard-empty">{{ p.error || '该表达式没有返回时间点' }}</div>
+          <div class="mcard-foot">
+            <span class="mono">{{ p.query }}</span>
+            <span>{{ p.datasource }}</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="bottom-grid">
+      <div class="host-panel">
+        <div class="section-title"><span>主机水位</span><span class="tiny">SSH 直连 /proc 实时采集</span></div>
+        <div class="host-head"><span>主机</span><span>环境</span><span>CPU</span><span>内存</span><span>磁盘</span></div>
+        <div class="host-scroll">
+          <div v-for="h in screen?.hosts ?? []" :key="h.name" class="host-row">
+            <span class="host-name">
+              <i :class="h.status === 'online' ? 'dot-ok' : 'dot-bad'"></i>{{ h.name }}
+              <small class="mono">{{ h.ip }}</small>
+            </span>
+            <span><el-tag size="small" effect="plain">{{ h.env }}</el-tag></span>
+            <span v-if="h.hasData" :class="hostTone(h.cpuPct)">{{ h.cpuPct.toFixed(1) }}%</span>
+            <span v-if="h.hasData" :class="hostTone(h.memPct)">{{ h.memPct.toFixed(1) }}%</span>
+            <span v-if="h.hasData" :class="hostTone(h.diskPct)">{{ h.diskPct.toFixed(1) }}%</span>
+            <span v-if="!h.hasData" class="muted" style="grid-column: span 3">未采集（未配置 SSH 凭据）</span>
+          </div>
+          <div v-if="!screen?.hosts.length" class="empty tiny">暂无主机</div>
+        </div>
+      </div>
+
+      <div class="ds-panel">
+        <div class="section-title"><span>数据源状态</span></div>
+        <div v-for="d in screen?.datasources ?? []" :key="d.id" class="ds-row">
+          <span class="ds-dot" :class="d.lastStatus === 'ok' ? 'ok' : d.lastStatus === 'failed' ? 'bad' : 'idle'"></span>
+          <span class="ds-name">{{ d.name }}<small class="mono">{{ d.baseUrl }}</small></span>
+          <el-tag size="small" effect="plain" :type="d.lastStatus === 'ok' ? 'success' : d.lastStatus === 'failed' ? 'danger' : 'info'">{{ d.lastStatus }}</el-tag>
+        </div>
+        <div v-if="!screen?.datasources.length" class="tiny muted">未配置 Prometheus 数据源，大屏仅展示平台自身指标</div>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.screen {
+  min-height: 100vh;
+  background: #080f1e;
+  color: #dce7f7;
+  padding: 18px 22px 26px;
+  box-sizing: border-box;
+}
+.screen-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 18px; }
+.head-left { display: flex; align-items: center; gap: 12px; }
+.head-logo { width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, #2f6fed, #22b8cf); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; color: #fff; }
+.screen-head h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: 0.02em; }
+.screen-head p { margin: 2px 0 0; font-size: 11px; color: #6f85a5; }
+.head-right { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #8ba1c0; }
+.clock { font-variant-numeric: tabular-nums; font-size: 15px; color: #fff; font-weight: 600; }
+.sep { color: #33445f; }
+.head-right :deep(.el-switch__label) { color: #8ba1c0; }
+.head-right :deep(.el-button) { background: #142239; border-color: #263a59; color: #dce7f7; }
+
+.kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 18px; }
+@media (max-width: 1200px) { .kpi-row { grid-template-columns: repeat(3, 1fr); } }
+.kpi { border: 1px solid #1b2c47; border-radius: 10px; padding: 12px 14px; background: linear-gradient(140deg, #101d33, #0c1729); position: relative; overflow: hidden; }
+.kpi::after { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent, #4b8bff); }
+.kpi.blue { --accent: #4b8bff; } .kpi.cyan { --accent: #22b8cf; } .kpi.purple { --accent: #9b7bff; }
+.kpi.green { --accent: #3ecf8e; } .kpi.orange { --accent: #f0a44b; } .kpi.red { --accent: #f2637b; }
+.kpi-label { font-size: 11px; color: #8299ba; }
+.kpi-value { font-size: 26px; font-weight: 650; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.kpi-sub { font-size: 10px; color: #5f7698; }
+
+.panel-section, .bottom-grid { margin-bottom: 16px; }
+.section-title { display: flex; align-items: center; gap: 12px; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+.section-title .tiny { font-weight: 400; color: #6f85a5; }
+.section-title :deep(.el-link) { margin-left: auto; }
+.panel-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+@media (max-width: 1200px) { .panel-grid { grid-template-columns: repeat(2, 1fr); } }
+.mcard { border: 1px solid #1b2c47; border-radius: 10px; padding: 12px 14px; background: #0e1a2e; min-height: 148px; display: flex; flex-direction: column; }
+.mcard.wide { grid-column: span 2; }
+.mcard.critical { border-color: #6d2a3b; } .mcard.warning { border-color: #6b5224; } .mcard.unknown { border-color: #263a59; }
+.mcard-head { display: flex; justify-content: space-between; align-items: center; }
+.mcard-title { font-size: 12px; color: #a8bdd9; }
+.mcard-value { font-size: 26px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.mcard-value small { font-size: 12px; margin-left: 3px; color: #7e96b8; font-weight: 400; }
+.spark { width: 100%; height: 52px; margin-top: 4px; }
+.mcard-empty { flex: 1; display: flex; align-items: center; font-size: 11px; color: #6f85a5; }
+.mcard-foot { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; color: #5f7698; border-top: 1px solid #182943; padding-top: 7px; margin-top: auto; }
+.mcard-foot span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty-state { border: 1px dashed #263a59; border-radius: 10px; padding: 26px; text-align: center; color: #8299ba; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.empty-state p { margin: 0; font-size: 14px; color: #c3d5ec; }
+.empty-state span { font-size: 11px; }
+
+.bottom-grid { display: grid; grid-template-columns: 1.7fr 1fr; gap: 12px; }
+@media (max-width: 1100px) { .bottom-grid { grid-template-columns: 1fr; } }
+.host-panel, .ds-panel { border: 1px solid #1b2c47; border-radius: 10px; padding: 12px 14px; background: #0d182b; }
+.host-head, .host-row { display: grid; grid-template-columns: 2fr 0.8fr 0.8fr 0.8fr 0.8fr; gap: 8px; align-items: center; font-size: 12px; padding: 6px 0; border-bottom: 1px solid #172741; }
+.host-head { color: #6f85a5; font-size: 11px; }
+.host-scroll { max-height: 230px; overflow-y: auto; }
+.host-name { display: flex; align-items: center; gap: 6px; overflow: hidden; }
+.host-name small { color: #5f7698; font-size: 10px; }
+.dot-ok, .dot-bad { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; display: inline-block; }
+.dot-ok { background: #3ecf8e; } .dot-bad { background: #f2637b; }
+.crit { color: #f2637b; } .warn { color: #f0a44b; } .ok { color: #3ecf8e; } .muted { color: #6f85a5; }
+.ds-row { display: flex; align-items: center; gap: 9px; padding: 7px 0; border-bottom: 1px solid #172741; font-size: 12px; }
+.ds-dot { width: 7px; height: 7px; border-radius: 50%; }
+.ds-dot.ok { background: #3ecf8e; } .ds-dot.bad { background: #f2637b; } .ds-dot.idle { background: #4a5f7f; }
+.ds-name { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.ds-name small { color: #5f7698; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tiny { font-size: 11px; }
+</style>
