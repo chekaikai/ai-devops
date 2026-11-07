@@ -1,0 +1,565 @@
+// Package app 是组装根：在这里把仓储、领域服务、适配器、路由显式串起来。
+//
+// 这里只做 wiring，不写任何业务判断。想搞清楚「谁依赖谁」，看这一个文件就够。
+package app
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/pcxx/ops-platform/internal/adapters"
+	"github.com/pcxx/ops-platform/internal/apperr"
+	"github.com/pcxx/ops-platform/internal/config"
+	"github.com/pcxx/ops-platform/internal/cryptox"
+	"github.com/pcxx/ops-platform/internal/deploy"
+	"github.com/pcxx/ops-platform/internal/httpapi"
+	"github.com/pcxx/ops-platform/internal/identity"
+	"github.com/pcxx/ops-platform/internal/jobs"
+	"github.com/pcxx/ops-platform/internal/modules/aiops"
+	"github.com/pcxx/ops-platform/internal/modules/approvals"
+	"github.com/pcxx/ops-platform/internal/modules/audit"
+	"github.com/pcxx/ops-platform/internal/modules/auth"
+	"github.com/pcxx/ops-platform/internal/modules/catalog"
+	"github.com/pcxx/ops-platform/internal/modules/configs"
+	"github.com/pcxx/ops-platform/internal/modules/dashboard"
+	"github.com/pcxx/ops-platform/internal/modules/hosts"
+	"github.com/pcxx/ops-platform/internal/modules/hosts/terminal"
+	"github.com/pcxx/ops-platform/internal/modules/integrations"
+	"github.com/pcxx/ops-platform/internal/modules/k8s"
+	"github.com/pcxx/ops-platform/internal/modules/metrics"
+	"github.com/pcxx/ops-platform/internal/modules/monitoring"
+	"github.com/pcxx/ops-platform/internal/modules/registries"
+	"github.com/pcxx/ops-platform/internal/modules/releases"
+	"github.com/pcxx/ops-platform/internal/modules/users"
+	"github.com/pcxx/ops-platform/internal/ports"
+	"github.com/pcxx/ops-platform/internal/store"
+)
+
+// App 持有全部长生命周期依赖。
+type App struct {
+	cfg     config.Config
+	db      *store.DB
+	log     *slog.Logger
+	started time.Time
+	handler http.Handler
+
+	cipher *cryptox.Cipher
+
+	// ── 仓储层 ──────────────────────────────────────────────
+	auditRepo       *audit.Repository
+	authRepo        *auth.Repository
+	hostRepo        *hosts.Repository
+	catalogRepo     *catalog.Repository
+	releaseRepo     *releases.Repository
+	approvalRepo    *approvals.Repository
+	configRepo      *configs.Repository
+	jobsRepo        *jobs.Repository
+	integrationRepo *integrations.Repository
+	monitorRepo     *monitoring.Repository
+	k8sRepo         *k8s.Repository
+	aiopsRepo       *aiops.Repository
+	userRepo        *users.Repository
+	registryRepo    *registries.Repository
+
+	// ── 任务队列 ────────────────────────────────────────────
+	dispatcher *jobs.Dispatcher
+
+	// ── 服务层 ──────────────────────────────────────────────
+	metricsSvc      *metrics.Service
+	authService     *auth.Service
+	hostService     *hosts.Service
+	terminalService *terminal.Service
+	catalogService  *catalog.Service
+	approvalService *approvals.Service
+	releaseService  *releases.Service
+	configService   *configs.Service
+	integrationSvc  *integrations.Service
+	monitorSvc      *monitoring.Service
+	k8sSvc          *k8s.Service
+	aiopsSvc        *aiops.Service
+	aiopsAgentSvc   *aiops.AgentService
+	userService     *users.Service
+	registrySvc     *registries.Service
+
+	// ── HTTP 层 ─────────────────────────────────────────────
+	authHandler        *auth.Handler
+	hostHandler        *hosts.Handler
+	catalogHandler     *catalog.Handler
+	releaseHandler     *releases.Handler
+	configHandler      *configs.Handler
+	auditHandler       *audit.Handler
+	dashboardHandler   *dashboard.Handler
+	integrationHandler *integrations.Handler
+	monitorHandler     *monitoring.Handler
+	k8sHandler         *k8s.Handler
+	aiopsHandler       *aiops.Handler
+	userHandler        *users.Handler
+	registryHandler    *registries.Handler
+}
+
+// New 装配整个应用。加密密钥不合法、真实适配器参数缺失这类问题必须在启动时就暴露。
+func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
+	cipher, err := cryptox.New(cfg.CredentialKey)
+	if err != nil {
+		return nil, err
+	}
+
+	bundle, err := adapters.NewBundle(cfg, log)
+	if err != nil {
+		return nil, err
+	}
+
+	a := &App{
+		cfg:     cfg,
+		db:      db,
+		log:     log,
+		started: time.Now(),
+		cipher:  cipher,
+	}
+
+	// 仓储层
+	a.auditRepo = audit.NewRepository(db)
+	a.authRepo = auth.NewRepository(db)
+	a.hostRepo = hosts.NewRepository(db)
+	a.catalogRepo = catalog.NewRepository(db)
+	a.releaseRepo = releases.NewRepository(db)
+	a.approvalRepo = approvals.NewRepository(db)
+	a.configRepo = configs.NewRepository(db)
+	a.jobsRepo = jobs.NewRepository(db)
+	a.integrationRepo = integrations.NewRepository(db)
+	a.monitorRepo = monitoring.NewRepository(db)
+	a.k8sRepo = k8s.NewRepository(db)
+	a.aiopsRepo = aiops.NewRepository(db)
+	a.userRepo = users.NewRepository(db)
+	a.registryRepo = registries.NewRepository(db)
+
+	// 指标服务（缓存 10 秒，与 Node 版一致）
+	a.metricsSvc = metrics.NewService(bundle.Metrics, 10*time.Second, log)
+
+	// 服务层
+	a.authService = auth.NewService(a.authRepo, a.auditRepo, cfg.Auth, log)
+	a.hostService = hosts.NewService(a.hostRepo, a.metricsSvc, a.auditRepo, cipher, cfg.Adapters.Metrics.SSH, log)
+	a.catalogService = catalog.NewService(a.catalogRepo)
+	a.approvalService = approvals.NewService(a.approvalRepo)
+	a.integrationSvc = integrations.NewService(a.integrationRepo, cipher, a.auditRepo, log)
+	a.k8sSvc = k8s.NewService(a.k8sRepo, cipher, a.auditRepo, log)
+	a.monitorSvc = monitoring.NewService(a.monitorRepo, cipher, a.auditRepo, a.hostSnapshots, log)
+	a.registrySvc = registries.NewService(a.registryRepo, cipher, a.auditRepo, log)
+
+	// 服务级 Jenkins/GitLab 绑定：由组装层把 catalog 的绑定字段翻译成领域能力，
+	// releases 包只依赖函数签名，不认识 integrations / catalog 的存储细节。
+	resolveBindings := func(ctx context.Context, serviceID string) (catalog.Bindings, error) {
+		return a.catalogRepo.ReadBindings(ctx, serviceID)
+	}
+	commitResolver := func(ctx context.Context, serviceID, branch string) (string, string, error) {
+		b, err := resolveBindings(ctx, serviceID)
+		if err != nil || b.GitLabIntegrationID == "" {
+			return "", "", err
+		}
+		return a.integrationSvc.LatestCommit(ctx, b.GitLabIntegrationID, b.GitLabProject, branch)
+	}
+	jenkinsResolver := func(ctx context.Context, serviceID string) (ports.Jenkins, error) {
+		b, err := resolveBindings(ctx, serviceID)
+		if err != nil || b.JenkinsIntegrationID == "" {
+			return nil, err
+		}
+		return a.integrationSvc.JenkinsFor(ctx, b.JenkinsIntegrationID)
+	}
+
+	events := releases.NewEventStore(db)
+	a.releaseService = releases.NewService(
+		a.releaseRepo, a.approvalRepo, a.catalogService, a.jobsRepo, events, a.auditRepo, db, log, commitResolver)
+	a.configService = configs.NewService(a.configRepo, a.catalogService, a.jobsRepo, bundle, a.auditRepo, log)
+
+	// 双栈发布目标：K8s 走集群 REST，虚拟机走纳管主机 SSH。
+	// 两个 resolver 都只回传内存中的连接参数，凭据解密留在各自模块里，
+	// 发布编排永远拿不到也不需要拿到明文口令。
+	k8sDeployer := deploy.NewK8sDeployer(func(ctx context.Context, clusterID string) (deploy.KubeClient, string, error) {
+		return a.k8sSvc.ClientFor(ctx, clusterID)
+	})
+	vmDeployer := deploy.NewVMDeployer(func(ctx context.Context, hostID string) (deploy.VMHost, error) {
+		name, ip, creds, err := a.hostService.DeployHost(ctx, hostID)
+		if err != nil {
+			return deploy.VMHost{}, err
+		}
+		return deploy.VMHost{ID: hostID, Name: name, IP: ip, Credentials: creds}, nil
+	})
+	deployers := deploy.Registry{
+		deploy.TypeK8s: k8sDeployer,
+		deploy.TypeVM:  vmDeployer,
+	}
+
+	// 跳过构建的发布要核对镜像 tag 是否真的存在。组装根把 registries 的
+	// 结果翻译成 releases 定义的最小结构，发布编排依旧不认识具体仓库类型。
+	verifyImage := func(ctx context.Context, registryID, image string) (releases.ImageCheck, error) {
+		check, err := a.registrySvc.VerifyImage(ctx, registryID, image)
+		if err != nil {
+			return releases.ImageCheck{}, err
+		}
+		return releases.ImageCheck{
+			Checked: check.Checked, Strict: check.Strict,
+			Found: check.Found, Detail: check.Detail,
+		}, nil
+	}
+
+	// 任务执行器：发布与配置下发共用同一条队列，靠 kind 区分。
+	a.dispatcher = jobs.NewDispatcher(a.jobsRepo, log, 2)
+	a.dispatcher.Register(jobs.KindRelease,
+		releases.NewRunner(a.releaseRepo, events, a.catalogService, bundle, log, jenkinsResolver, deployers, verifyImage))
+	a.dispatcher.Register(jobs.KindConfigDeploy, configs.NewDeployRunner(a.configRepo, bundle, log))
+
+	// AIOps 的信号来源由组装层注入：规则引擎不认识 hosts / k8s 的具体类型。
+	aiopsEngine := aiops.NewEngine(aiops.SignalsProvider{
+		Hosts: func(ctx context.Context) ([]aiops.HostSignal, error) {
+			overview, err := a.hostService.Overview(ctx, hosts.Filter{})
+			if err != nil {
+				return nil, err
+			}
+			out := make([]aiops.HostSignal, 0, len(overview.Items))
+			for _, h := range overview.Items {
+				sig := aiops.HostSignal{
+					Name: h.Name, IP: h.IP, Status: h.Status, HasData: h.Metrics != nil,
+				}
+				if h.Metrics != nil {
+					sig.CPUPct = h.Metrics.CPUPct
+					sig.MemPct = h.Metrics.MemPct
+					sig.DiskPct = h.Metrics.DiskPct
+				}
+				// 最近一次探测失败即视为真实失联，不依赖静态 status。
+				sig.ProbeFailed = h.LastProbe != nil && h.LastProbe.Status == "failed"
+				out = append(out, sig)
+			}
+			return out, nil
+		},
+		Clusters: a.clusterIssues,
+	})
+	a.aiopsSvc, err = aiops.NewService(a.aiopsRepo, aiopsEngine, cfg.AIOps, a.auditRepo, log)
+	if err != nil {
+		return nil, fmt.Errorf("初始化 AIOps 失败: %w", err)
+	}
+	a.aiopsAgentSvc = aiops.NewAgentService(db, cipher)
+	// 让巡检引擎能动态采用「智能体配置」里添加的自定义模型（数据库优先，.env 兜底）。
+	a.aiopsSvc.SetAgentService(a.aiopsAgentSvc)
+
+	a.userService = users.NewService(a.userRepo, a.auditRepo, log)
+
+	// HTTP 层
+	a.authHandler = auth.NewHandler(a.authService, cfg.Auth, cfg.IsProduction())
+	a.terminalService = terminal.NewService(a.hostService, terminal.NewTicketStore(), a.auditRepo, log)
+
+	// hosts 需要发票据，但不能 import terminal（会形成循环依赖），
+	// 因此这里用闭包把能力注入进去。
+	a.hostHandler = hosts.NewHandler(a.hostService,
+		func(ctx context.Context, hostID string, actor identity.User) (any, error) {
+			return a.terminalService.Issue(ctx, hostID, actor)
+		},
+	)
+	a.catalogHandler = catalog.NewHandler(a.catalogService)
+	a.releaseHandler = releases.NewHandler(a.releaseService, a.approvalService, events)
+	a.configHandler = configs.NewHandler(a.configService)
+	a.auditHandler = audit.NewHandler(a.auditRepo)
+	a.dashboardHandler = dashboard.NewHandler(a.hostService, a.releaseService, a.approvalService)
+	a.integrationHandler = integrations.NewHandler(a.integrationSvc)
+	a.monitorHandler = monitoring.NewHandler(a.monitorSvc)
+	a.k8sHandler = k8s.NewHandler(a.k8sSvc)
+	a.aiopsHandler = aiops.NewHandler(a.aiopsSvc, a.aiopsAgentSvc)
+	a.userHandler = users.NewHandler(a.userService)
+	a.registryHandler = registries.NewHandler(a.registrySvc)
+
+	a.handler = a.buildRouter()
+
+	log.Info("指标来源已确定", "mode", a.metricsSvc.Mode(), "source", a.metricsSvc.Source())
+	return a, nil
+}
+
+// Bootstrap 执行启动期的一次性任务，必须在开始监听之前完成：
+//  1. 历史明文凭据加密 —— 赶在任何一次读取之前；
+//  2. 收敛上次进程遗留的执行中任务 —— 否则发布单会永久停在 deploying；
+//  3. 启动任务队列。
+func (a *App) Bootstrap(ctx context.Context) error {
+	migrated, err := a.hostService.EncryptLegacyCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	if migrated > 0 {
+		a.log.Info("历史明文 SSH 凭据已加密", "count", migrated)
+	}
+
+	if err := a.dispatcher.Recover(ctx); err != nil {
+		return fmt.Errorf("恢复中断任务失败: %w", err)
+	}
+	a.dispatcher.Start()
+	return nil
+}
+
+// Close 停止后台任务，等待在途任务收尾。由 main 在退出时调用。
+func (a *App) Close() {
+	if a.dispatcher != nil {
+		a.dispatcher.Stop()
+	}
+}
+
+// Handler 返回可直接交给 http.Server 的处理器。
+func (a *App) Handler() http.Handler { return a.handler }
+
+// ── 跨模块信号适配 ──────────────────────────────────────────
+// 这三个函数把 hosts / k8s 的领域视图翻译成 monitoring / aiops 需要的最小结构。
+// 放在组装根而不是各自模块里，是为了保证依赖方向始终单向：
+// 高层模块只认识自己定义的快照结构，不 import 底层模块。
+
+func (a *App) hostSignals(ctx context.Context) ([]monitoring.HostSnapshot, error) {
+	overview, err := a.hostService.Overview(ctx, hosts.Filter{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]monitoring.HostSnapshot, 0, len(overview.Items))
+	for _, h := range overview.Items {
+		item := monitoring.HostSnapshot{
+			Name: h.Name, IP: h.IP, Env: h.Env, Status: h.Status, HasData: h.Metrics != nil,
+		}
+		if h.Metrics != nil {
+			item.CPUPct = h.Metrics.CPUPct
+			item.MemPct = h.Metrics.MemPct
+			item.DiskPct = h.Metrics.DiskPct
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (a *App) hostSnapshots(ctx context.Context) ([]monitoring.HostSnapshot, error) {
+	return a.hostSignals(ctx)
+}
+
+// clusterIssues 巡检所有启用集群，把 «不可用的工作负载 / 异常 Pod / 未就绪节点»
+// 收敛成 aiops 能直接展示的发现项。单个集群查询失败只作为 warning 返回，不中断整轮巡检。
+func (a *App) clusterIssues(ctx context.Context) ([]aiops.ClusterIssue, error) {
+	clusters, err := a.k8sSvc.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []aiops.ClusterIssue{}
+	for _, c := range clusters {
+		if !c.Enabled {
+			continue
+		}
+		// 单个集群最多占用 6 秒：集群多了以后，不能让一个网络黑洞拖垮整轮巡检。
+		clusterCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		summary, err := a.k8sSvc.Summary(clusterCtx, c.ID, "")
+		cancel()
+		if err != nil {
+			continue
+		}
+		for _, n := range summary.Nodes {
+			if n.Status != "Ready" {
+				out = append(out, aiops.ClusterIssue{
+					Cluster: c.Name, Kind: "nodeNotReady", Target: c.Name + "/" + n.Name,
+					Severity: "critical", Message: fmt.Sprintf("节点 %s 状态为 %s", n.Name, n.Status),
+				})
+			}
+		}
+		for _, d := range summary.Deployments {
+			if d.Status == "Unavailable" || (d.Replicas > 0 && d.ReadyReplicas < d.Replicas) {
+				out = append(out, aiops.ClusterIssue{
+					Cluster: c.Name, Kind: "deploymentUnavailable",
+					Target:   fmt.Sprintf("%s/%s/%s", c.Name, d.Namespace, d.Name),
+					Severity: "warning",
+					Message:  fmt.Sprintf("Deployment %s/%s 就绪 %d/%d", d.Namespace, d.Name, d.ReadyReplicas, d.Replicas),
+				})
+			}
+		}
+		for _, p := range summary.Pods {
+			if p.Phase == "Failed" || p.Phase == "CrashLoopBackOff" || p.Phase == "Pending" || p.Restarts >= 5 {
+				out = append(out, aiops.ClusterIssue{
+					Cluster: c.Name, Kind: "podAbnormal",
+					Target:   fmt.Sprintf("%s/%s/%s", c.Name, p.Namespace, p.Name),
+					Severity: "warning",
+					Message:  fmt.Sprintf("Pod %s/%s 状态 %s，重启 %d 次", p.Namespace, p.Name, p.Phase, p.Restarts),
+				})
+			}
+		}
+	}
+	return out, nil
+}
+
+func (a *App) buildRouter() http.Handler {
+	r := chi.NewRouter()
+
+	r.Use(httpapi.RequestContext)
+	r.Use(httpapi.Recoverer)
+	r.Use(httpapi.CORS(a.cfg.CORSOrigins))
+	r.Use(accessLog(a.log))
+
+	// /health 只反映进程存活；/ready 才验证依赖可用。
+	// 这两个语义必须分开，否则数据库挂了会被负载均衡当成「实例健康」继续打流量。
+	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+		httpapi.WriteJSON(w, http.StatusOK, map[string]any{
+			"status":    "ok",
+			"uptimeSec": int(time.Since(a.started).Seconds()),
+			"adapters":  a.cfg.Adapters.Mode,
+			"metrics":   a.metricsSvc.Source(),
+			"runtime":   "go",
+		})
+	})
+
+	r.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.db.Healthy(r.Context()); err != nil {
+			httpapi.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":  "not_ready",
+				"message": err.Error(),
+			})
+			return
+		}
+		httpapi.WriteJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+	})
+
+	r.Route("/api", func(api chi.Router) {
+		// 认证路由必须挂在全局鉴权之前：登录/刷新本身不需要登录态。
+		api.Mount("/auth", a.authHandler.Routes())
+
+		// 终端 WebSocket 用一次性票据鉴权，不能走 JWT 中间件
+		// （浏览器 WebSocket API 无法设置 Authorization 头）。
+		api.Get("/terminal", a.terminalService.HandleWS)
+
+		// 其余全部接口都要登录。
+		api.Group(func(protected chi.Router) {
+			protected.Use(auth.RequireAuth(a.authService))
+
+			protected.Mount("/hosts", a.hostHandler.Routes())
+			protected.Mount("/services", a.catalogHandler.Routes())
+			protected.Mount("/releases", a.releaseHandler.Routes())
+			protected.Mount("/approvals", a.releaseHandler.ApprovalRoutes())
+			protected.Mount("/configs", a.configHandler.Routes())
+			protected.Mount("/audit", a.auditHandler.Routes())
+			protected.Mount("/dashboard", a.dashboardHandler.Routes())
+			protected.Mount("/integrations", a.integrationHandler.Routes())
+			protected.Mount("/monitoring", a.monitorHandler.Routes())
+			protected.Mount("/k8s", a.k8sHandler.Routes())
+			protected.Mount("/aiops", a.aiopsHandler.Routes())
+			protected.Mount("/users", a.userHandler.Routes())
+			protected.Mount("/registries", a.registryHandler.Routes())
+
+			protected.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
+				user, _ := httpapi.UserFrom(r.Context())
+				httpapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user})
+			})
+		})
+	})
+
+	a.mountStatic(r)
+	return r
+}
+
+// mountStatic 托管前端构建产物，让生产环境只需要一个二进制。
+// 找不到 dist 时不报错：开发模式由 Vite dev server 提供前端。
+func (a *App) mountStatic(r chi.Router) {
+	dir := locateWebDist()
+	if dir == "" {
+		a.log.Warn("未找到 frontend/dist，仅提供 API；开发模式请用 Vite dev server")
+		return
+	}
+	a.log.Info("前端静态资源已挂载", "dir", dir)
+
+	fileServer := http.FileServer(http.Dir(dir))
+	r.Handle("/assets/*", fileServer)
+	r.Get("/favicon.ico", func(w http.ResponseWriter, req *http.Request) {
+		http.ServeFile(w, req, filepath.Join(dir, "favicon.ico"))
+	})
+
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		// API 路径必须返回 JSON 错误，不能返回首页 HTML——
+		// 否则前端把 HTML 当 JSON 解析，报错信息会变得莫名其妙。
+		if strings.HasPrefix(req.URL.Path, "/api/") {
+			httpapi.WriteError(w, req, apperr.NotFound("接口"))
+			return
+		}
+		http.ServeFile(w, req, filepath.Join(dir, "index.html"))
+	})
+}
+
+// locateWebDist 依次尝试几个常见位置，兼容「从仓库根启动」与「从 backend 启动」。
+func locateWebDist() string {
+	candidates := []string{"frontend/dist", "../frontend/dist", "dist"}
+	for _, candidate := range candidates {
+		info, err := os.Stat(filepath.Join(candidate, "index.html"))
+		if err == nil && !info.IsDir() {
+			abs, err := filepath.Abs(candidate)
+			if err == nil {
+				return abs
+			}
+			return candidate
+		}
+	}
+	return ""
+}
+
+// accessLog 记录每次请求的结果与耗时，跳过健康检查以免刷屏。
+func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" || r.URL.Path == "/ready" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+
+			log.Info("http",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", rec.status,
+				"ms", time.Since(start).Milliseconds(),
+				"requestId", httpapi.RequestIDFrom(r.Context()),
+			)
+		})
+	}
+}
+
+// statusRecorder 捕获状态码，同时必须把底层 ResponseWriter 的高级能力透传出去。
+//
+// 这一点很容易踩坑：一旦包装成普通 ResponseWriter，
+// WebSocket 升级就拿不到 http.Hijacker，会直接返回 501 Not Implemented；
+// SSE 则拿不到 http.Flusher，日志会「攒着不发」。
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if s.wroteHeader {
+		return
+	}
+	s.status = code
+	s.wroteHeader = true
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap 让 http.ResponseController 能拿到底层 writer。
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// Hijack 透传给底层连接，WebSocket 升级依赖它。
+func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := s.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("底层 ResponseWriter 不支持 Hijack，无法升级为 WebSocket")
+	}
+	return hijacker.Hijack()
+}

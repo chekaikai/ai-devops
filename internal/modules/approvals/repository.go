@@ -1,0 +1,163 @@
+// Package approvals 只负责「审批单」这一侧的读写。
+//
+// 审批决策（通过与驳回）会改变发布单状态，属于发布状态机的一部分，
+// 因此决策入口放在 releases.Service 上，本包不反向依赖 releases——
+// 依赖方向永远是 releases → approvals。
+package approvals
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/pcxx/ops-platform/internal/clock"
+	"github.com/pcxx/ops-platform/internal/store"
+)
+
+// 审批单状态。
+const (
+	StatusPending  = "pending"
+	StatusApproved = "approved"
+	StatusRejected = "rejected"
+)
+
+// Row 是 approvals 表的一行。
+type Row struct {
+	ID              string
+	ReleaseID       string
+	Status          string
+	RequestedBy     string
+	RequestedByName string
+	DecidedBy       string
+	DecidedByName   string
+	Comment         string
+	DecidedAt       string
+	CreatedAt       string
+}
+
+// RowWithRelease 带发布单与服务信息，供待办列表直接渲染。
+type RowWithRelease struct {
+	Row
+	ServiceName   string
+	ServiceKey    string
+	Env           string
+	Version       string
+	ReleaseStatus string
+}
+
+type Repository struct {
+	db *store.DB
+}
+
+func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
+
+// Insert 必须在发布单的同一事务里写入，否则会出现「有发布单没审批单」的孤儿数据。
+func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, row Row) error {
+	const q = `INSERT INTO approvals (id, release_id, status, requested_by, requested_by_name,
+		decided_by, decided_by_name, comment, decided_at, created_at)
+		VALUES (?, ?, ?, ?, ?, NULL, NULL, '', NULL, ?)`
+	_, err := tx.ExecContext(ctx, q, row.ID, row.ReleaseID, row.Status,
+		row.RequestedBy, row.RequestedByName, row.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("写入审批单失败: %w", err)
+	}
+	return nil
+}
+
+// FindByID 查询审批单，不存在时返回 (nil, nil)。
+func (r *Repository) FindByID(ctx context.Context, id string) (*Row, error) {
+	const q = `SELECT id, release_id, status, requested_by, requested_by_name,
+		decided_by, decided_by_name, comment, decided_at, created_at
+		FROM approvals WHERE id = ?`
+	return r.scanOne(r.db.QueryRowContext(ctx, q, id))
+}
+
+// FindByRelease 查询某发布单最新的审批单。
+func (r *Repository) FindByRelease(ctx context.Context, releaseID string) (*Row, error) {
+	const q = `SELECT id, release_id, status, requested_by, requested_by_name,
+		decided_by, decided_by_name, comment, decided_at, created_at
+		FROM approvals WHERE release_id = ? ORDER BY created_at DESC LIMIT 1`
+	return r.scanOne(r.db.QueryRowContext(ctx, q, releaseID))
+}
+
+func (r *Repository) scanOne(scanner interface{ Scan(...any) error }) (*Row, error) {
+	var (
+		row                          Row
+		decidedBy, decidedByName     sql.NullString
+		decidedAt                    sql.NullString
+	)
+	err := scanner.Scan(&row.ID, &row.ReleaseID, &row.Status, &row.RequestedBy, &row.RequestedByName,
+		&decidedBy, &decidedByName, &row.Comment, &decidedAt, &row.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询审批单失败: %w", err)
+	}
+	row.DecidedBy = decidedBy.String
+	row.DecidedByName = decidedByName.String
+	row.DecidedAt = decidedAt.String
+	return &row, nil
+}
+
+// Decide 写入审批结果，必须与发布单状态变更在同一事务里。
+func (r *Repository) Decide(ctx context.Context, tx *sql.Tx, id, status, decidedBy, decidedByName, comment string) error {
+	const q = `UPDATE approvals SET status = ?, decided_by = ?, decided_by_name = ?, comment = ?, decided_at = ?
+		WHERE id = ?`
+	if _, err := tx.ExecContext(ctx, q, status, decidedBy, decidedByName, comment, clock.Now(), id); err != nil {
+		return fmt.Errorf("更新审批单失败: %w", err)
+	}
+	return nil
+}
+
+// List 返回审批列表（最多 100 条），status 为空表示全部。
+func (r *Repository) List(ctx context.Context, status string) ([]RowWithRelease, error) {
+	q := `SELECT a.id, a.release_id, a.status, a.requested_by, a.requested_by_name,
+			a.decided_by, a.decided_by_name, a.comment, a.decided_at, a.created_at,
+			s.name, s.key, r.env, r.version, r.status
+		FROM approvals a
+		JOIN releases r ON r.id = a.release_id
+		JOIN services s ON s.id = r.service_id`
+	args := []any{}
+	if status != "" {
+		q += " WHERE a.status = ?"
+		args = append(args, status)
+	}
+	q += " ORDER BY a.created_at DESC LIMIT 100"
+
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("查询审批列表失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]RowWithRelease, 0, 32)
+	for rows.Next() {
+		var (
+			item                     RowWithRelease
+			decidedBy, decidedByName sql.NullString
+			decidedAt                sql.NullString
+		)
+		if err := rows.Scan(&item.ID, &item.ReleaseID, &item.Status, &item.RequestedBy, &item.RequestedByName,
+			&decidedBy, &decidedByName, &item.Comment, &decidedAt, &item.CreatedAt,
+			&item.ServiceName, &item.ServiceKey, &item.Env, &item.Version, &item.ReleaseStatus); err != nil {
+			return nil, fmt.Errorf("扫描审批单失败: %w", err)
+		}
+		item.DecidedBy = decidedBy.String
+		item.DecidedByName = decidedByName.String
+		item.DecidedAt = decidedAt.String
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// CountPending 返回待审批数量，供顶栏角标使用。
+func (r *Repository) CountPending(ctx context.Context) (int, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status = 'pending'`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("统计待审批数量失败: %w", err)
+	}
+	return count, nil
+}
