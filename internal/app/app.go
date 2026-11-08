@@ -44,6 +44,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/monitoring"
 	"github.com/pcxx/ops-platform/internal/modules/registries"
 	"github.com/pcxx/ops-platform/internal/modules/releases"
+	"github.com/pcxx/ops-platform/internal/modules/settings"
 	"github.com/pcxx/ops-platform/internal/modules/users"
 	"github.com/pcxx/ops-platform/internal/ports"
 	"github.com/pcxx/ops-platform/internal/store"
@@ -77,6 +78,7 @@ type App struct {
 	aiopsRepo       *aiops.Repository
 	userRepo        *users.Repository
 	registryRepo    *registries.Repository
+	settingsRepo    *settings.Repository
 
 	// ── 任务队列 ────────────────────────────────────────────
 	dispatcher *jobs.Dispatcher
@@ -97,6 +99,7 @@ type App struct {
 	aiopsAgentSvc   *aiops.AgentService
 	userService     *users.Service
 	registrySvc     *registries.Service
+	settingsSvc     *settings.Service
 
 	// ── HTTP 层 ─────────────────────────────────────────────
 	authHandler        *auth.Handler
@@ -112,6 +115,7 @@ type App struct {
 	aiopsHandler       *aiops.Handler
 	userHandler        *users.Handler
 	registryHandler    *registries.Handler
+	settingsHandler    *settings.Handler
 }
 
 // New 装配整个应用。加密密钥不合法、真实适配器参数缺失这类问题必须在启动时就暴露。
@@ -152,6 +156,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.aiopsRepo = aiops.NewRepository(db)
 	a.userRepo = users.NewRepository(db)
 	a.registryRepo = registries.NewRepository(db)
+	a.settingsRepo = settings.NewRepository(db)
 
 	// 指标服务（缓存 10 秒，与 Node 版一致）
 	a.metricsSvc = metrics.NewService(bundle.Metrics, 10*time.Second, log)
@@ -165,6 +170,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.k8sSvc = k8s.NewService(a.k8sRepo, cipher, a.auditRepo, log)
 	a.monitorSvc = monitoring.NewService(a.monitorRepo, cipher, a.auditRepo, a.hostSnapshots, log)
 	a.registrySvc = registries.NewService(a.registryRepo, cipher, a.auditRepo, log)
+	a.settingsSvc = settings.NewService(a.settingsRepo, log)
 
 	// 平台内构建引擎（不依赖外部 Jenkins）。开启 PLATFORM_BUILD=kaniko 时装配，
 	// 否则 bundle.Build 保持 nil，发布流水线回落原有 Jenkins / mock 路径。
@@ -409,6 +415,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.aiopsHandler = aiops.NewHandler(a.aiopsSvc, a.aiopsAgentSvc)
 	a.userHandler = users.NewHandler(a.userService)
 	a.registryHandler = registries.NewHandler(a.registrySvc)
+	a.settingsHandler = settings.NewHandler(a.settingsSvc)
 
 	a.handler = a.buildRouter()
 
@@ -589,6 +596,7 @@ func (a *App) buildRouter() http.Handler {
 			protected.Mount("/aiops", a.aiopsHandler.Routes())
 			protected.Mount("/users", a.userHandler.Routes())
 			protected.Mount("/registries", a.registryHandler.Routes())
+			protected.Mount("/settings", a.settingsHandler.Routes())
 
 			protected.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
 				user, _ := httpapi.UserFrom(r.Context())
