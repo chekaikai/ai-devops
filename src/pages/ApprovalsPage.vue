@@ -19,6 +19,9 @@ const { data, isLoading, isFetching, refetch } = useQuery({
 
 const items = computed(() => data.value?.items ?? [])
 
+/** 是否存在多级会签的单据，有才显示「会签进度」列。 */
+const hasMultiLevel = computed(() => items.value.some((i) => (i.total ?? 1) > 1))
+
 async function approve(item: Approval) {
   let comment = ''
   try {
@@ -108,6 +111,18 @@ function fmt(value: string | null) {
           <template #default="{ row }">
             <span class="mono">{{ row.version }}</span>
             <el-tag size="small" effect="plain" class="env">{{ row.env }}</el-tag>
+          </template>
+        </el-table-column>
+
+        <el-table-column v-if="hasMultiLevel" label="会签进度" width="150">
+          <template #default="{ row }">
+            <template v-if="row.total && row.total > 1">
+              <div class="cell-main">{{ row.levelName || '第 ' + row.seq + ' 级' }}</div>
+              <div class="cell-sub">{{ row.seq }}/{{ row.total }} 级</div>
+            </template>
+            <template v-else>
+              <span class="tiny muted">单级</span>
+            </template>
           </template>
         </el-table-column>
 

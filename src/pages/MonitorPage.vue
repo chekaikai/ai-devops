@@ -77,6 +77,41 @@ function levelClass(panel: MonitorPanel) {
 function hostTone(value: number) {
   return value >= 90 ? 'crit' : value >= 75 ? 'warn' : 'ok'
 }
+
+// ── 组件健康度 ──────────────────────────────────────────────
+const healths = computed(() => screen.value?.health ?? [])
+
+/** 健康度状态色：score 越低越危险；total 为 0 表示「未配置」。 */
+function healthTone(h: { total: number; score: number; critical: number; warning: number }) {
+  if (h.total === 0) return 'idle'
+  if (h.critical > 0) return 'crit'
+  if (h.warning > 0) return 'warn'
+  if (h.score < 100) return 'warn'
+  return 'ok'
+}
+
+function healthBarColor(h: { total: number; score: number; critical: number; warning: number }) {
+  const tone = healthTone(h)
+  if (tone === 'crit') return '#f2637b'
+  if (tone === 'warn') return '#f0a44b'
+  if (tone === 'idle') return '#4a5f7f'
+  return '#3ecf8e'
+}
+
+/** 是否未配置：总数为 0。 */
+function healthEmpty(h: { total: number }) {
+  return h.total === 0
+}
+
+/** 健康度详情文案，如「健康 1 · 异常 0」。 */
+function healthDetail(h: { healthy: number; warning: number; critical: number; unknown: number }) {
+  const parts: string[] = []
+  if (h.healthy) parts.push(`健康 ${h.healthy}`)
+  if (h.warning) parts.push(`警告 ${h.warning}`)
+  if (h.critical) parts.push(`异常 ${h.critical}`)
+  if (h.unknown) parts.push(`未知 ${h.unknown}`)
+  return parts.join(' · ')
+}
 </script>
 
 <template>
@@ -105,6 +140,33 @@ function hostTone(value: number) {
         <div class="kpi-label">{{ k.label }}</div>
         <div class="kpi-value">{{ k.value }}</div>
         <div class="kpi-sub">{{ k.sub }}</div>
+      </div>
+    </section>
+
+    <section class="health-section">
+      <div class="section-title">
+        <span>组件健康度</span>
+        <span class="tiny">各组件健康 / 异常实时汇总</span>
+      </div>
+      <div class="health-grid">
+        <div v-for="h in healths" :key="h.key" class="health-card" :class="healthTone(h)">
+          <div class="health-head">
+            <span class="health-label">{{ h.label }}</span>
+            <span v-if="!healthEmpty(h)" class="health-score" :style="{ color: healthBarColor(h) }">{{ h.score }}%</span>
+            <span v-else class="health-score idle">—</span>
+          </div>
+          <div class="health-bar">
+            <div
+              class="health-bar-fill"
+              :class="{ idle: healthEmpty(h) }"
+              :style="healthEmpty(h) ? {} : { width: h.score + '%', background: healthBarColor(h) }"
+            ></div>
+          </div>
+          <div class="health-detail">
+            <template v-if="healthEmpty(h)">未配置</template>
+            <template v-else>{{ healthDetail(h) }}</template>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -213,6 +275,46 @@ function hostTone(value: number) {
 .kpi-label { font-size: 11px; color: #8299ba; }
 .kpi-value { font-size: 26px; font-weight: 650; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 10px; color: #5f7698; }
+
+.health-section { margin-bottom: 16px; }
+.health-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+@media (max-width: 1200px) { .health-grid { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 760px) { .health-grid { grid-template-columns: repeat(2, 1fr); } }
+.health-card {
+  border: 1px solid #1b2c47;
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: linear-gradient(140deg, #101d33, #0c1729);
+  position: relative;
+  overflow: hidden;
+}
+.health-card::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent, #3ecf8e);
+}
+.health-card.ok { --accent: #3ecf8e; }
+.health-card.warn { --accent: #f0a44b; }
+.health-card.crit { --accent: #f2637b; }
+.health-card.idle { --accent: #4a5f7f; opacity: 0.75; }
+.health-head { display: flex; justify-content: space-between; align-items: baseline; }
+.health-label { font-size: 12px; color: #a8bdd9; font-weight: 600; }
+.health-score { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.health-score.idle { color: #4a5f7f; }
+.health-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: #182943;
+  margin-top: 8px;
+  overflow: hidden;
+}
+.health-bar-fill { height: 100%; border-radius: 3px; transition: width 0.4s ease; }
+.health-bar-fill.idle { width: 100%; background: #1f2f49; }
+.health-detail { margin-top: 8px; font-size: 11px; color: #5f7698; }
 
 .panel-section, .bottom-grid { margin-bottom: 16px; }
 .section-title { display: flex; align-items: center; gap: 12px; font-size: 13px; font-weight: 600; margin-bottom: 10px; }

@@ -281,6 +281,64 @@ async function cancel() {
   }
 }
 
+// ── 回滚（下拉选择历史版本）────────────────────────────────
+const rollbackVisible = ref(false)
+const rollbackLoading = ref(false)
+const rollbackSubmitting = ref(false)
+const rollbackVersions = ref<{ version: string; env: string; finishedAt: string | null }[]>([])
+const rollbackToVersion = ref('')
+
+/** 打开回滚弹窗：拉取同一服务 + 环境的成功历史版本供下拉选择。 */
+async function rollback() {
+  if (!release.value) return
+  rollbackToVersion.value = ''
+  rollbackVersions.value = []
+  rollbackVisible.value = true
+  rollbackLoading.value = true
+  try {
+    const params = new URLSearchParams()
+    params.set('serviceId', release.value.serviceId)
+    params.set('env', release.value.env)
+    params.set('status', 'success')
+    params.set('limit', '200')
+    const res = await request<{ items: Release[] }>(`/api/releases?${params.toString()}`)
+    // 只保留非回滚单的成功版本，并按时间倒序；去重。
+    const seen = new Set<string>()
+    const versions = res.items
+      .filter((r) => !r.rollbackFrom)
+      .map((r) => ({ version: r.version, env: r.env, finishedAt: r.finishedAt }))
+      .filter((v) => (seen.has(v.version) ? false : (seen.add(v.version), true)))
+      .sort((a, b) => (a.finishedAt && b.finishedAt ? b.finishedAt.localeCompare(a.finishedAt) : 0))
+    rollbackVersions.value = versions
+    if (versions.length) rollbackToVersion.value = versions[0].version
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '加载历史版本失败')
+    rollbackVisible.value = false
+  } finally {
+    rollbackLoading.value = false
+  }
+}
+
+/** 确认回滚到选中的版本。 */
+async function confirmRollback() {
+  if (!rollbackToVersion.value) return
+  rollbackSubmitting.value = true
+  try {
+    await request(`/api/releases/${releaseId.value}/rollback`, {
+      method: 'POST',
+      body: { toVersion: rollbackToVersion.value },
+    })
+    ElMessage.success('已发起回滚')
+    rollbackVisible.value = false
+    void queryClient.invalidateQueries({ queryKey: ['releases'] })
+    void queryClient.invalidateQueries({ queryKey: ['release', releaseId.value] })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '回滚失败')
+  } finally {
+    rollbackSubmitting.value = false
+  }
+}
+
 function fmt(value: string | null) {
   if (!value) return '—'
   const d = new Date(value)
@@ -314,6 +372,20 @@ function fmt(value: string | null) {
           </el-tag>
           <el-tag v-if="release.skipBuild" size="small" type="warning" effect="plain">跳过构建 · 复用镜像</el-tag>
           <el-tag v-if="release.redeployFrom" size="small" type="success" effect="plain">一键重新发布</el-tag>
+          <el-tag v-if="release.rollbackFrom" size="small" type="warning" effect="plain">
+            回滚至 {{ release.rollbackToVersion || release.version }}
+          </el-tag>
+          <el-tag v-if="release.grayWeights?.length" size="small" type="warning" effect="light">
+            灰度 {{ release.grayWeights.join('% → ') }}%
+          </el-tag>
+          <el-tag
+            v-if="release.approvalChain?.length && (release.approvalTotal ?? 1) > 1"
+            size="small"
+            type="info"
+            effect="light"
+          >
+            会签 {{ release.approvalSeq }}/{{ release.approvalTotal }} {{ release.approvalLevel }}
+          </el-tag>
           <span class="mono target-text">
             <template v-if="release.targetType === 'k8s'">
               {{ release.target.clusterId }} / {{ release.target.namespace }} / {{ release.target.deployment }}
@@ -333,6 +405,12 @@ function fmt(value: string | null) {
           plain
           @click="quickDeploy"
         >立即发布</el-button>
+        <el-button
+          v-if="auth.canWrite && release?.status === 'success' && !release?.rollbackFrom"
+          type="warning"
+          plain
+          @click="rollback"
+        >指定版本回滚</el-button>
         <el-button v-if="auth.canApprove && release?.status === 'pending_approval'" type="danger" plain @click="reject">
           驳回
         </el-button>
@@ -433,6 +511,54 @@ function fmt(value: string | null) {
       :release-id="release?.id"
       @deployed="onQuickDeployed"
     />
+
+    <!-- 指定版本回滚 -->
+    <el-dialog v-model="rollbackVisible" title="指定版本回滚" width="520px" destroy-on-close>
+      <div v-loading="rollbackLoading">
+        <p class="rollback-tip">
+          将回滚「<b>{{ release?.serviceName }}</b>」（{{ release?.env }}）到选中的历史版本，回滚立即执行。
+        </p>
+        <el-form label-position="top">
+          <el-form-item label="回滚目标版本">
+            <el-select
+              v-model="rollbackToVersion"
+              placeholder="请选择历史版本"
+              style="width: 100%"
+              :loading="rollbackLoading"
+            >
+              <el-option
+                v-for="v in rollbackVersions"
+                :key="v.version"
+                :label="v.version"
+                :value="v.version"
+              >
+                <span class="mono">{{ v.version }}</span>
+                <span v-if="v.finishedAt" class="tiny muted" style="float: right">
+                  {{ fmt(v.finishedAt) }}
+                </span>
+              </el-option>
+            </el-select>
+          </el-form-item>
+        </el-form>
+        <el-alert
+          v-if="!rollbackLoading && rollbackVersions.length === 0"
+          type="info"
+          :closable="false"
+          show-icon
+          title="没有可回滚的历史版本"
+          description="只有部署成功过的版本才会出现在这里。"
+        />
+      </div>
+      <template #footer>
+        <el-button @click="rollbackVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="rollbackSubmitting"
+          :disabled="!rollbackToVersion || rollbackVersions.length === 0"
+          @click="confirmRollback"
+        >确认回滚</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -523,5 +649,12 @@ function fmt(value: string | null) {
 .target-text {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.rollback-tip {
+  margin: 0 0 16px;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.6;
 }
 </style>

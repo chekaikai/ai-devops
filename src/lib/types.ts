@@ -95,6 +95,12 @@ export interface Service {
   /** 制品类型：image / jar / war */
   artifactType: string
   healthCheckUrl: string
+  /** 平台内构建：仓库内 Dockerfile 相对路径，空串 = 根目录 Dockerfile */
+  dockerfilePath: string
+  /** 平台内构建参数（JSON 数组，形如 ["K=V","A=B"]） */
+  buildArgs: string
+  /** 是否已配置 git 访问凭据（凭据本身不回传） */
+  hasGitCred: boolean
   targets: ServiceTarget[]
 }
 
@@ -102,6 +108,7 @@ export type ReleaseStatus =
   | 'pending_approval'
   | 'approved'
   | 'deploying'
+  | 'rolling_back'
   | 'success'
   | 'failed'
   | 'rejected'
@@ -177,6 +184,18 @@ export interface Release {
   image: string
   /** 用户编辑过的 Jenkinsfile；空串表示平台默认生成 */
   pipeline?: string
+  /** 多级会签链的级名；空数组表示单级审批 */
+  approvalChain?: string[]
+  /** 会签进度：第几级 / 共几级 */
+  approvalSeq?: number
+  approvalTotal?: number
+  approvalLevel?: string
+  /** 灰度放量序列（百分比）；空数组表示不灰度 */
+  grayWeights?: number[]
+  /** 回滚来源发布单 id；非空表示本单是回滚单 */
+  rollbackFrom?: string
+  /** 回滚目标版本 */
+  rollbackToVersion?: string
 }
 
 export interface ReleaseStats {
@@ -203,6 +222,10 @@ export interface Approval {
   comment: string
   decidedAt: string | null
   createdAt: string
+  /** 会签进度：第几级 / 共几级 */
+  seq?: number
+  total?: number
+  levelName?: string
 }
 
 export interface ApprovalList {
@@ -352,19 +375,36 @@ export interface MetricSeries {
   points: { ts: string; value: number }[]
 }
 
+export interface ComponentHealth {
+  key: string
+  label: string
+  healthy: number
+  warning: number
+  critical: number
+  unknown: number
+  total: number
+  score: number
+}
+
 export interface BigScreen {
   generatedAt: string
   kpi: {
     hosts: number
     onlineHosts: number
+    offlineHosts: number
+    degradedHosts: number
     services: number
     clusters: number
+    healthyClusters: number
     datasources: number
+    healthyDatasources: number
     runningRelease: number
     pendingApprove: number
     failedRelease: number
+    successRelease: number
     openFindings: number
   }
+  health: ComponentHealth[]
   hosts: {
     name: string; ip: string; env: string; status: string
     cpuPct: number; memPct: number; diskPct: number; hasData: boolean

@@ -77,6 +77,10 @@ const form = reactive({
   // 虚拟机非镜像部署（jar / war 包）
   artifactType: 'image' as 'image' | 'jar' | 'war',
   artifact: '',
+  // 灰度放量（百分比序列，逗号分隔输入，如 "10,50,100"）
+  grayWeights: '',
+  // 多级会签链（级名，逗号分隔输入，如 "运营审批,安全审批"）
+  approvalChain: '',
 })
 
 const scriptOpen = ref(false)
@@ -336,6 +340,8 @@ function reset() {
   form.imageTouched = false
   form.artifactType = 'image'
   form.artifact = ''
+  form.grayWeights = ''
+  form.approvalChain = ''
   customScript.value = ''
   scriptTouched.value = false
 }
@@ -529,6 +535,15 @@ async function submit() {
 
   busy.value = true
   const target = buildTarget()
+  // 灰度序列：逗号分隔的百分比，清洗后传给后端；会签链：逗号分隔的级名。
+  const grayWeights = form.grayWeights
+    .split(/[,，\s]+/)
+    .map((s) => parseInt(s, 10))
+    .filter((n) => Number.isFinite(n) && n > 0 && n <= 100)
+  const approvalChain = form.approvalChain
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
   try {
     const release = props.releaseId
       ? (await request<{ release: Release }>(`/api/releases/${props.releaseId}/redeploy`, {
@@ -556,6 +571,8 @@ async function submit() {
           dryRun: form.dryRun,
           skipBuild: form.skipBuild,
           pipeline: scriptTouched.value ? customScript.value : '',
+          grayWeights,
+          approvalChain,
         },
       })).release
 
@@ -747,6 +764,9 @@ async function submit() {
           <el-checkbox v-if="!isRedeploy" v-model="form.skipBuild" size="small">
             {{ form.artifactType === 'image' ? '跳过构建，复用已有镜像' : '跳过构建，复用已有制品' }}
           </el-checkbox>
+          <span v-if="!isRedeploy && !form.skipBuild" class="tiny muted" style="display:block;margin-top:4px">
+            平台内构建：{{ form.targetType === 'k8s' ? 'K8s 集群内 Kaniko 构建 Pod' : '本机 docker build（虚拟机部署）' }}，无需外部 Jenkins
+          </span>
         </div>
 
         <div v-if="!isRedeploy && form.targetType === 'k8s' && !clusters?.items?.length" class="param-hint">
@@ -791,6 +811,30 @@ async function submit() {
             <span class="field-label">健康地址（可选）</span>
             <el-input v-model="form.healthUrl" placeholder="http://127.0.0.1:8080/healthz" />
           </div>
+        </div>
+      </div>
+
+      <!-- 灰度 + 会签：仅新建发布时可配 -->
+      <div v-if="!isRedeploy" class="param-box">
+        <div class="box-title">
+          发布策略
+          <span class="tiny muted">可选，留空用默认（全量发布 + 单级审批）</span>
+        </div>
+        <div class="field block">
+          <span class="field-label">灰度放量（百分比序列）</span>
+          <el-input
+            v-model="form.grayWeights"
+            placeholder="如 10,50,100 —— 先放 10% 再 50% 最后全量；留空一次性全量"
+          />
+          <div class="hint">仅对虚拟机目标生效（按比例分批重启主机）；K8s 由滚动更新天然灰度，此处忽略</div>
+        </div>
+        <div class="field block">
+          <span class="field-label">多级会签（级名序列）</span>
+          <el-input
+            v-model="form.approvalChain"
+            placeholder="如 运营审批,安全审批 —— 逐级审批通过后才发布；留空单级审批"
+          />
+          <div class="hint">每个级名代表一层审批，会按顺序逐级流转；审批人仍是「审批/管理员」角色</div>
         </div>
       </div>
 

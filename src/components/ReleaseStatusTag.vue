@@ -8,6 +8,7 @@ const map: Record<string, { label: string; type: 'success' | 'warning' | 'danger
   pending_approval: { label: '待审批', type: 'warning' },
   approved: { label: '已批准', type: 'primary' },
   deploying: { label: '发布中', type: 'primary' },
+  rolling_back: { label: '回滚中', type: 'danger' },
   success: { label: '成功', type: 'success' },
   failed: { label: '失败', type: 'danger' },
   rejected: { label: '已驳回', type: 'info' },
@@ -19,7 +20,7 @@ const view = computed(() => map[props.status] ?? { label: props.status, type: 'i
 
 <template>
   <el-tag :type="view.type" size="small" effect="light" round>
-    <span v-if="status === 'deploying'" class="pulse"></span>{{ view.label }}
+    <span v-if="status === 'deploying' || status === 'rolling_back'" class="pulse"></span>{{ view.label }}
   </el-tag>
 </template>
 

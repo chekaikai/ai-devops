@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { request } from '@/lib/api'
 import type { Release, Service } from '@/lib/types'
 import PublishDialog from '@/components/PublishDialog.vue'
+import ServiceBuildDialog from '@/components/ServiceBuildDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const router = useRouter()
@@ -32,6 +33,19 @@ function openQuick(svc: Service) {
 function onQuickDeployed(release: Release) {
   void queryClient.invalidateQueries({ queryKey: ['releases'] })
   void router.push({ name: 'release-detail', params: { id: release.id } })
+}
+
+// ── 构建配置编辑 ────────────────────────────────────────────
+const buildVisible = ref(false)
+const buildService = ref<Service | null>(null)
+
+function openBuild(svc: Service) {
+  buildService.value = svc
+  buildVisible.value = true
+}
+
+function onBuildSaved() {
+  void queryClient.invalidateQueries({ queryKey: ['services'] })
 }
 
 const ARTIFACT_LABEL: Record<string, string> = { image: '镜像', jar: 'JAR 包', war: 'WAR 包' }
@@ -95,9 +109,17 @@ function artifactLabel(t: string) {
             plain
             @click="openQuick(svc)"
           >发布</el-button>
-          <el-link type="primary" :underline="false" @click="$router.push({ path: '/releases', query: { service: svc.id } })">
-            查看发布记录 →
-          </el-link>
+          <div class="foot-right">
+            <el-button
+              v-if="auth.canWrite"
+              size="small"
+              text
+              @click="openBuild(svc)"
+            >构建配置</el-button>
+            <el-link type="primary" :underline="false" @click="$router.push({ path: '/releases', query: { serviceId: svc.id } })">
+              查看发布记录 →
+            </el-link>
+          </div>
         </div>
       </div>
 
@@ -109,6 +131,12 @@ function artifactLabel(t: string) {
       :service-id="quickService?.id"
       :env="quickEnv"
       @deployed="onQuickDeployed"
+    />
+
+    <ServiceBuildDialog
+      v-model="buildVisible"
+      :service="buildService"
+      @saved="onBuildSaved"
     />
   </div>
 </template>
@@ -192,6 +220,12 @@ function artifactLabel(t: string) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+}
+
+.foot-right {
+  display: flex;
+  align-items: center;
   gap: 10px;
 }
 </style>

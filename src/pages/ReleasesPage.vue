@@ -17,14 +17,16 @@ const queryClient = useQueryClient()
 const statusFilter = ref('')
 const envFilter = ref('')
 const keyword = ref('')
+const serviceIdFilter = ref('')
 
 const { data, isLoading, isFetching, refetch } = useQuery({
-  queryKey: ['releases', { status: statusFilter, env: envFilter, keyword }],
+  queryKey: ['releases', { status: statusFilter, env: envFilter, keyword, serviceId: serviceIdFilter }],
   queryFn: () => {
     const params = new URLSearchParams()
     if (statusFilter.value) params.set('status', statusFilter.value)
     if (envFilter.value) params.set('env', envFilter.value)
     if (keyword.value) params.set('keyword', keyword.value)
+    if (serviceIdFilter.value) params.set('serviceId', serviceIdFilter.value)
     params.set('limit', '100')
     return request<{ items: Release[] }>(`/api/releases?${params.toString()}`)
   },
@@ -55,13 +57,21 @@ function onDeployed(created: Release) {
   void router.push({ name: 'release-detail', params: { id: created.id } })
 }
 
-// 总览页 / 服务目录的快捷入口：?create=1 或 ?service=xxx 直接打开参数化发布。
+// 快捷入口解析：
+//   - ?create=1           → 打开「新建发布」弹窗（总览页「新建发布」按钮用）
+//   - ?serviceId=xxx      → 按服务过滤发布记录列表（服务目录「查看发布记录」用）
+// 两者用不同参数，避免「查看发布记录」误触发新建发布弹窗。
 watch(
-  () => [route.query.create, route.query.service] as const,
-  ([create, service]) => {
-    if ((!create && !service) || !auth.canWrite) return
-    openCreate(typeof service === 'string' ? service : undefined)
-    void router.replace({ path: route.path, query: {} })
+  () => [route.query.create, route.query.serviceId] as const,
+  ([create, serviceId]) => {
+    if (create && auth.canWrite) {
+      openCreate()
+      void router.replace({ path: route.path, query: {} })
+      return
+    }
+    if (typeof serviceId === 'string' && serviceId) {
+      serviceIdFilter.value = serviceId
+    }
   },
   { immediate: true },
 )
@@ -73,6 +83,64 @@ async function retry(release: Release) {
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '重试失败')
+  }
+}
+
+// ── 回滚（下拉选择历史版本）────────────────────────────────
+const rollbackVisible = ref(false)
+const rollbackLoading = ref(false)
+const rollbackSubmitting = ref(false)
+const rollbackTarget = ref<Release | null>(null)
+const rollbackVersions = ref<{ version: string; env: string; finishedAt: string | null }[]>([])
+const rollbackToVersion = ref('')
+
+/** 打开回滚弹窗：拉取同一服务 + 环境的成功历史版本供下拉选择。 */
+async function rollback(release: Release) {
+  rollbackTarget.value = release
+  rollbackToVersion.value = ''
+  rollbackVersions.value = []
+  rollbackVisible.value = true
+  rollbackLoading.value = true
+  try {
+    const params = new URLSearchParams()
+    params.set('serviceId', release.serviceId)
+    params.set('env', release.env)
+    params.set('status', 'success')
+    params.set('limit', '200')
+    const res = await request<{ items: Release[] }>(`/api/releases?${params.toString()}`)
+    // 只保留非回滚单的成功版本，并按时间倒序；去重。
+    const seen = new Set<string>()
+    const versions = res.items
+      .filter((r) => !r.rollbackFrom)
+      .map((r) => ({ version: r.version, env: r.env, finishedAt: r.finishedAt }))
+      .filter((v) => (seen.has(v.version) ? false : (seen.add(v.version), true)))
+      .sort((a, b) => (a.finishedAt && b.finishedAt ? b.finishedAt.localeCompare(a.finishedAt) : 0))
+    rollbackVersions.value = versions
+    if (versions.length) rollbackToVersion.value = versions[0].version
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '加载历史版本失败')
+    rollbackVisible.value = false
+  } finally {
+    rollbackLoading.value = false
+  }
+}
+
+/** 确认回滚到选中的版本。 */
+async function confirmRollback() {
+  if (!rollbackTarget.value || !rollbackToVersion.value) return
+  rollbackSubmitting.value = true
+  try {
+    await request(`/api/releases/${rollbackTarget.value.id}/rollback`, {
+      method: 'POST',
+      body: { toVersion: rollbackToVersion.value },
+    })
+    ElMessage.success('已发起回滚')
+    rollbackVisible.value = false
+    queryClient.invalidateQueries({ queryKey: ['releases'] })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '回滚失败')
+  } finally {
+    rollbackSubmitting.value = false
   }
 }
 
@@ -119,6 +187,8 @@ const canCancel = (release: Release) =>
 const canRetry = (release: Release) => auth.canWrite && ['failed', 'cancelled'].includes(release.status)
 const canQuickDeploy = (release: Release) =>
   auth.canWrite && ['success', 'failed', 'cancelled', 'rejected'].includes(release.status)
+const canRollback = (release: Release) =>
+  auth.canWrite && release.status === 'success' && !release.rollbackFrom
 </script>
 
 <template>
@@ -222,6 +292,7 @@ const canQuickDeploy = (release: Release) =>
               type="success"
               @click.stop="quickDeploy(row)"
             >立即发布</el-button>
+            <el-button v-if="canRollback(row)" size="small" text type="warning" @click.stop="rollback(row)">回滚</el-button>
             <el-button v-if="canRetry(row)" size="small" text type="primary" @click.stop="retry(row)">重试</el-button>
             <el-button v-if="canCancel(row)" size="small" text type="danger" @click.stop="cancel(row)">取消</el-button>
           </template>
@@ -237,6 +308,54 @@ const canQuickDeploy = (release: Release) =>
       :service-id="dialogServiceId"
       @deployed="onDeployed"
     />
+
+    <!-- 指定版本回滚 -->
+    <el-dialog v-model="rollbackVisible" title="指定版本回滚" width="520px" destroy-on-close>
+      <div v-loading="rollbackLoading">
+        <p class="rollback-tip">
+          将回滚「<b>{{ rollbackTarget?.serviceName }}</b>」（{{ rollbackTarget?.env }}）到选中的历史版本，回滚立即执行。
+        </p>
+        <el-form label-position="top">
+          <el-form-item label="回滚目标版本">
+            <el-select
+              v-model="rollbackToVersion"
+              placeholder="请选择历史版本"
+              style="width: 100%"
+              :loading="rollbackLoading"
+            >
+              <el-option
+                v-for="v in rollbackVersions"
+                :key="v.version"
+                :label="v.version"
+                :value="v.version"
+              >
+                <span class="mono">{{ v.version }}</span>
+                <span v-if="v.finishedAt" class="tiny muted" style="float: right">
+                  {{ fmt(v.finishedAt) }}
+                </span>
+              </el-option>
+            </el-select>
+          </el-form-item>
+        </el-form>
+        <el-alert
+          v-if="!rollbackLoading && rollbackVersions.length === 0"
+          type="info"
+          :closable="false"
+          show-icon
+          title="没有可回滚的历史版本"
+          description="只有部署成功过的版本才会出现在这里。"
+        />
+      </div>
+      <template #footer>
+        <el-button @click="rollbackVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="rollbackSubmitting"
+          :disabled="!rollbackToVersion || rollbackVersions.length === 0"
+          @click="confirmRollback"
+        >确认回滚</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -262,5 +381,12 @@ const canQuickDeploy = (release: Release) =>
 
 .clickable :deep(tbody tr) {
   cursor: pointer;
+}
+
+.rollback-tip {
+  margin: 0 0 16px;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.6;
 }
 </style>
