@@ -172,9 +172,9 @@ async function submitPassword() {
       </div>
     </el-aside>
 
-    <el-container>
-      <el-header class="topbar">
-        <div class="topbar-right">
+    <el-container class="content">
+      <el-main class="main">
+        <div class="top-actions">
           <el-tag
             v-if="pendingCount > 0"
             type="danger"
@@ -205,9 +205,7 @@ async function submitPassword() {
             </template>
           </el-dropdown>
         </div>
-      </el-header>
 
-      <el-main class="main">
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in">
             <component :is="Component" />
@@ -375,20 +373,18 @@ async function submitPassword() {
   color: #64748b;
 }
 
-.topbar {
-  height: 56px;
-  background: var(--surface);
-  border-bottom: 1px solid #eef1f6;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 0 22px;
+.content {
+  flex-direction: column;
 }
 
-.topbar-right {
+.top-actions {
+  position: absolute;
+  top: 16px;
+  right: 24px;
   display: flex;
   align-items: center;
   gap: 14px;
+  z-index: 10;
 }
 
 .pending-tag {
@@ -437,6 +433,7 @@ async function submitPassword() {
 }
 
 .main {
+  position: relative;
   padding: 0;
   overflow-y: auto;
   background: var(--bg);
