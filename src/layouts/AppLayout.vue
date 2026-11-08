@@ -170,42 +170,32 @@ async function submitPassword() {
           <el-icon><component :is="collapsed ? 'Expand' : 'Fold'" /></el-icon>
         </el-button>
       </div>
-    </el-aside>
 
-    <el-container class="content">
-      <el-main class="main">
-        <div class="top-actions">
-          <el-tag
-            v-if="pendingCount > 0"
-            type="danger"
-            effect="light"
-            round
-            size="small"
-            class="pending-tag"
-            @click="router.push('/approvals')"
-          >
-            {{ pendingCount }} 条待审批
-          </el-tag>
-
-          <el-dropdown trigger="click" @command="handleCommand">
-            <div class="user">
-              <el-avatar :size="28" class="avatar">{{ auth.user?.name?.slice(0, 1) }}</el-avatar>
+      <div class="side-user">
+        <el-dropdown trigger="click" @command="handleCommand">
+          <div class="user">
+            <el-avatar :size="30" class="avatar">{{ auth.user?.name?.slice(0, 1) }}</el-avatar>
+            <template v-if="!collapsed">
               <div class="user-meta">
                 <div class="user-name">{{ auth.user?.name }}</div>
                 <div class="user-role">{{ roleLabel[auth.user?.role ?? 'viewer'] }}</div>
               </div>
               <el-icon class="chev"><ArrowDown /></el-icon>
-            </div>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item disabled>{{ auth.user?.email }}</el-dropdown-item>
-                <el-dropdown-item divided command="password">修改我的密码</el-dropdown-item>
-                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
-              </el-dropdown-menu>
             </template>
-          </el-dropdown>
-        </div>
+          </div>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item disabled>{{ auth.user?.email }}</el-dropdown-item>
+              <el-dropdown-item divided command="password">修改我的密码</el-dropdown-item>
+              <el-dropdown-item command="logout">退出登录</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
+    </el-aside>
 
+    <el-container class="content">
+      <el-main class="main">
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in">
             <component :is="Component" />
@@ -377,22 +367,9 @@ async function submitPassword() {
   flex-direction: column;
 }
 
-.top-actions {
-  position: absolute;
-  top: 16px;
-  right: 24px;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  z-index: 10;
-}
-
-.pending-tag {
-  cursor: pointer;
-}
-
-.pending-tag:hover {
-  opacity: 0.85;
+.side-user {
+  padding: 10px 12px 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .user {
@@ -400,12 +377,12 @@ async function submitPassword() {
   align-items: center;
   gap: 9px;
   cursor: pointer;
-  padding: 4px 6px;
+  padding: 6px 8px;
   border-radius: 8px;
 }
 
 .user:hover {
-  background: #f3f5f9;
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .avatar {
@@ -421,15 +398,16 @@ async function submitPassword() {
 .user-name {
   font-size: 13px;
   font-weight: 600;
+  color: #e6ecf5;
 }
 
 .user-role {
   font-size: 11px;
-  color: var(--ink-3);
+  color: #64748b;
 }
 
 .chev {
-  color: var(--ink-3);
+  color: #64748b;
 }
 
 .main {
