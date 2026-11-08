@@ -173,6 +173,13 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.registrySvc = registries.NewService(a.registryRepo, cipher, a.auditRepo, log)
 	a.settingsSvc = settings.NewService(a.settingsRepo, log)
 
+	// 通知器：把 settings 里的 webhook / SMTP / 企业微信配置接到推送通道，
+	// 供「告警自动推送」和「设置页测试通知」共用。
+	notifier := notify.New(func(ctx context.Context) (map[string]string, error) {
+		return a.settingsRepo.All(ctx)
+	}, log)
+	a.settingsSvc.TestNotify = notifier.TestChannel
+
 	// 平台内构建引擎（不依赖外部 Jenkins）。开启 PLATFORM_BUILD=kaniko 时装配，
 	// 否则 bundle.Build 保持 nil，发布流水线回落原有 Jenkins / mock 路径。
 	// 两种引擎并存：K8s 目标走 Kaniko 构建 Pod，虚拟机目标走本机 docker build。
@@ -392,11 +399,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	// 让巡检引擎能动态采用「智能体配置」里添加的自定义模型（数据库优先，.env 兜底）。
 	a.aiopsSvc.SetAgentService(a.aiopsAgentSvc)
 
-	// 告警通知：把 settings 里的 webhook / SMTP / 企业微信配置接到通知器，
-	// 巡检产生「新增告警」时自动推送。
-	notifier := notify.New(func(ctx context.Context) (map[string]string, error) {
-		return a.settingsRepo.All(ctx)
-	}, log)
+	// 告警通知：复用上面的 notifier，巡检产生「新增告警」时自动推送。
 	a.aiopsSvc.SetNotifier(aiopsNotifyAdapter{notifier})
 
 	a.userService = users.NewService(a.userRepo, a.auditRepo, log)

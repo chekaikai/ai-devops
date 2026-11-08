@@ -111,6 +111,9 @@ var Groups = []Group{
 type Service struct {
 	repo *Repository
 	log  *slog.Logger
+
+	// TestNotify 由装配层注入，用于向指定渠道发送测试通知。nil 时测试接口返回未启用。
+	TestNotify func(ctx context.Context, channel string) error
 }
 
 func NewService(repo *Repository, log *slog.Logger) *Service {
@@ -231,4 +234,15 @@ func keysOf(m map[string]string) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// TestNotification 向指定渠道发送一条测试通知，返回明确错误。
+func (s *Service) TestNotification(ctx context.Context, channel string) error {
+	if s.TestNotify == nil {
+		return httpapi.Upstream("通知通道未启用", nil)
+	}
+	if err := s.TestNotify(ctx, channel); err != nil {
+		return httpapi.Upstream("测试通知发送失败", err)
+	}
+	return nil
 }

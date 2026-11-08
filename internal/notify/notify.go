@@ -72,24 +72,36 @@ func (n *Notifier) Send(ctx context.Context, ev Event) {
 	var wg sync.WaitGroup
 	if url := strings.TrimSpace(values[KeyWebhookURL]); url != "" {
 		wg.Add(1)
-		go func() { defer wg.Done(); n.sendWebhook(url, ev) }()
+		go func() {
+			defer wg.Done()
+			if err := n.sendWebhook(url, ev); err != nil {
+				n.log.Warn("webhook 推送失败", "reason", err)
+			}
+		}()
 	}
 	if key := strings.TrimSpace(values[KeyWecomBot]); key != "" {
 		wg.Add(1)
-		go func() { defer wg.Done(); n.sendWecom(key, ev) }()
+		go func() {
+			defer wg.Done()
+			if err := n.sendWecom(key, ev); err != nil {
+				n.log.Warn("企业微信推送失败", "reason", err)
+			}
+		}()
 	}
 	if host := strings.TrimSpace(values[KeySMTPHost]); host != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			n.sendMail(values, ev)
+			if err := n.sendMail(values, ev); err != nil {
+				n.log.Warn("邮件推送失败", "reason", err)
+			}
 		}()
 	}
 	wg.Wait()
 }
 
 // sendWebhook 向通用 HTTP 回调 POST 一条 JSON。适合接告警平台 / 自建机器人。
-func (n *Notifier) sendWebhook(url string, ev Event) {
+func (n *Notifier) sendWebhook(url string, ev Event) error {
 	body, _ := json.Marshal(map[string]any{
 		"severity":   ev.Severity,
 		"title":      ev.Title,
@@ -100,23 +112,22 @@ func (n *Notifier) sendWebhook(url string, ev Event) {
 	})
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		n.log.Warn("构造 webhook 请求失败", "reason", err)
-		return
+		return fmt.Errorf("构造 webhook 请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.http.Do(req)
 	if err != nil {
-		n.log.Warn("webhook 推送失败", "reason", err)
-		return
+		return fmt.Errorf("webhook 请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		n.log.Warn("webhook 返回非 2xx", "status", resp.StatusCode)
+		return fmt.Errorf("webhook 返回状态码 %d", resp.StatusCode)
 	}
+	return nil
 }
 
 // sendWecom 推送企业微信群机器人（markdown 消息）。
-func (n *Notifier) sendWecom(key string, ev Event) {
+func (n *Notifier) sendWecom(key string, ev Event) error {
 	url := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + key
 	content := fmt.Sprintf("### ⚠️ %s\n> **严重级别**：%s\n> **目标**：%s\n> **证据**：%s\n> **建议**：%s",
 		ev.Title, ev.Severity, ev.Target, ev.Evidence, ev.Suggestion)
@@ -124,22 +135,37 @@ func (n *Notifier) sendWecom(key string, ev Event) {
 		"msgtype":  "markdown",
 		"markdown": map[string]any{"content": content},
 	})
-	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("构造企业微信请求失败: %w", err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.http.Do(req)
 	if err != nil {
-		n.log.Warn("企业微信机器人推送失败", "reason", err)
-		return
+		return fmt.Errorf("企业微信推送失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		n.log.Warn("企业微信机器人返回非 2xx", "status", resp.StatusCode)
+		return fmt.Errorf("企业微信返回状态码 %d", resp.StatusCode)
 	}
+	// 企业微信即使 HTTP 200 也可能业务失败（errcode != 0）。
+	var r struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&r)
+	if r.ErrCode != 0 {
+		return fmt.Errorf("企业微信返回错误 %d: %s", r.ErrCode, r.ErrMsg)
+	}
+	return nil
 }
 
 // sendMail 用 SMTP 发送告警邮件。
-func (n *Notifier) sendMail(values map[string]string, ev Event) {
-	host := values[KeySMTPHost]
+func (n *Notifier) sendMail(values map[string]string, ev Event) error {
+	host := strings.TrimSpace(values[KeySMTPHost])
+	if host == "" {
+		return fmt.Errorf("SMTP 服务器未配置")
+	}
 	port := values[KeySMTPPort]
 	if port == "" {
 		port = "587"
@@ -149,8 +175,7 @@ func (n *Notifier) sendMail(values map[string]string, ev Event) {
 		from = values[KeySMTPUser]
 	}
 	if from == "" {
-		n.log.Warn("SMTP 发件人未配置，跳过邮件")
-		return
+		return fmt.Errorf("SMTP 发件人未配置")
 	}
 	to := strings.TrimSpace(values[KeySMTPTo]) // 收件人，未配置时告警到发件人自身
 	if to == "" {
@@ -163,8 +188,7 @@ func (n *Notifier) sendMail(values map[string]string, ev Event) {
 		}
 	}
 	if len(recipients) == 0 {
-		n.log.Warn("SMTP 收件人为空，跳过邮件")
-		return
+		return fmt.Errorf("SMTP 收件人为空")
 	}
 
 	subject := fmt.Sprintf("[%s] %s", ev.Severity, ev.Title)
@@ -181,6 +205,46 @@ func (n *Notifier) sendMail(values map[string]string, ev Event) {
 	addr := host + ":" + port
 	auth := smtp.PlainAuth("", values[KeySMTPUser], values[KeySMTPPass], host)
 	if err := smtp.SendMail(addr, auth, from, recipients, msg); err != nil {
-		n.log.Warn("SMTP 邮件发送失败", "reason", err)
+		return fmt.Errorf("SMTP 发送失败: %w", err)
+	}
+	return nil
+}
+
+// TestChannel 向指定渠道发送一条测试消息，返回明确错误供界面展示。
+// channel 取值：webhook / wecom / smtp。
+func (n *Notifier) TestChannel(ctx context.Context, channel string) error {
+	if n.cfg == nil {
+		return fmt.Errorf("通知器未初始化")
+	}
+	values, err := n.cfg(ctx)
+	if err != nil {
+		return fmt.Errorf("读取通知配置失败: %w", err)
+	}
+
+	ev := Event{
+		Title:      "测试通知",
+		Severity:   "info",
+		Target:     "devops 平台",
+		Evidence:   "这是一条测试消息，用于验证通知渠道连通性。",
+		Suggestion: "若收到此消息，说明该渠道配置正确。",
+	}
+
+	switch channel {
+	case "webhook":
+		url := strings.TrimSpace(values[KeyWebhookURL])
+		if url == "" {
+			return fmt.Errorf("Webhook 地址未配置")
+		}
+		return n.sendWebhook(url, ev)
+	case "wecom":
+		key := strings.TrimSpace(values[KeyWecomBot])
+		if key == "" {
+			return fmt.Errorf("企业微信机器人 Key 未配置")
+		}
+		return n.sendWecom(key, ev)
+	case "smtp":
+		return n.sendMail(values, ev)
+	default:
+		return fmt.Errorf("未知渠道：%s", channel)
 	}
 }
