@@ -12,8 +12,6 @@ const router = useRouter()
 const auth = useAuthStore()
 const collapsed = ref(false)
 
-const title = computed(() => (route.meta.title as string | undefined) ?? 'devops运维平台')
-
 // 待办角标：只有审批人和管理员需要看，viewer/operator 不发这个请求。
 const { data: approvals } = useQuery({
   queryKey: ['approvals', 'pending-badge'],
@@ -176,10 +174,6 @@ async function submitPassword() {
 
     <el-container>
       <el-header class="topbar">
-        <div class="topbar-left">
-          <span class="topbar-title">{{ title }}</span>
-        </div>
-
         <div class="topbar-right">
           <el-tag
             v-if="pendingCount > 0"
@@ -387,13 +381,8 @@ async function submitPassword() {
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   padding: 0 22px;
-}
-
-.topbar-title {
-  font-weight: 600;
-  font-size: 15px;
 }
 
 .topbar-right {
