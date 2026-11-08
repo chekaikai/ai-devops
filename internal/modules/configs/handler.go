@@ -78,7 +78,10 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
+		"items":       items,
+		"adapterMode": h.svc.AdapterMode(),
+	})
 	return nil
 }
 

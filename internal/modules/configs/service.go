@@ -80,6 +80,10 @@ func NewService(repo *Repository, catalogSvc *catalog.Service, jobsRepo *jobs.Re
 	return &Service{repo: repo, catalog: catalogSvc, jobs: jobsRepo, bundle: bundle, audit: auditRepo, log: log}
 }
 
+// AdapterMode 返回当前下发的执行模式：mock 或 real。
+// 前端据此在 mock 模式下明确标注「模拟下发」，避免把假的下发结果当成真实落地。
+func (s *Service) AdapterMode() string { return s.bundle.Mode }
+
 // List 返回配置列表。
 func (s *Service) List(ctx context.Context, f Filter) ([]View, error) {
 	rows, err := s.repo.List(ctx, f)
