@@ -84,7 +84,6 @@ const form = reactive({
 })
 
 const scriptOpen = ref(false)
-const vmTargetOpen = ref(false)
 const busy = ref(false)
 const appliedTemplateId = ref('')
 const envTouched = ref(false)
@@ -195,12 +194,12 @@ const versionOptions = computed(() => {
   return [...set].slice(0, 24)
 })
 
-/** 虚拟机首次发布（或上次没配命令）时，必须先把主机与命令补齐。 */
-const needsVmTarget = computed(() =>
-  !isRedeploy.value
-  && form.targetType === 'vm'
-  && (!template.value || template.value.targetType !== 'vm' || !form.deployCmd || vmTargetOpen.value),
-)
+/**
+ * 是否展示「发布目标」块（目标主机 + 部署命令）。
+ * 只取决于「新建发布 + 虚拟机模式」：新建发布时用户需要能随时查看/编辑主机与命令，
+ * 绝不因「命令框已填」「历史模板是 K8s」等副作用而把整块藏起来。
+ */
+const showVmTarget = computed(() => !isRedeploy.value && form.targetType === 'vm')
 
 // ── Pipeline 脚本 ───────────────────────────────────────────
 // 脚本由后端按当前参数渲染：界面看到的 stage，就是平台上会跑的 5 个阶段。
@@ -320,7 +319,6 @@ function reset() {
   appliedTemplateId.value = ''
   envTouched.value = false
   scriptOpen.value = false
-  vmTargetOpen.value = false
   form.serviceId = props.serviceId ?? ''
   form.env = props.env ?? ''
   form.targetType = 'vm'
@@ -531,7 +529,6 @@ async function submit() {
   }
   if (form.targetType === 'vm' && !form.dryRun && (!form.hostIds.length || !form.deployCmd.trim())) {
     ElMessage.warning('真实执行到虚拟机需要至少一台主机和部署命令')
-    vmTargetOpen.value = true
     return
   }
 
@@ -650,12 +647,14 @@ async function submit() {
           <div v-if="form.targetType !== 'k8s'" class="field">
             <span class="field-label">发布到</span>
             <div class="summary-text">
-              <template v-if="needsVmTarget">
-                <span class="muted">首次发布，需填写下方目标主机与部署命令</span>
+              <template v-if="form.hostIds.length">
+                {{ form.hostIds.length }} 台主机
+              </template>
+              <template v-else-if="template?.target.ansibleGroup">
+                <span class="muted">主机组 {{ template.target.ansibleGroup }}</span>
               </template>
               <template v-else>
-                {{ form.hostIds.length ? `${form.hostIds.length} 台主机` : (template?.target.ansibleGroup ? `主机组 ${template.target.ansibleGroup}` : '沿用上次目标') }}
-                <span class="muted">· 命令已配置</span>
+                <span class="muted">请在下方选择目标主机</span>
               </template>
             </div>
           </div>
@@ -782,11 +781,11 @@ async function submit() {
         </div>
       </div>
 
-      <!-- 虚拟机：发布到哪台机器（首次发布必须补，之后沿用） -->
-      <div v-if="form.targetType === 'vm' && needsVmTarget" class="param-box">
+      <!-- 虚拟机：发布到哪台机器（新建发布时始终可编辑，立即发布沿用上次） -->
+      <div v-if="showVmTarget" class="param-box">
         <div class="box-title">
           发布目标
-          <span class="tiny muted">首次发布需要选主机与命令，之后自动沿用</span>
+          <span class="tiny muted">选择目标主机与部署命令，之后自动沿用</span>
         </div>
         <div class="field block">
           <span class="field-label">目标主机</span>
