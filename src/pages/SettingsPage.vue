@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { request } from '@/lib/api'
+import { useLocaleStore } from '@/stores/locale'
 import type { SettingsView } from '@/lib/types'
 
+const { t } = useI18n()
+const localeStore = useLocaleStore()
 const qc = useQueryClient()
 
 const { data, isLoading, isFetching, refetch } = useQuery({
@@ -37,6 +41,29 @@ watch(groups, () => syncFromServer(), { immediate: true })
 
 const saving = ref(false)
 
+// 通知渠道测试：channel 取 webhook / wecom / smtp。
+const testing = reactive<Record<string, boolean>>({})
+
+const testChannel = useMutation({
+  mutationFn: (channel: string) =>
+    request('/api/settings/test-notify', { method: 'POST', body: { channel } }),
+  onMutate: (channel) => {
+    testing[channel] = true
+  },
+  onSettled: (_d, _e, channel) => {
+    testing[channel] = false
+  },
+  onSuccess: () => ElMessage.success(t('settings.testSuccess')),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('settings.testFailed')),
+})
+
+// 渠道字段 → 渠道标识的映射：仅这三个字段旁显示「测试」按钮。
+const channelKey: Record<string, string> = {
+  webhook_url: 'webhook',
+  wecom_bot_key: 'wecom',
+  smtp_host: 'smtp',
+}
+
 const save = useMutation({
   mutationFn: () => {
     const payload: Record<string, string> = {}
@@ -53,10 +80,13 @@ const save = useMutation({
     return request('/api/settings', { method: 'PATCH', body: { values: payload } })
   },
   onSuccess: () => {
-    ElMessage.success('全局设置已保存并生效')
+    // 语言切换立即生效：保存后同步到前端 locale。
+    const lang = values.language
+    if (lang) localeStore.applyFromSetting(lang)
+    ElMessage.success(t('settings.saved'))
     qc.invalidateQueries({ queryKey: ['settings'] })
   },
-  onError: (e) => ElMessage.error(e instanceof Error ? e.message : '保存失败'),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('common.failed')),
 })
 </script>
 
@@ -64,13 +94,13 @@ const save = useMutation({
   <div class="page" v-loading="isLoading">
     <div class="page-head">
       <div>
-        <h1 class="page-title">设置</h1>
-        <p class="page-desc">平台全局配置：保存后立即生效，无需重启服务</p>
+        <h1 class="page-title">{{ t('settings.title') }}</h1>
+        <p class="page-desc">{{ t('settings.desc') }}</p>
       </div>
       <div class="page-actions">
         <el-button :loading="isFetching" @click="refetch()"><el-icon><Refresh /></el-icon></el-button>
         <el-button type="primary" :loading="save.isPending.value" @click="save.mutate()">
-          <el-icon><Check /></el-icon>保存全部
+          <el-icon><Check /></el-icon>{{ t('settings.saveAll') }}
         </el-button>
       </div>
     </div>
@@ -109,15 +139,23 @@ const save = useMutation({
                 type="password"
                 show-password
                 style="width: 320px"
-                :placeholder="configuredSecrets[f.key] ? '已配置（留空表示不修改）' : '未配置'"
+                :placeholder="configuredSecrets[f.key] ? t('settings.configuredPlaceholder') : t('settings.notConfigured')"
               />
 
               <!-- 文本 -->
               <el-input v-else v-model="values[f.key]" style="width: 320px" />
             </div>
             <span v-if="f.secret && configuredSecrets[f.key]" class="secret-badge">
-              <el-tag size="small" type="success" effect="plain">已配置</el-tag>
+              <el-tag size="small" type="success" effect="plain">{{ t('settings.configured') }}</el-tag>
             </span>
+            <el-button
+              v-if="channelKey[f.key]"
+              size="small"
+              :loading="testing[channelKey[f.key]]"
+              @click="testChannel.mutate(channelKey[f.key])"
+            >
+              {{ t('common.test') }}
+            </el-button>
           </div>
         </div>
       </div>

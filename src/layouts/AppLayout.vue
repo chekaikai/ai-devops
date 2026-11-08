@@ -2,11 +2,13 @@
 import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { request } from '@/lib/api'
 import type { ApprovalList } from '@/lib/types'
 
+const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -25,12 +27,12 @@ const pendingCount = computed(() => approvals.value?.pendingCount ?? 0)
 // 深色页面（监控大屏）：顶部栏背景跟随页面变深，保持一致、不突兀。
 const isDarkPage = computed(() => route.name === 'monitor')
 
-const roleLabel: Record<string, string> = {
-  admin: '管理员',
-  operator: '运维',
-  approver: '审批人',
-  viewer: '只读',
-}
+const roleLabel = computed<Record<string, string>>(() => ({
+  admin: t('layout.userRole.admin'),
+  operator: t('layout.userRole.operator'),
+  approver: t('layout.userRole.approver'),
+  viewer: t('layout.userRole.viewer'),
+}))
 
 const passwordVisible = ref(false)
 const pwSaving = ref(false)
@@ -39,7 +41,7 @@ const pwForm = reactive({ oldPassword: '', newPassword: '', confirm: '' })
 async function handleCommand(command: string) {
   if (command === 'logout') {
     await auth.logout()
-    ElMessage.success('已退出登录')
+    ElMessage.success(t('layout.loggedOut'))
     router.push({ name: 'login' })
     return
   }
@@ -51,9 +53,9 @@ async function handleCommand(command: string) {
 
 /** 改密后服务端会撤销全部会话（含当前），因此这里主动退出并回到登录页。 */
 async function submitPassword() {
-  if (!pwForm.oldPassword) { ElMessage.warning('请输入原密码'); return }
-  if (pwForm.newPassword.length < 8) { ElMessage.warning('新密码至少 8 个字符'); return }
-  if (pwForm.newPassword !== pwForm.confirm) { ElMessage.warning('两次输入的新密码不一致'); return }
+  if (!pwForm.oldPassword) { ElMessage.warning(t('layout.pwRequired')); return }
+  if (pwForm.newPassword.length < 8) { ElMessage.warning(t('layout.pwTooShort')); return }
+  if (pwForm.newPassword !== pwForm.confirm) { ElMessage.warning(t('layout.pwMismatch')); return }
   pwSaving.value = true
   try {
     await request('/api/auth/password', {
@@ -61,11 +63,11 @@ async function submitPassword() {
       body: { oldPassword: pwForm.oldPassword, newPassword: pwForm.newPassword },
     })
     passwordVisible.value = false
-    ElMessage.success('密码已修改，请重新登录')
+    ElMessage.success(t('layout.pwChanged'))
     await auth.logout()
     router.push({ name: 'login' })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '修改失败')
+    ElMessage.error(e instanceof Error ? e.message : t('layout.changeFailed'))
   } finally {
     pwSaving.value = false
   }
@@ -95,79 +97,79 @@ async function submitPassword() {
       >
         <el-menu-item index="/">
           <el-icon><Odometer /></el-icon>
-          <template #title>运行总览</template>
+          <template #title>{{ t('menu.dashboard') }}</template>
         </el-menu-item>
 
-        <el-menu-item-group title="基础设施">
+        <el-menu-item-group :title="t('menu.infrastructure')">
           <el-menu-item index="/hosts">
             <el-icon><Monitor /></el-icon>
-            <template #title>主机管理</template>
+            <template #title>{{ t('menu.hosts') }}</template>
           </el-menu-item>
           <el-menu-item index="/k8s">
             <el-icon><Connection /></el-icon>
-            <template #title>K8s 集群</template>
+            <template #title>{{ t('menu.k8s') }}</template>
           </el-menu-item>
           <el-menu-item index="/monitor">
             <el-icon><DataLine /></el-icon>
-            <template #title>监控大屏</template>
+            <template #title>{{ t('menu.monitor') }}</template>
           </el-menu-item>
           <el-menu-item index="/monitor-config">
             <el-icon><TrendCharts /></el-icon>
-            <template #title>自定义监控</template>
+            <template #title>{{ t('menu.monitorConfig') }}</template>
           </el-menu-item>
         </el-menu-item-group>
 
-        <el-menu-item-group title="服务发布">
+        <el-menu-item-group :title="t('menu.releaseGroup')">
           <el-menu-item index="/services">
             <el-icon><Grid /></el-icon>
-            <template #title>服务目录</template>
+            <template #title>{{ t('menu.services') }}</template>
           </el-menu-item>
           <el-menu-item index="/releases">
             <el-icon><Promotion /></el-icon>
-            <template #title>服务发布</template>
+            <template #title>{{ t('menu.releases') }}</template>
           </el-menu-item>
           <el-menu-item index="/approvals">
             <el-icon><Stamp /></el-icon>
             <template #title>
               <span class="nav-row">
-                <span>审批中心</span>
+                <span>{{ t('menu.approvals') }}</span>
                 <el-badge v-if="pendingCount > 0" :value="pendingCount" class="nav-badge" />
               </span>
             </template>
           </el-menu-item>
           <el-menu-item index="/configs">
             <el-icon><Document /></el-icon>
-            <template #title>配置管理</template>
+            <template #title>{{ t('menu.configs') }}</template>
           </el-menu-item>
           <el-menu-item index="/integrations">
             <el-icon><Link /></el-icon>
-            <template #title>Jenkins / GitLab</template>
+            <template #title>{{ t('menu.integrations') }}</template>
           </el-menu-item>
           <el-menu-item index="/registries">
             <el-icon><Box /></el-icon>
-            <template #title>镜像仓库</template>
+            <template #title>{{ t('menu.registries') }}</template>
           </el-menu-item>
         </el-menu-item-group>
 
-        <el-menu-item-group title="智能运维">
+        <el-menu-item-group :title="t('menu.aiopsGroup')">
           <el-menu-item index="/aiops">
             <el-icon><MagicStick /></el-icon>
-            <template #title>AIOps 智能运维</template>
+            <template #title>{{ t('menu.aiops') }}</template>
           </el-menu-item>
         </el-menu-item-group>
 
-        <el-menu-item-group v-if="auth.isAdmin" title="系统管理">
+        <el-menu-item-group v-if="auth.isAdmin" :title="t('menu.systemGroup')">
           <el-menu-item index="/users">
             <el-icon><UserFilled /></el-icon>
-            <template #title>用户与权限</template>
+            <template #title>{{ t('menu.users') }}</template>
           </el-menu-item>
           <el-menu-item index="/audit">
             <el-icon><Tickets /></el-icon>
-            <template #title>操作审计</template>
+            <template #title>{{ t('menu.audit') }}</template>
           </el-menu-item>
           <el-menu-item index="/settings">
             <el-icon><Setting /></el-icon>
-            <template #title>设置</template>
+            <template #title>{{ t('menu.settings') }}</template>
           </el-menu-item>
         </el-menu-item-group>
       </el-menu>
@@ -191,7 +193,7 @@ async function submitPassword() {
             class="pending-tag"
             @click="router.push('/approvals')"
           >
-            {{ pendingCount }} 条待审批
+            {{ pendingCount }} {{ t('layout.pendingApprovals') }}
           </el-tag>
 
           <el-dropdown trigger="click" @command="handleCommand">
@@ -206,8 +208,8 @@ async function submitPassword() {
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item disabled>{{ auth.user?.email }}</el-dropdown-item>
-                <el-dropdown-item divided command="password">修改我的密码</el-dropdown-item>
-                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
+                <el-dropdown-item divided command="password">{{ t('layout.changePassword') }}</el-dropdown-item>
+                <el-dropdown-item command="logout">{{ t('layout.logout') }}</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -224,22 +226,22 @@ async function submitPassword() {
     </el-container>
   </el-container>
 
-  <el-dialog v-model="passwordVisible" title="修改我的密码" width="420px" append-to-body>
-    <p class="pw-tip">修改成功后当前账号的所有会话都会失效，需要重新登录。</p>
+  <el-dialog v-model="passwordVisible" :title="t('layout.changePassword')" width="420px" append-to-body>
+    <p class="pw-tip">{{ t('layout.pwTip') }}</p>
     <el-form label-width="92px" @submit.prevent="submitPassword">
-      <el-form-item label="原密码">
+      <el-form-item :label="t('layout.oldPassword')">
         <el-input v-model="pwForm.oldPassword" type="password" show-password autocomplete="current-password" />
       </el-form-item>
-      <el-form-item label="新密码">
-        <el-input v-model="pwForm.newPassword" type="password" show-password autocomplete="new-password" placeholder="至少 8 个字符" />
+      <el-form-item :label="t('layout.newPassword')">
+        <el-input v-model="pwForm.newPassword" type="password" show-password autocomplete="new-password" :placeholder="t('layout.pwPlaceholder')" />
       </el-form-item>
-      <el-form-item label="确认新密码">
+      <el-form-item :label="t('layout.confirmPassword')">
         <el-input v-model="pwForm.confirm" type="password" show-password autocomplete="new-password" />
       </el-form-item>
     </el-form>
     <template #footer>
-      <el-button @click="passwordVisible = false">取消</el-button>
-      <el-button type="primary" :loading="pwSaving" @click="submitPassword">确认修改</el-button>
+      <el-button @click="passwordVisible = false">{{ t('common.cancel') }}</el-button>
+      <el-button type="primary" :loading="pwSaving" @click="submitPassword">{{ t('layout.confirmChange') }}</el-button>
     </template>
   </el-dialog>
 </template>

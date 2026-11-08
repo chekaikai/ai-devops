@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
@@ -22,7 +24,7 @@ const error = ref('')
 async function submit() {
   error.value = ''
   if (!form.account || !form.password) {
-    error.value = '请输入账号和密码'
+    error.value = t('login.accountRequired')
     return
   }
 
@@ -34,11 +36,11 @@ async function submit() {
     } else {
       localStorage.removeItem(REMEMBER_KEY)
     }
-    ElMessage.success(`欢迎回来，${auth.user?.name ?? ''}`)
+    ElMessage.success(`${t('login.welcomeBack')}${auth.user?.name ?? ''}`)
     const redirect = (route.query.redirect as string | undefined) ?? '/'
     router.push(redirect)
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '登录失败'
+    error.value = e instanceof Error ? e.message : t('login.loginFailed')
   } finally {
     loading.value = false
   }
@@ -189,8 +191,8 @@ async function submit() {
       <!-- 右侧登录卡片 -->
       <section class="form-side">
         <div class="form-card">
-          <h2>账号登录</h2>
-          <p class="hint">统一运维 · 持续观测 · 智能告警</p>
+          <h2>{{ t('login.title') }}</h2>
+          <p class="hint">{{ t('login.hint') }}</p>
 
           <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" class="alert" />
 
@@ -199,7 +201,7 @@ async function submit() {
               <el-input
                 v-model="form.account"
                 size="large"
-                placeholder="用户名"
+                :placeholder="t('login.accountPlaceholder')"
                 autocomplete="username"
               >
                 <template #prefix><el-icon><User /></el-icon></template>
@@ -212,7 +214,7 @@ async function submit() {
                 size="large"
                 type="password"
                 show-password
-                placeholder="密码"
+                :placeholder="t('login.passwordPlaceholder')"
                 autocomplete="current-password"
                 @keyup.enter="submit"
               >
@@ -221,16 +223,16 @@ async function submit() {
             </el-form-item>
 
             <div class="row">
-              <el-checkbox v-model="form.remember">记住我</el-checkbox>
+              <el-checkbox v-model="form.remember">{{ t('login.remember') }}</el-checkbox>
             </div>
 
             <el-button type="primary" size="large" :loading="loading" class="submit" @click="submit">
-              登录
+              {{ t('login.submit') }}
             </el-button>
 
             <div class="forgot">
               <el-icon><InfoFilled /></el-icon>
-              <span>忘记密码？</span>
+              <span>{{ t('login.forgot') }}</span>
             </div>
           </el-form>
         </div>

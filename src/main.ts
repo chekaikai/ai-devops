@@ -1,7 +1,6 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { VueQueryPlugin } from '@tanstack/vue-query'
 import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 
@@ -11,12 +10,16 @@ import '@/styles.css'
 
 import App from '@/App.vue'
 import router from '@/router'
+import { i18n } from '@/i18n'
 
 const app = createApp(App)
 
 app.use(createPinia())
 app.use(router)
-app.use(ElementPlus, { locale: zhCn })
+app.use(i18n)
+// Element Plus 的组件文案通过 App.vue 里的 el-config-provider 跟随语言切换，
+// 这里不再静态传入 locale。
+app.use(ElementPlus)
 app.use(VueQueryPlugin, {
   queryClientConfig: {
     defaultOptions: {
