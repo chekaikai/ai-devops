@@ -22,6 +22,7 @@ const (
 	KeyPlatformName = "platform_name"
 	KeyPlatformLogo = "platform_logo"
 	KeyDefaultEnv   = "default_env"
+	KeyLanguage     = "language"
 
 	// 安全 / 鉴权
 	KeyAccessTokenTTL      = "access_token_ttl"
@@ -36,6 +37,7 @@ const (
 	KeySMTPUser   = "smtp_user"
 	KeySMTPPass   = "smtp_pass"
 	KeySMTPFrom   = "smtp_from"
+	KeySMTPTo     = "smtp_to"
 	KeyWecomBot   = "wecom_bot_key"
 )
 
@@ -76,6 +78,7 @@ var Groups = []Group{
 			{Key: KeyPlatformName, Label: "平台名称", Description: "显示在登录页与侧边栏", Kind: "text", Default: "devops运维平台"},
 			{Key: KeyPlatformLogo, Label: "平台 Logo 文字", Description: "侧边栏 Logo 角标里的短文字", Kind: "text", Default: "OP"},
 			{Key: KeyDefaultEnv, Label: "默认环境", Description: "新建发布时预选的环境", Kind: "text", Default: "prod"},
+			{Key: KeyLanguage, Label: "界面语言", Description: "平台界面显示语言", Kind: "select", Options: []string{"中文", "English"}, Default: "中文"},
 		},
 	},
 	{
@@ -98,6 +101,7 @@ var Groups = []Group{
 			{Key: KeySMTPUser, Label: "SMTP 账号", Description: "发件账号", Kind: "text", Default: ""},
 			{Key: KeySMTPPass, Label: "SMTP 密码", Description: "发件密码（加密存储，不回传）", Kind: "password", Default: "", Secret: true},
 			{Key: KeySMTPFrom, Label: "发件人", Description: "告警邮件的 From 地址", Kind: "text", Default: ""},
+			{Key: KeySMTPTo, Label: "收件人", Description: "告警邮件接收地址，多个用逗号分隔", Kind: "text", Default: ""},
 			{Key: KeyWecomBot, Label: "企业微信机器人 Key", Description: "群机器人 Webhook 的 key 部分（加密存储）", Kind: "password", Default: "", Secret: true},
 		},
 	},

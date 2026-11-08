@@ -46,6 +46,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/releases"
 	"github.com/pcxx/ops-platform/internal/modules/settings"
 	"github.com/pcxx/ops-platform/internal/modules/users"
+	"github.com/pcxx/ops-platform/internal/notify"
 	"github.com/pcxx/ops-platform/internal/ports"
 	"github.com/pcxx/ops-platform/internal/store"
 )
@@ -391,6 +392,13 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	// 让巡检引擎能动态采用「智能体配置」里添加的自定义模型（数据库优先，.env 兜底）。
 	a.aiopsSvc.SetAgentService(a.aiopsAgentSvc)
 
+	// 告警通知：把 settings 里的 webhook / SMTP / 企业微信配置接到通知器，
+	// 巡检产生「新增告警」时自动推送。
+	notifier := notify.New(func(ctx context.Context) (map[string]string, error) {
+		return a.settingsRepo.All(ctx)
+	}, log)
+	a.aiopsSvc.SetNotifier(aiopsNotifyAdapter{notifier})
+
 	a.userService = users.NewService(a.userRepo, a.auditRepo, log)
 
 	// HTTP 层
@@ -531,6 +539,20 @@ func (a *App) clusterIssues(ctx context.Context) ([]aiops.ClusterIssue, error) {
 		}
 	}
 	return out, nil
+}
+
+// aiopsNotifyAdapter 把 notify.Notifier 适配成 aiops.Notifier 接口，
+// 让巡检引擎只依赖一个窄接口，不感知具体通知渠道。
+type aiopsNotifyAdapter struct{ n *notify.Notifier }
+
+func (a aiopsNotifyAdapter) SendEvent(ctx context.Context, ev aiops.Event) {
+	a.n.Send(ctx, notify.Event{
+		Title:      ev.Title,
+		Severity:   ev.Severity,
+		Target:     ev.Target,
+		Evidence:   ev.Evidence,
+		Suggestion: ev.Suggestion,
+	})
 }
 
 func (a *App) buildRouter() http.Handler {

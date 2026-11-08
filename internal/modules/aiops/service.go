@@ -15,17 +15,17 @@ import (
 
 // RunResult 是一次巡检的摘要，界面上直接显示「本轮扫了多少、新增几条」。
 type RunResult struct {
-	Engine       string    `json:"engine"`
-	Scanned      int       `json:"scanned"`
-	NewCount     int       `json:"newCount"`
-	Resolved     int64     `json:"resolved"`
-	DurationMS   int64     `json:"durationMs"`
-	Warnings     []string  `json:"warnings"`
-	Findings     []Finding `json:"findings"`
-	Rules        Thresholds `json:"rules"`
-	LLMEnabled   bool      `json:"llmEnabled"`
-	LLMModel     string    `json:"llmModel"`
-	LastRunAt    string    `json:"lastRunAt"`
+	Engine     string     `json:"engine"`
+	Scanned    int        `json:"scanned"`
+	NewCount   int        `json:"newCount"`
+	Resolved   int64      `json:"resolved"`
+	DurationMS int64      `json:"durationMs"`
+	Warnings   []string   `json:"warnings"`
+	Findings   []Finding  `json:"findings"`
+	Rules      Thresholds `json:"rules"`
+	LLMEnabled bool       `json:"llmEnabled"`
+	LLMModel   string     `json:"llmModel"`
+	LastRunAt  string     `json:"lastRunAt"`
 }
 
 type Service struct {
@@ -37,7 +37,24 @@ type Service struct {
 	audit  *audit.Repository
 	log    *slog.Logger
 
+	notifier Notifier
+
 	lastRun *RunResult
+}
+
+// Notifier 抽象「告警事件推送」，由组装层注入（当前实现见 internal/notify）。
+// 空实现时巡检仍正常工作，只是不推送通知。
+type Notifier interface {
+	SendEvent(ctx context.Context, ev Event)
+}
+
+// Event 是一条告警通知事件。
+type Event struct {
+	Title      string
+	Severity   string
+	Target     string
+	Evidence   string
+	Suggestion string
 }
 
 func NewService(repo *Repository, engine *Engine, cfg config.AIOpsConfig, auditRepo *audit.Repository, log *slog.Logger) (*Service, error) {
@@ -52,6 +69,11 @@ func NewService(repo *Repository, engine *Engine, cfg config.AIOpsConfig, auditR
 // 必须在 Run / AnalyzeOne 之前调用。
 func (s *Service) SetAgentService(agents *AgentService) {
 	s.agents = agents
+}
+
+// SetNotifier 注入告警通知器。为空时巡检不推送通知。
+func (s *Service) SetNotifier(n Notifier) {
+	s.notifier = n
 }
 
 // resolveAnalyzer 决定本轮巡检用哪个 LLM：
@@ -158,11 +180,23 @@ func (s *Service) Run(ctx context.Context, useLLM bool) (RunResult, error) {
 	}
 	newCount := 0
 	for _, item := range findings {
+		isNew := false
 		if _, ok := existing[item.Fingerprint]; !ok {
 			newCount++
+			isNew = true
 		}
 		if err := s.repo.Upsert(ctx, item); err != nil {
 			return RunResult{}, err
+		}
+		// 新增告警触发通知：只有首次出现的 fingerprint 才推送，避免重复轰炸。
+		if isNew && s.notifier != nil {
+			s.notifier.SendEvent(ctx, Event{
+				Title:      item.Title,
+				Severity:   item.Severity,
+				Target:     item.Target,
+				Evidence:   item.Evidence,
+				Suggestion: item.Suggestion,
+			})
 		}
 	}
 	seen := map[string]bool{}
