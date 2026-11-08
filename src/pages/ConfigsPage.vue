@@ -18,9 +18,12 @@ const { data, isLoading, isFetching, refetch } = useQuery({
     const params = new URLSearchParams()
     if (envFilter.value) params.set('env', envFilter.value)
     if (keyword.value) params.set('keyword', keyword.value)
-    return request<{ items: ConfigItem[] }>(`/api/configs?${params.toString()}`)
+    return request<{ items: ConfigItem[]; adapterMode?: string }>(`/api/configs?${params.toString()}`)
   },
 })
+
+// 当前下发执行模式：mock 时前端要明确标注「模拟下发」，避免把假结果当成真实落地。
+const isMock = computed(() => data.value?.adapterMode === 'mock')
 
 const { data: services } = useQuery({
   queryKey: ['services'],
@@ -169,7 +172,10 @@ function statusText(status?: string) {
     <div class="page-head">
       <div>
         <h1 class="page-title">配置</h1>
-        <p class="page-desc">按服务 + 环境管理配置项，保存即生成新版本，下发通过 Ansible 推送到目标组</p>
+        <p class="page-desc">
+          按服务 + 环境管理配置项，保存即生成新版本，下发通过 Ansible 推送到目标组
+          <el-tag v-if="isMock" type="warning" size="small" effect="light" class="src-tag">模拟下发（非真实）</el-tag>
+        </p>
       </div>
       <div class="page-actions">
         <el-input v-model="keyword" placeholder="搜索配置名 / 服务" clearable style="width: 200px">
@@ -189,6 +195,16 @@ function statusText(status?: string) {
         </el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="isMock"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="当前为模拟下发模式"
+      class="mock-alert"
+      description="下发展示的日志与「成功」结果均为模拟数据，不会真正推送到目标主机。上线生产前请在服务端将 ADAPTER_MODE 切为 real 并配置 Ansible。"
+    />
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="data?.items ?? []" row-key="id">
@@ -328,6 +344,15 @@ function statusText(status?: string) {
 
     <!-- 下发日志 -->
     <el-dialog v-model="deployVisible" width="760px" :title="`配置下发 · ${deployConfigName}`" destroy-on-close>
+      <el-alert
+        v-if="isMock"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="模拟下发"
+        class="deploy-alert"
+        description="以下日志为模拟输出，未真正连接任何主机，也不会修改目标服务配置。"
+      />
       <div class="deploy-head">
         <el-tag :type="statusType(deployStatus)" effect="light">
           {{ deployStatus === 'running' ? '下发中…' : deployStatus === 'success' ? '下发成功' : '下发失败' }}
@@ -393,5 +418,18 @@ function statusText(status?: string) {
   align-items: center;
   gap: 10px;
   margin-bottom: 10px;
+}
+
+.src-tag {
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.mock-alert {
+  margin-bottom: 14px;
+}
+
+.deploy-alert {
+  margin-bottom: 12px;
 }
 </style>
