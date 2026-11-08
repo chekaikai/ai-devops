@@ -165,6 +165,10 @@ async function submitPassword() {
             <el-icon><Tickets /></el-icon>
             <template #title>操作审计</template>
           </el-menu-item>
+          <el-menu-item index="/settings">
+            <el-icon><Setting /></el-icon>
+            <template #title>设置</template>
+          </el-menu-item>
         </el-menu-item-group>
       </el-menu>
 

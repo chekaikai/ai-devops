@@ -46,6 +46,12 @@ const router = createRouter({
           component: () => import('@/pages/UsersPage.vue'),
           meta: { title: '用户与权限', adminOnly: true },
         },
+        {
+          path: 'settings',
+          name: 'settings',
+          component: () => import('@/pages/SettingsPage.vue'),
+          meta: { title: '设置', adminOnly: true },
+        },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },

@@ -566,3 +566,26 @@ export interface UserAccount {
 export interface UserList {
   items: UserAccount[]
 }
+
+// ── 全局设置 ──────────────────────────────────────────────
+
+export interface SettingField {
+  key: string
+  label: string
+  description: string
+  kind: 'text' | 'password' | 'number' | 'select' | 'switch'
+  options?: string[]
+  value: string
+  secret: boolean
+  configured: boolean
+}
+
+export interface SettingGroup {
+  key: string
+  label: string
+  fields: SettingField[]
+}
+
+export interface SettingsView {
+  groups: SettingGroup[]
+}
