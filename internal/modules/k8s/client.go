@@ -1,9 +1,14 @@
 package k8s
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -99,6 +104,13 @@ func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM string, s
 type Client struct {
 	http             *httpx.Client
 	DefaultNamespace string
+
+	// 流式日志读取需要重放连接参数，因此保留解析后的认证信息。
+	// 仅供 StreamLogs 内部使用，不对外暴露。
+	baseURL string
+	bearer  string
+	caPEM   string
+	skipTLS bool
 }
 
 func NewClient(row ClusterRow, token string) (*Client, error) {
@@ -120,7 +132,39 @@ func NewClient(row ClusterRow, token string) (*Client, error) {
 	if ns == "" {
 		ns = "default"
 	}
-	return &Client{http: httpClient, DefaultNamespace: ns}, nil
+	return &Client{http: httpClient, DefaultNamespace: ns,
+		baseURL: base, bearer: bearer, caPEM: caPEM, skipTLS: skipTLS}, nil
+}
+
+// RawClusterConn 描述一个「不从数据库来」的集群连接参数，
+// 用于独立构建集群这类由 .env 直接配置的场景。
+// 与 ClusterRow 并存是为了避免把 .env 的明文凭据塞进加密落库的模型里。
+type RawClusterConn struct {
+	Kubeconfig   string // 完整 kubeconfig（YAML），优先使用
+	APIServer    string // 直接填 API Server 地址（配合 Token）
+	Token        string // ServiceAccount Token
+	CACert       string // CA 证书 PEM（可选）
+	SkipTLS      bool
+	Namespace    string // 默认命名空间，空串用 default
+}
+
+// NewClientFromRaw 从裸连接参数构造 Client，供独立构建集群使用。
+// 凭据来自 .env 而非加密落库，因此直接透传，不做解密。
+func NewClientFromRaw(conn RawClusterConn) (*Client, error) {
+	row := ClusterRow{
+		AuthType:         "token",
+		APIServer:        conn.APIServer,
+		Token:            conn.Token,
+		CACert:           conn.CACert,
+		SkipTLSVerify:    conn.SkipTLS,
+		DefaultNamespace: conn.Namespace,
+	}
+	if strings.TrimSpace(conn.Kubeconfig) != "" {
+		row.AuthType = "kubeconfig"
+		row.Kubeconfig = conn.Kubeconfig
+		row.APIServer = ""
+	}
+	return NewClient(row, conn.Token)
 }
 
 // Ping 用 /version 探活：它对所有认证用户开放，且能顺带把 K8s 版本显示出来。
@@ -639,4 +683,253 @@ func (c *Client) Restart(ctx context.Context, namespace, name string) error {
 		return fmt.Errorf("RBAC 权限不足：当前 Token 不能 patch deployments")
 	}
 	return resp.EnsureOK("触发滚动重启")
+}
+
+// ── 平台内构建：创建/跟踪/清理构建 Job ─────────────────────────────
+
+// JobSpec 描述一个平台内构建 Job 的最小结构。
+// 用 map 而非强类型 struct：Job 的字段组合随构建方式变化，
+// 平台内构建只关心 initContainer(clone) + 主容器(kaniko)。
+type JobSpec struct {
+	Name       string
+	Namespace  string
+	Labels     map[string]string
+	// InitContainers 与 Containers 是完整容器描述（含 image/command/args/env/volumeMounts）。
+	InitContainers []map[string]any
+	Containers     []map[string]any
+	Volumes        []map[string]any
+	// ServiceAccount 构建 Pod 使用的 RBAC 身份。
+	ServiceAccount string
+	// TTLSecondsAfterFinished 构建完成后自动回收。
+	TTLSecondsAfterFinished int
+	RestartPolicy           string
+}
+
+// CreateJob 创建一次构建 Job，等价于 kubectl apply 一个 batch/v1 Job。
+func (c *Client) CreateJob(ctx context.Context, spec JobSpec) error {
+	namespace := spec.Namespace
+	if namespace == "" {
+		namespace = c.DefaultNamespace
+	}
+	restartPolicy := spec.RestartPolicy
+	if restartPolicy == "" {
+		restartPolicy = "Never"
+	}
+	ttl := spec.TTLSecondsAfterFinished
+	if ttl <= 0 {
+		ttl = 600
+	}
+
+	job := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]any{
+			"name":   spec.Name,
+			"labels": spec.Labels,
+		},
+		"spec": map[string]any{
+			"ttlSecondsAfterFinished": ttl,
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"labels": spec.Labels,
+				},
+				"spec": map[string]any{
+					"restartPolicy":  restartPolicy,
+					"initContainers": spec.InitContainers,
+					"containers":     spec.Containers,
+					"volumes":        spec.Volumes,
+				},
+			},
+		},
+	}
+	if spec.ServiceAccount != "" {
+		job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["serviceAccountName"] = spec.ServiceAccount
+	}
+
+	path := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs"
+	resp, err := c.http.DoWithContentType(ctx, "POST", path, job, "application/json")
+	if err != nil {
+		return err
+	}
+	if resp.Status == 403 {
+		return fmt.Errorf("RBAC 权限不足：当前 Token 不能创建 Job（需要 create jobs 权限）")
+	}
+	if resp.Status == 409 {
+		return fmt.Errorf("Job %s 已存在（同名构建可能正在运行）", spec.Name)
+	}
+	return resp.EnsureOK("创建构建 Job")
+}
+
+// JobStatus 返回 Job 是否完成以及成功与否。
+type JobStatus struct {
+	Active    int
+	Succeeded int
+	Failed    int
+	Complete  bool
+	Reason    string
+}
+
+func (c *Client) JobStatus(ctx context.Context, namespace, name string) (JobStatus, error) {
+	path := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs/" + url.PathEscape(name)
+	resp, err := c.http.Get(ctx, path)
+	if err != nil {
+		return JobStatus{}, err
+	}
+	if resp.Status == 404 {
+		return JobStatus{}, fmt.Errorf("构建 Job %s/%s 不存在", namespace, name)
+	}
+	if err := resp.EnsureOK("读取构建 Job 状态"); err != nil {
+		return JobStatus{}, err
+	}
+	var payload struct {
+		Status struct {
+			Active    int `json:"active"`
+			Succeeded int `json:"succeeded"`
+			Failed    int `json:"failed"`
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+				Reason string `json:"reason"`
+			} `json:"conditions"`
+		} `json:"status"`
+	}
+	if err := resp.JSON(&payload); err != nil {
+		return JobStatus{}, err
+	}
+	out := JobStatus{
+		Active: payload.Status.Active, Succeeded: payload.Status.Succeeded, Failed: payload.Status.Failed,
+	}
+	for _, cond := range payload.Status.Conditions {
+		if cond.Type == "Failed" && cond.Status == "True" {
+			out.Complete, out.Reason = true, cond.Reason
+			return out, nil
+		}
+	}
+	out.Complete = payload.Status.Succeeded > 0
+	return out, nil
+}
+
+// JobPods 返回属于某 Job 的 Pod 名列表（用于读取构建日志）。
+func (c *Client) JobPods(ctx context.Context, namespace, jobName string) ([]string, error) {
+	label := "job-name=" + jobName
+	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods?labelSelector=" + url.QueryEscape(label)
+	resp, err := c.http.Get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := resp.EnsureOK("读取构建 Pod 列表"); err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := resp.JSON(&payload); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(payload.Items))
+	for _, it := range payload.Items {
+		out = append(out, it.Metadata.Name)
+	}
+	return out, nil
+}
+
+// StreamLogs 流式读取 Pod 日志（follow=true），逐行回调 sink。
+// 这是平台内构建的实时日志来源：Kaniko 的构建输出按行回传，前端 SSE 直接透传。
+// 不走 httpx：httpx 是一次性读全 body 且限长，不适合长日志流。
+func (c *Client) StreamLogs(ctx context.Context, namespace, pod, container string, sink func(line string)) error {
+	if container == "" {
+		container = "kaniko"
+	}
+	query := "follow=true&tailLines=200"
+	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(pod) +
+		"/log?container=" + url.QueryEscape(container) + "&" + query
+
+	httpClient, err := c.streamClient()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == 404 {
+		return fmt.Errorf("Pod %s/%s 尚未就绪或不存在", namespace, pod)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("读取构建日志失败（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		line := scanner.Text()
+		if line != "" {
+			sink(line)
+		}
+	}
+	return scanner.Err()
+}
+
+// streamClient 构造用于流式日志的独立 http.Client（无整体超时，连接建立有超时）。
+func (c *Client) streamClient() (*http.Client, error) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if c.skipTLS {
+		tlsConfig.InsecureSkipVerify = true
+	}
+	if strings.TrimSpace(c.caPEM) != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(c.caPEM)) {
+			return nil, fmt.Errorf("CA 证书不是合法的 PEM")
+		}
+		tlsConfig.RootCAs = pool
+	}
+	transport := &http.Transport{TLSClientConfig: tlsConfig}
+	return &http.Client{Transport: transport, Timeout: 0}, nil
+}
+
+// DeleteJob 删除构建 Job（级联删除其 Pod）。
+func (c *Client) DeleteJob(ctx context.Context, namespace, name string) error {
+	path := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs/" + url.PathEscape(name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	}
+	httpClient, err := c.streamClient()
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == 404 {
+		return nil // 已不存在，视为清理完成
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != 202 {
+		return fmt.Errorf("删除构建 Job 失败（HTTP %d）", resp.StatusCode)
+	}
+	return nil
 }

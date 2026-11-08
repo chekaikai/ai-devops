@@ -45,14 +45,19 @@ type Runner struct {
 	bundle         ports.Bundle
 	log            *slog.Logger
 	resolveJenkins JenkinsResolver
+	resolveBuild   BuildResolver
 	deployers      deploy.Registry
 	verifyImage    ImageVerifier
 }
 
-func NewRunner(repo *Repository, events *EventStore, catalogSvc *catalog.Service, bundle ports.Bundle, log *slog.Logger, resolveJenkins JenkinsResolver, deployers deploy.Registry, verifyImage ImageVerifier) *Runner {
+// BuildResolver 组装一次平台内构建的 BuildSpec。
+// 返回 (nil, nil) 表示「该服务不适用平台构建」，执行器回落原有 Jenkins/mock 路径。
+type BuildResolver func(ctx context.Context, row Row, service catalog.ServiceRow) (*ports.BuildSpec, error)
+
+func NewRunner(repo *Repository, events *EventStore, catalogSvc *catalog.Service, bundle ports.Bundle, log *slog.Logger, resolveJenkins JenkinsResolver, resolveBuild BuildResolver, deployers deploy.Registry, verifyImage ImageVerifier) *Runner {
 	return &Runner{
 		repo: repo, events: events, catalog: catalogSvc, bundle: bundle, log: log,
-		resolveJenkins: resolveJenkins, deployers: deployers, verifyImage: verifyImage,
+		resolveJenkins: resolveJenkins, resolveBuild: resolveBuild, deployers: deployers, verifyImage: verifyImage,
 	}
 }
 
@@ -93,6 +98,10 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	startedAt := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	empty := ""
 	deploying := StatusDeploying
+	// 回滚单用独立的执行态，前端据此区分「正常发布」与「回滚」。
+	if strings.TrimSpace(row.RollbackFrom) != "" {
+		deploying = StatusRollingBack
+	}
 	if err := r.repo.Update(dbctx, releaseID, Patch{
 		Status:        &deploying,
 		StartedAt:     &startedAt,
@@ -100,7 +109,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	}); err != nil {
 		return err
 	}
-	r.events.Publish(dbctx, releaseID, Event{Type: "release.updated", ReleaseID: releaseID, Status: StatusDeploying})
+	r.events.Publish(dbctx, releaseID, Event{Type: "release.updated", ReleaseID: releaseID, Status: deploying})
 
 	mock := r.bundle.Mode != "real"
 	service, _ := r.catalog.MustFind(dbctx, row.ServiceID)
@@ -129,6 +138,18 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 		}
 	}
 
+	// 平台内构建：未绑定 Jenkins、开启了平台构建、且该服务可解析出构建规格时，
+	// 用 Kaniko 引擎替代 CI。这是「不依赖外部 Jenkins」的关键分流点。
+	var buildSpec *ports.BuildSpec
+	if !bound && !row.SkipBuild && r.bundle.Build != nil && r.resolveBuild != nil {
+		spec, err := r.resolveBuild(dbctx, *row, service)
+		if err != nil {
+			r.fail(dbctx, releaseID, steps, fmt.Errorf("解析平台构建配置失败：%w", err))
+			return err
+		}
+		buildSpec = spec
+	}
+
 	targetGroup, targetPort := service.Key, 0
 	if target, targetErr := r.catalog.FindTarget(dbctx, row.ServiceID, row.Env); targetErr == nil && target.AnsibleGroup != "" {
 		targetGroup, targetPort = target.AnsibleGroup, target.Port
@@ -140,12 +161,18 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	if target.Type == deploy.TypeVM && target.AnsibleGroup == "" {
 		target.AnsibleGroup = targetGroup
 	}
+	// 平台内构建产出制品（jar/war）时，把下载 URL 注入部署目标，
+	// 这样虚拟机部署命令里的 {{artifact}} 占位符就是平台生成的签名下载地址。
+	if buildSpec != nil && buildSpec.ArtifactURL != "" {
+		target.Artifact = buildSpec.ArtifactURL
+	}
 	deployReq := deploy.Request{
 		Target: target, ServiceKey: service.Key, ServiceName: service.Name,
 		Version: row.Version, Env: row.Env,
 		Image: releaseImage(*row), Port: targetPort,
 		HealthURL: service.HealthCheckURL, DryRun: row.DryRun,
-		Timeout: 3 * time.Minute,
+		Timeout:     3 * time.Minute,
+		GrayWeights: decodeWeights(row.GrayWeights),
 	}
 	defs := PipelineFor(target.Type, row.SkipBuild)
 	mode := "预演"
@@ -174,6 +201,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			deployReq:      deployReq,
 			skipBuild:      row.SkipBuild,
 			registryID:     row.RegistryID,
+			buildSpec:      buildSpec,
 		}); err != nil {
 			r.fail(dbctx, releaseID, steps, err)
 			return err
@@ -245,6 +273,7 @@ type stepEnv struct {
 	deployReq      deploy.Request
 	skipBuild      bool
 	registryID     string
+	buildSpec      *ports.BuildSpec
 }
 
 func (r *Runner) runStep(ctx context.Context, dbctx context.Context, row Row, step StepRow, env stepEnv) error {
@@ -345,6 +374,24 @@ func (r *Runner) stepArtifact(ctx context.Context, env stepEnv, write func(strin
 }
 
 func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID string, env stepEnv, write func(string)) error {
+	// 平台内构建：未绑定 Jenkins 且解析出构建规格时，用平台引擎。
+	// 构建方式由 spec.Method 决定：K8s 目标走 Kaniko，虚拟机目标走本机 docker build。
+	if !env.boundJenkins && env.buildSpec != nil && r.bundle.Build != nil {
+		switch env.buildSpec.Method {
+		case ports.BuildMethodDocker:
+			write("CI 来源：平台内构建（本机 docker build，供虚拟机部署）")
+		default:
+			write("CI 来源：平台内构建（Kaniko 构建 Pod，不依赖外部 Jenkins）")
+		}
+		write(fmt.Sprintf("构建镜像：%s", env.buildSpec.Destination))
+		if err := r.bundle.Build.Run(ctx, *env.buildSpec, write); err != nil {
+			return err
+		}
+		// 平台构建成功后，把「构建号」留空（没有 Jenkins 构建号），
+		// 后续部署阶段直接使用 buildSpec.Destination 作为镜像。
+		return nil
+	}
+
 	if env.boundJenkins {
 		write("CI 来源：服务绑定的外部 Jenkins 集成（真实构建）")
 	} else {

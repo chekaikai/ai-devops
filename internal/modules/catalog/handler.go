@@ -26,6 +26,8 @@ func (h *Handler) Routes() chi.Router {
 			Put("/bindings", httpapi.Wrap(h.updateBindings))
 		sub.With(httpapi.RequireRole(identity.RoleAdmin, identity.RoleOperator)).
 			Patch("/", httpapi.Wrap(h.updateMeta))
+		sub.With(httpapi.RequireRole(identity.RoleAdmin, identity.RoleOperator)).
+			Patch("/build-config", httpapi.Wrap(h.updateBuildConfig))
 	})
 	return r
 }
@@ -54,6 +56,19 @@ func (h *Handler) updateMeta(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	view, err := h.svc.UpdateMeta(r.Context(), chi.URLParam(r, "serviceID"), in)
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"service": view})
+	return nil
+}
+
+func (h *Handler) updateBuildConfig(w http.ResponseWriter, r *http.Request) error {
+	var in BuildConfigInput
+	if err := httpapi.DecodeJSON(r, &in); err != nil {
+		return err
+	}
+	view, err := h.svc.UpdateBuildConfig(r.Context(), chi.URLParam(r, "serviceID"), in)
 	if err != nil {
 		return err
 	}

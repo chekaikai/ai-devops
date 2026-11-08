@@ -74,6 +74,60 @@ type Jenkins interface {
 	GetBuildStatus(ctx context.Context, job string, buildNo int) (BuildStatus, error)
 }
 
+// BuildSpec 描述一次平台内构建（不依赖外部 Jenkins）。
+type BuildSpec struct {
+	// Method 决定用什么方式构建：kaniko（K8s 构建 Pod）或 docker（本机 docker build）。
+	// K8s 部署目标用 kaniko，虚拟机部署目标用 docker。
+	Method string
+
+	// 构建目标集群（K8s 集群 ID）。kaniko 方法必需；docker 方法留空。
+	ClusterID string
+	// 构建 Job 运行的命名空间，空串用集群/配置默认值。
+	BuildNamespace string
+
+	// 代码源。
+	RepoURL string // 完整 git 地址
+	Branch  string
+	GitCred string // 可选，私有仓库访问凭据（user:token 或 token）
+
+	// 构建定义。
+	DockerfilePath string            // 仓库内 Dockerfile 相对路径，空串 = 根目录
+	BuildArgs      map[string]string // 构建参数
+
+	// 目标镜像（含 tag）。
+	Destination string
+
+	// Registry 推送凭据。
+	RegistryHost     string
+	RegistryUsername string
+	RegistryPassword string
+	RegistryInsecure bool
+
+	// 制品导出（jar / war 部署用）：构建完成后从镜像里拷出该路径的制品文件。
+	// 仅 docker 方法使用；空串表示不导出制品（image 部署）。
+	ArtifactPath string
+	// 制品导出后的本地落盘路径（含文件名），供制品存储使用。
+	// 构建引擎把制品文件写到这里，ArtifactURL 供部署阶段下载。
+	ArtifactDest string
+	// 制品下载地址（部署命令 {{artifact}} 占位符注入的值）。
+	// 非空表示本次构建产出了可下载制品。
+	ArtifactURL string
+}
+
+// 构建方法常量，与 BuildSpec.Method 对应。
+const (
+	BuildMethodKaniko = "kaniko"
+	BuildMethodDocker = "docker"
+)
+
+// BuildEngine 是平台内构建能力接口。
+// 实现（Kaniko 等）负责：拉代码 → 构建镜像 → 推送到仓库，
+// 通过 sink 逐行回传日志，返回最终状态。
+type BuildEngine interface {
+	// Run 执行一次构建，阻塞直到成功或失败。sink 用于实时日志回传。
+	Run(ctx context.Context, spec BuildSpec, sink func(line string)) error
+}
+
 // PlaybookResult 是一次 playbook 执行的结果。
 type PlaybookResult struct {
 	Status string
@@ -95,8 +149,10 @@ type Automation interface {
 
 // Bundle 汇总全部外部能力，便于装配层一次性注入。
 type Bundle struct {
-	Mode     string
-	Metrics  Metrics
-	Jenkins  Jenkins
+	Mode       string
+	Metrics    Metrics
+	Jenkins    Jenkins
 	Automation Automation
+	// Build 是平台内构建引擎；为 nil 表示未开启平台构建。
+	Build BuildEngine
 }

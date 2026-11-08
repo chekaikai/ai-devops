@@ -624,6 +624,11 @@ func (s *Service) toRef(row Row) ports.HostRef {
 
 func (s *Service) toView(row Row, metric *ports.HostMetrics) View {
 	status := row.Status
+	// 最近一次探测失败 → 展示为 offline：数据库里的 status 是纳管时写死的静态值，
+	// 不会因为机器实际下线而自动变化，必须用探测结果覆盖，否则界面的绿点永远不红。
+	if row.LastProbeStatus == "failed" {
+		status = "offline"
+	}
 	// 线上但压力过高 → 展示为 degraded，便于一眼定位热点机。
 	if status == "online" && metric != nil && (metric.CPUPct > 90 || metric.MemPct > 93) {
 		status = "degraded"

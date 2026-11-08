@@ -49,6 +49,7 @@ func (h *Handler) Routes() chi.Router {
 		sub.With(write).Post("/retry", httpapi.Wrap(h.retry))
 		sub.With(write).Post("/cancel", httpapi.Wrap(h.cancel))
 		sub.With(write).Post("/redeploy", httpapi.Wrap(h.redeploy))
+		sub.With(write).Post("/rollback", httpapi.Wrap(h.rollback))
 		sub.Get("/stream", httpapi.Wrap(h.stream))
 	})
 	return r
@@ -85,6 +86,10 @@ type createRequest struct {
 	SkipBuild *bool  `json:"skipBuild"`
 	// Pipeline 是用户在表单里编辑过的 Jenkinsfile；空串 = 平台默认生成。
 	Pipeline string `json:"pipeline"`
+	// ApprovalChain 是多级会签链的级名（如 ["运营审批","安全审批"]）；空为单级。
+	ApprovalChain []string `json:"approvalChain"`
+	// GrayWeights 是灰度放量序列（百分比，如 [10,50,100]）；空为不灰度。
+	GrayWeights []int `json:"grayWeights"`
 }
 
 // redeployRequest 是一键重新发布的入参。所有字段都可省略：
@@ -209,6 +214,8 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 		RegistryID: strings.TrimSpace(target.RegistryID),
 		Image:      image,
 		Pipeline:   req.Pipeline,
+		ApprovalChain: req.ApprovalChain,
+		GrayWeights:   req.GrayWeights,
 	}, actor)
 	if err != nil {
 		return err
@@ -359,6 +366,38 @@ func (h *Handler) retry(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"release": view})
+	return nil
+}
+
+// rollbackRequest 是指定版本回滚的入参。
+type rollbackRequest struct {
+	// ToVersion 是回滚目标版本；留空则回滚到来源单的版本。
+	ToVersion string `json:"toVersion"`
+	// GrayWeights 可选灰度序列；空为一次性全量回滚。
+	GrayWeights []int `json:"grayWeights"`
+}
+
+// rollback 从历史发布单回滚到指定版本。回滚是应急操作，自动放行并立即执行。
+func (h *Handler) rollback(w http.ResponseWriter, r *http.Request) error {
+	var req rollbackRequest
+	if r.ContentLength > 0 {
+		if err := httpapi.DecodeJSON(r, &req); err != nil {
+			return err
+		}
+	}
+	if req.ToVersion != "" && !versionPattern.MatchString(strings.TrimSpace(req.ToVersion)) {
+		return apperr.Validation("回滚目标版本号需形如 v1.4.2 或 1.4.2", nil)
+	}
+
+	actor, _ := httpapi.UserFrom(r.Context())
+	view, err := h.svc.Rollback(r.Context(), chi.URLParam(r, "releaseID"), RollbackInput{
+		ToVersion:   strings.TrimSpace(req.ToVersion),
+		GrayWeights: req.GrayWeights,
+	}, actor)
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusCreated, map[string]any{"release": view})
 	return nil
 }
 

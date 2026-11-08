@@ -27,6 +27,10 @@ type ServiceRow struct {
 	// ArtifactType 描述虚拟机如何交付制品：image / jar / war，默认 image。
 	ArtifactType   string
 	HealthCheckURL string
+	// 平台内构建配置（不依赖外部 Jenkins）：
+	DockerfilePath string // 仓库内 Dockerfile 相对路径，空串 = 根目录 Dockerfile
+	BuildArgs      string // JSON 数组，形如 ["K=V","A=B"]
+	GitCredential  string // git 访问凭据密文，空串 = 公开仓库或走 GitLab 集成
 	CreatedAt      string
 }
 
@@ -48,7 +52,8 @@ func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 
 // List 返回全部服务。
 func (r *Repository) List(ctx context.Context) ([]ServiceRow, error) {
-	const q = `SELECT id, key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url, created_at
+	const q = `SELECT id, key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url,
+		dockerfile_path, build_args, git_credential, created_at
 		FROM services ORDER BY key`
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
@@ -60,7 +65,8 @@ func (r *Repository) List(ctx context.Context) ([]ServiceRow, error) {
 	for rows.Next() {
 		var s ServiceRow
 		if err := rows.Scan(&s.ID, &s.Key, &s.Name, &s.Owner, &s.RepoURL,
-			&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL, &s.CreatedAt); err != nil {
+			&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL,
+			&s.DockerfilePath, &s.BuildArgs, &s.GitCredential, &s.CreatedAt); err != nil {
 			return nil, fmt.Errorf("扫描服务失败: %w", err)
 		}
 		out = append(out, s)
@@ -70,11 +76,13 @@ func (r *Repository) List(ctx context.Context) ([]ServiceRow, error) {
 
 // FindByID 返回单个服务，不存在时返回 (nil, nil)。
 func (r *Repository) FindByID(ctx context.Context, id string) (*ServiceRow, error) {
-	const q = `SELECT id, key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url, created_at
+	const q = `SELECT id, key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url,
+		dockerfile_path, build_args, git_credential, created_at
 		FROM services WHERE id = ?`
 	var s ServiceRow
 	err := r.db.QueryRowContext(ctx, q, id).Scan(&s.ID, &s.Key, &s.Name, &s.Owner, &s.RepoURL,
-		&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL, &s.CreatedAt)
+		&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL,
+		&s.DockerfilePath, &s.BuildArgs, &s.GitCredential, &s.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -125,6 +133,19 @@ func (r *Repository) FindTarget(ctx context.Context, serviceID, env string) (*Ta
 func (r *Repository) UpdateMeta(ctx context.Context, id string, runtime, deployMode, artifactType, healthURL string) error {
 	const q = `UPDATE services SET runtime = ?, deploy_mode = ?, artifact_type = ?, health_check_url = ? WHERE id = ?`
 	res, err := r.db.ExecContext(ctx, q, runtime, deployMode, artifactType, healthURL, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return apperr.NotFound("服务")
+	}
+	return nil
+}
+
+// UpdateBuildConfig 更新服务的平台内构建配置（Dockerfile 路径 / 构建参数 / git 凭据密文）。
+func (r *Repository) UpdateBuildConfig(ctx context.Context, id, dockerfilePath, buildArgs, gitCredential string) error {
+	const q = `UPDATE services SET dockerfile_path = ?, build_args = ?, git_credential = ? WHERE id = ?`
+	res, err := r.db.ExecContext(ctx, q, dockerfilePath, buildArgs, gitCredential, id)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -70,6 +71,17 @@ type View struct {
 	// Pipeline 是这条发布单用到的 Jenkinsfile。空串表示平台默认生成，
 	// 非空则是用户在发布表单里编辑过、存档留痕的那一份。
 	Pipeline string `json:"pipeline"`
+	// ApprovalChain 是多级会签链的级名；空数组表示单级审批。
+	ApprovalChain []string `json:"approvalChain"`
+	// ApprovalProgress 表示会签进度：第几级 / 共几级。单级时 1/1。
+	ApprovalSeq     int    `json:"approvalSeq"`
+	ApprovalTotal   int    `json:"approvalTotal"`
+	ApprovalLevel   string `json:"approvalLevel"`
+	// GrayWeights 是灰度放量序列（百分比）；空数组表示不灰度。
+	GrayWeights []int `json:"grayWeights"`
+	// RollbackFrom 是回滚来源发布单 id；RollbackToVersion 是回滚目标版本。
+	RollbackFrom      string `json:"rollbackFrom"`
+	RollbackToVersion string `json:"rollbackToVersion"`
 }
 
 // CreateInput 是创建发布单的入参（已通过 handler 校验）。
@@ -89,6 +101,12 @@ type CreateInput struct {
 	Image string
 	// Pipeline 是用户编辑过的 Jenkinsfile。空串 = 用平台默认生成。
 	Pipeline string
+	// ApprovalChain 是多级会签链的级名（如 ["运营审批","安全审批"]）。
+	// 空或长度为 1 时退化为单级审批。
+	ApprovalChain []string
+	// GrayWeights 是灰度放量序列（百分比，如 [10,50,100]）。
+	// 空表示一次性全量发布，不灰度。
+	GrayWeights []int
 }
 
 // RedeployInput 是「一键重新发布」允许覆盖的少量参数。
@@ -244,6 +262,15 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 	}
 	commit := "sha-" + randomHex(4)
 
+	// 会签链：清洗后落库。空链退化为单级审批。
+	chain := normalizeChain(in.ApprovalChain)
+	chainTotal := 1
+	if len(chain) > 0 {
+		chainTotal = len(chain)
+	}
+	// 灰度序列：清洗后落库。空表示不灰度。
+	weights := normalizeWeights(in.GrayWeights)
+
 	// 绑定了 GitLab 的服务取真实提交；未绑定或上游暂时不可达时回落到占位值，
 	// 不能因为代码仓库抖动就让整个发布流程提不了单。
 	if s.commits != nil {
@@ -293,6 +320,8 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 			RedeployFrom:    in.RedeployFrom,
 			Image:           image,
 			Pipeline:        in.Pipeline,
+			ApprovalChain:   encodeChain(chain),
+			GrayWeights:     encodeWeights(weights),
 		}); err != nil {
 			return err
 		}
@@ -303,6 +332,9 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 			RequestedBy:     actor.ID,
 			RequestedByName: actor.Name,
 			CreatedAt:       now,
+			Seq:             1,
+			Total:           chainTotal,
+			LevelName:       levelName(chain, 0),
 		}); err != nil {
 			return err
 		}
@@ -498,7 +530,9 @@ func pipelineForRedeploy(tmpl Row, in RedeployInput) string {
 	return tmpl.Pipeline
 }
 
-// Approve 审批通过并把任务投递给执行器。HTTP 立即返回，流水线异步跑。
+// Approve 审批通过。多级会签时逐级推进：本级通过后若还有下一级，发布单保持在
+// pending_approval 等待下一级审批；最后一级通过后才把任务投递给执行器。
+// HTTP 立即返回，流水线异步跑。
 func (s *Service) Approve(ctx context.Context, approvalID string, actor identity.User, comment string) (View, error) {
 	approval, release, err := s.loadDecision(ctx, approvalID)
 	if err != nil {
@@ -509,34 +543,51 @@ func (s *Service) Approve(ctx context.Context, approvalID string, actor identity
 	}
 
 	now := clock.Now()
+	// 是否是最后一级会签：Seq 已到达 Total（1-based 序号）。
+	finalLevel := approval.Seq >= approval.Total
+
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := s.approvals.Decide(ctx, tx, approvalID, approvals.StatusApproved, actor.ID, actor.Name, comment); err != nil {
-			return err
+		if finalLevel {
+			if err := s.approvals.Decide(ctx, tx, approvalID, approvals.StatusApproved, actor.ID, actor.Name, comment); err != nil {
+				return err
+			}
+			status := StatusApproved
+			return s.repo.UpdateInTx(ctx, tx, release.ID, Patch{
+				Status:         &status,
+				ApprovedBy:     &actor.ID,
+				ApprovedByName: &actor.Name,
+				ApprovedAt:     &now,
+			})
 		}
-		status := StatusApproved
-		return s.repo.UpdateInTx(ctx, tx, release.ID, Patch{
-			Status:         &status,
-			ApprovedBy:     &actor.ID,
-			ApprovedByName: &actor.Name,
-			ApprovedAt:     &now,
-		})
+		// 中间级：记录本级决策，推进会签链到下一级，发布单保持待审批。
+		return s.approvals.Advance(ctx, tx, approvalID, actor.ID, actor.Name, comment)
 	})
 	if err != nil {
 		return View{}, err
 	}
 
-	approveDetail := fmt.Sprintf("%s %s → %s 审批通过%s", release.ServiceKey, release.Version, release.Env, commentSuffix(comment))
-	if auth.IsSelfApproval(approval.RequestedBy, actor.ID) {
-		approveDetail += "（管理员自审，已豁免职责分离）"
-	}
-	s.recordAudit(ctx, actor, "release.approve", release.ID, approveDetail)
+	if finalLevel {
+		approveDetail := fmt.Sprintf("%s %s → %s 审批通过%s", release.ServiceKey, release.Version, release.Env, commentSuffix(comment))
+		if auth.IsSelfApproval(approval.RequestedBy, actor.ID) {
+			approveDetail += "（管理员自审，已豁免职责分离）"
+		}
+		s.recordAudit(ctx, actor, "release.approve", release.ID, approveDetail)
 
-	// 投递任务：即使进程此刻崩溃，任务仍在表里，重启后会被重新领取。
-	if _, err := s.jobs.Enqueue(ctx, jobs.KindRelease, release.ID); err != nil {
-		return View{}, err
+		// 投递任务：即使进程此刻崩溃，任务仍在表里，重启后会被重新领取。
+		if _, err := s.jobs.Enqueue(ctx, jobs.KindRelease, release.ID); err != nil {
+			return View{}, err
+		}
+		s.events.Publish(ctx, release.ID, Event{Type: "release.updated", ReleaseID: release.ID, Status: StatusApproved})
+		s.log.Info("发布单审批通过", "releaseId", release.ID, "approver", actor.ID)
+	} else {
+		nextSeq := approval.Seq + 1
+		nextName := levelName(decodeChain(release.ApprovalChain), nextSeq-1)
+		s.recordAudit(ctx, actor, "release.approve.level",
+			release.ID, fmt.Sprintf("会签第 %d/%d 级通过%s，流转到第 %d 级（%s）",
+				approval.Seq, approval.Total, commentSuffix(comment), nextSeq, nextName))
+		s.events.Publish(ctx, release.ID, Event{Type: "release.updated", ReleaseID: release.ID, Status: StatusPendingApproval})
+		s.log.Info("会签推进", "releaseId", release.ID, "level", approval.Seq, "total", approval.Total, "approver", actor.ID)
 	}
-	s.events.Publish(ctx, release.ID, Event{Type: "release.updated", ReleaseID: release.ID, Status: StatusApproved})
-	s.log.Info("发布单审批通过", "releaseId", release.ID, "approver", actor.ID)
 
 	return s.Detail(ctx, release.ID)
 }
@@ -609,6 +660,100 @@ func (s *Service) Retry(ctx context.Context, releaseID string, actor identity.Us
 	s.log.Info("发布单重试", "releaseId", releaseID, "operator", actor.ID)
 
 	return s.Detail(ctx, releaseID)
+}
+
+// RollbackInput 是指定版本回滚的入参。
+type RollbackInput struct {
+	// ToVersion 是回滚目标版本。留空时由 handler 从目标发布单推导。
+	ToVersion string
+	// GrayWeights 可选：回滚也支持灰度放量；空表示一次性回滚。
+	GrayWeights []int
+}
+
+// Rollback 从历史发布单回滚到指定版本。
+//
+// 回滚本质是「一次反向发布」：创建一条新的回滚单，复用目标坐标，把镜像
+// 换成回滚目标版本，然后立即投递执行（回滚也要走审批？不——回滚是应急
+// 操作，走审批会让故障现场拖得更久；这里沿用「一键发布」的自动放行语义，
+// 但完整落库、留审计，保证可追溯）。
+func (s *Service) Rollback(ctx context.Context, sourceID string, in RollbackInput, actor identity.User) (View, error) {
+	src, err := s.repo.FindByID(ctx, sourceID)
+	if err != nil {
+		return View{}, err
+	}
+	if src == nil {
+		return View{}, apperr.NotFound("发布单")
+	}
+	// 只有成功的发布单才有「可回滚」的目标；失败/取消/驳回的没有稳定的线上版本。
+	if src.Status != StatusSuccess {
+		return View{}, apperr.StateInvalid("只有成功状态的发布单可回滚，当前为 " + src.Status)
+	}
+	if isRollback(src.RollbackFrom) {
+		return View{}, apperr.StateInvalid("不能对回滚单再次回滚，请选择一条原始发布单")
+	}
+
+	// 回滚目标版本：显式指定 > 来源单的版本 > 来源单的 redeploy 版本。
+	toVersion := strings.TrimSpace(in.ToVersion)
+	if toVersion == "" {
+		toVersion = src.Version
+	}
+	if !versionPattern.MatchString(toVersion) {
+		return View{}, apperr.Validation("回滚目标版本号需形如 v1.4.2 或 1.4.2", nil)
+	}
+
+	// 目标镜像：用回滚目标版本重新推导（复用来源单的目标坐标与镜像仓库）。
+	target := src.Target
+	target.HostIDs = append([]string{}, src.Target.HostIDs...)
+	image := target.Image(src.ServiceKey, toVersion)
+
+	weights := normalizeWeights(in.GrayWeights)
+
+	// 回滚直接走 create（autoApprove=true），复用既有目标与镜像仓库配置。
+	view, err := s.create(ctx, CreateInput{
+		ServiceID:    src.ServiceID,
+		Env:          src.Env,
+		Version:      toVersion,
+		Branch:       src.Branch,
+		Target:       target,
+		DryRun:       false,
+		SkipBuild:    true,
+		RegistryID:   src.RegistryID,
+		RedeployFrom: src.ID,
+		Image:        image,
+		Pipeline:     src.Pipeline,
+		GrayWeights:  weights,
+	}, actor, true)
+	if err != nil {
+		return View{}, err
+	}
+
+	// 标记回滚单：来源 + 目标版本。
+	if err := s.repo.Update(ctx, view.ID, Patch{}); err != nil {
+		return View{}, err
+	}
+	// 用原生 SQL 一次性写回滚标记，避免给 Patch 加太多一次性字段。
+	if err := s.markRollback(ctx, view.ID, src.ID, toVersion); err != nil {
+		return View{}, err
+	}
+	s.recordAudit(ctx, actor, "release.rollback", view.ID,
+		fmt.Sprintf("回滚：%s %s 从 %s 回滚到 %s", src.ServiceKey, src.Env, src.Version, toVersion))
+	s.log.Info("已发起回滚", "rollbackId", view.ID, "from", src.ID, "toVersion", toVersion)
+
+	return s.Detail(ctx, view.ID)
+}
+
+// markRollback 写回滚标记。放 repository 里更合适，但为避免 Patch 膨胀，
+// 这里用 service 持有的 db 直接执行一条定点更新。
+func (s *Service) markRollback(ctx context.Context, id, fromID, toVersion string) error {
+	const q = `UPDATE releases SET rollback_from = ?, rollback_to_version = ? WHERE id = ?`
+	if _, err := s.db.ExecContext(ctx, q, fromID, toVersion, id); err != nil {
+		return fmt.Errorf("写入回滚标记失败: %w", err)
+	}
+	return nil
+}
+
+func isRollback(rollbackFrom string) bool {
+	return strings.TrimSpace(rollbackFrom) != ""
 }
 
 // Cancel 取消发布单。
@@ -753,7 +898,26 @@ func (s *Service) toView(ctx context.Context, row Row, includeSteps bool) View {
 		CreatedAt:       row.CreatedAt,
 		UpdatedAt:       row.UpdatedAt,
 		Steps:           steps,
-		Running:         row.Status == StatusDeploying || row.Status == StatusApproved,
+		Running:         row.Status == StatusDeploying || row.Status == StatusApproved || row.Status == StatusRollingBack,
+		ApprovalChain:   decodeChain(row.ApprovalChain),
+		GrayWeights:     decodeWeights(row.GrayWeights),
+		RollbackFrom:    row.RollbackFrom,
+		RollbackToVersion: row.RollbackToVersion,
+	}
+	// 会签进度：从审批单读当前级次（详情页需要展示「第几级/共几级」）。
+	if approval, err := s.approvals.FindByRelease(ctx, row.ID); err == nil && approval != nil {
+		view.ApprovalSeq = approval.Seq
+		view.ApprovalTotal = approval.Total
+		view.ApprovalLevel = approval.LevelName
+		if view.ApprovalLevel == "" && len(view.ApprovalChain) > 0 && approval.Seq <= len(view.ApprovalChain) {
+			view.ApprovalLevel = view.ApprovalChain[approval.Seq-1]
+		}
+	}
+	if view.ApprovalSeq == 0 {
+		view.ApprovalSeq = 1
+	}
+	if view.ApprovalTotal == 0 {
+		view.ApprovalTotal = 1
 	}
 	if row.HasBuildNo {
 		buildNo := row.JenkinsBuildNo
@@ -790,6 +954,116 @@ func randomHex(n int) string {
 		return fmt.Sprintf("%x", time.Now().UnixNano())[:n*2]
 	}
 	return hex.EncodeToString(buf)
+}
+
+// ── 会签链 / 灰度序列的 JSON 序列化 ─────────────────────────
+
+func encodeChain(chain []string) string {
+	if len(chain) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(chain)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeChain(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func encodeWeights(weights []int) string {
+	if len(weights) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(weights)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeWeights(raw string) []int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []int
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// normalizeWeights 清洗灰度序列：去掉 0 与重复、按升序排列、补上 100 收尾。
+// 返回空切片表示「不灰度」。非法值（<=0 或 >100）会被剔除。
+func normalizeWeights(weights []int) []int {
+	if len(weights) == 0 {
+		return nil
+	}
+	seen := map[int]bool{}
+	out := make([]int, 0, len(weights)+1)
+	for _, w := range weights {
+		if w <= 0 || w > 100 || seen[w] {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	// 升序排列保证灰度只能「逐渐放量」，不能先 100% 再缩回 10%。
+	sortInts(out)
+	// 没有 100 收尾时补上，保证灰度最终能全量接管流量。
+	if out[len(out)-1] != 100 {
+		out = append(out, 100)
+	}
+	return out
+}
+
+func sortInts(a []int) {
+	for i := 1; i < len(a); i++ {
+		for j := i; j > 0 && a[j] < a[j-1]; j-- {
+			a[j], a[j-1] = a[j-1], a[j]
+		}
+	}
+}
+
+// normalizeChain 清洗会签链：去掉空白级名，去重。
+// 返回 nil 表示退化为单级审批。
+func normalizeChain(chain []string) []string {
+	if len(chain) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(chain))
+	for _, name := range chain {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+// levelName 返回会签链第 seq（0-based）级的名称；链为空时返回空串。
+func levelName(chain []string, seq int) string {
+	if seq < 0 || seq >= len(chain) {
+		return ""
+	}
+	return chain[seq]
 }
 
 func nullable(s string) *string {

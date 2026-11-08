@@ -34,6 +34,12 @@ type Row struct {
 	Comment         string
 	DecidedAt       string
 	CreatedAt       string
+	// Seq 表示当前走到会签链的第几级（从 1 开始）；Total 表示总级数。
+	// Total=1 时退化为单级审批。
+	Seq   int
+	Total int
+	// LevelName 是当前级的名称（如「运营审批」「安全审批」），空串表示单级。
+	LevelName string
 }
 
 // RowWithRelease 带发布单与服务信息，供待办列表直接渲染。
@@ -55,10 +61,10 @@ func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 // Insert 必须在发布单的同一事务里写入，否则会出现「有发布单没审批单」的孤儿数据。
 func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, row Row) error {
 	const q = `INSERT INTO approvals (id, release_id, status, requested_by, requested_by_name,
-		decided_by, decided_by_name, comment, decided_at, created_at)
-		VALUES (?, ?, ?, ?, ?, NULL, NULL, '', NULL, ?)`
+		decided_by, decided_by_name, comment, decided_at, created_at, seq, total, level_name)
+		VALUES (?, ?, ?, ?, ?, NULL, NULL, '', NULL, ?, ?, ?, ?)`
 	_, err := tx.ExecContext(ctx, q, row.ID, row.ReleaseID, row.Status,
-		row.RequestedBy, row.RequestedByName, row.CreatedAt)
+		row.RequestedBy, row.RequestedByName, row.CreatedAt, row.Seq, row.Total, row.LevelName)
 	if err != nil {
 		return fmt.Errorf("写入审批单失败: %w", err)
 	}
@@ -68,7 +74,7 @@ func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, row Row) error {
 // FindByID 查询审批单，不存在时返回 (nil, nil)。
 func (r *Repository) FindByID(ctx context.Context, id string) (*Row, error) {
 	const q = `SELECT id, release_id, status, requested_by, requested_by_name,
-		decided_by, decided_by_name, comment, decided_at, created_at
+		decided_by, decided_by_name, comment, decided_at, created_at, seq, total, level_name
 		FROM approvals WHERE id = ?`
 	return r.scanOne(r.db.QueryRowContext(ctx, q, id))
 }
@@ -76,7 +82,7 @@ func (r *Repository) FindByID(ctx context.Context, id string) (*Row, error) {
 // FindByRelease 查询某发布单最新的审批单。
 func (r *Repository) FindByRelease(ctx context.Context, releaseID string) (*Row, error) {
 	const q = `SELECT id, release_id, status, requested_by, requested_by_name,
-		decided_by, decided_by_name, comment, decided_at, created_at
+		decided_by, decided_by_name, comment, decided_at, created_at, seq, total, level_name
 		FROM approvals WHERE release_id = ? ORDER BY created_at DESC LIMIT 1`
 	return r.scanOne(r.db.QueryRowContext(ctx, q, releaseID))
 }
@@ -88,7 +94,8 @@ func (r *Repository) scanOne(scanner interface{ Scan(...any) error }) (*Row, err
 		decidedAt                    sql.NullString
 	)
 	err := scanner.Scan(&row.ID, &row.ReleaseID, &row.Status, &row.RequestedBy, &row.RequestedByName,
-		&decidedBy, &decidedByName, &row.Comment, &decidedAt, &row.CreatedAt)
+		&decidedBy, &decidedByName, &row.Comment, &decidedAt, &row.CreatedAt,
+		&row.Seq, &row.Total, &row.LevelName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -111,10 +118,22 @@ func (r *Repository) Decide(ctx context.Context, tx *sql.Tx, id, status, decided
 	return nil
 }
 
+// Advance 推进会签链到下一级：更新当前级的决策结果，并把 seq 加一。
+// 用于多级会签里「本级通过但还没到最后一层」的场景。
+func (r *Repository) Advance(ctx context.Context, tx *sql.Tx, id string, decidedBy, decidedByName, comment string) error {
+	const q = `UPDATE approvals SET decided_by = ?, decided_by_name = ?, comment = ?, decided_at = ?, seq = seq + 1
+		WHERE id = ?`
+	if _, err := tx.ExecContext(ctx, q, decidedBy, decidedByName, comment, clock.Now(), id); err != nil {
+		return fmt.Errorf("推进会签链失败: %w", err)
+	}
+	return nil
+}
+
 // List 返回审批列表（最多 100 条），status 为空表示全部。
 func (r *Repository) List(ctx context.Context, status string) ([]RowWithRelease, error) {
 	q := `SELECT a.id, a.release_id, a.status, a.requested_by, a.requested_by_name,
 			a.decided_by, a.decided_by_name, a.comment, a.decided_at, a.created_at,
+			a.seq, a.total, a.level_name,
 			s.name, s.key, r.env, r.version, r.status
 		FROM approvals a
 		JOIN releases r ON r.id = a.release_id
@@ -141,6 +160,7 @@ func (r *Repository) List(ctx context.Context, status string) ([]RowWithRelease,
 		)
 		if err := rows.Scan(&item.ID, &item.ReleaseID, &item.Status, &item.RequestedBy, &item.RequestedByName,
 			&decidedBy, &decidedByName, &item.Comment, &decidedAt, &item.CreatedAt,
+			&item.Seq, &item.Total, &item.LevelName,
 			&item.ServiceName, &item.ServiceKey, &item.Env, &item.Version, &item.ReleaseStatus); err != nil {
 			return nil, fmt.Errorf("扫描审批单失败: %w", err)
 		}

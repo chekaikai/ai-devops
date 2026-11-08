@@ -436,6 +436,39 @@ func (s *Service) mustFind(ctx context.Context, id string) (Row, error) {
 	return *row, nil
 }
 
+// PushCredential 返回某仓库的推送凭据（明文），供平台内构建引擎推镜像用。
+// 只供内部构建链路调用，绝不通过 HTTP 暴露。registryID 为空时返回零值（不阻断）。
+type PushCredential struct {
+	Host     string
+	Username string
+	Password string
+	Insecure bool
+}
+
+func (s *Service) PushCredential(ctx context.Context, registryID string) (PushCredential, error) {
+	if strings.TrimSpace(registryID) == "" {
+		return PushCredential{}, nil
+	}
+	row, err := s.mustFind(ctx, registryID)
+	if err != nil {
+		return PushCredential{}, err
+	}
+	if row.Demo {
+		return PushCredential{}, nil
+	}
+	password, err := s.cipher.Decrypt(row.Password)
+	if err != nil {
+		return PushCredential{}, err
+	}
+	return PushCredential{
+		Host:     row.Host(),
+		Username: row.Username,
+		Password: password,
+		Insecure: row.InsecureTLS,
+	}, nil
+}
+
+
 func (s *Service) record(ctx context.Context, actor identity.User, action, targetID, detail string) {
 	if s.audit == nil {
 		return

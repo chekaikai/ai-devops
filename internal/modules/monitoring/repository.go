@@ -232,12 +232,17 @@ func scanPanel(s interface{ Scan(...any) error }) (PanelRow, error) {
 type PlatformKPI struct {
 	Hosts          int `json:"hosts"`
 	OnlineHosts    int `json:"onlineHosts"`
+	OfflineHosts   int `json:"offlineHosts"`
+	DegradedHosts  int `json:"degradedHosts"`
 	Services       int `json:"services"`
 	Clusters       int `json:"clusters"`
+	HealthyCluster int `json:"healthyClusters"`
 	Datasources    int `json:"datasources"`
+	HealthyDatasource int `json:"healthyDatasources"`
 	RunningRelease int `json:"runningRelease"`
 	PendingApprove int `json:"pendingApprove"`
 	FailedRelease  int `json:"failedRelease"`
+	SuccessRelease int `json:"successRelease"`
 	OpenFindings   int `json:"openFindings"`
 }
 
@@ -245,17 +250,23 @@ func (r *Repository) KPI(ctx context.Context) (PlatformKPI, error) {
 	var out PlatformKPI
 	const q = `SELECT
 		(SELECT COUNT(*) FROM hosts),
-		(SELECT COUNT(*) FROM hosts WHERE status = 'online'),
+		(SELECT COUNT(*) FROM hosts WHERE status = 'online' AND (last_probe_status IS NULL OR last_probe_status = '' OR last_probe_status = 'ok')),
+		(SELECT COUNT(*) FROM hosts WHERE status = 'offline' OR last_probe_status = 'failed'),
+		(SELECT COUNT(*) FROM hosts WHERE status = 'degraded'),
 		(SELECT COUNT(*) FROM services),
 		(SELECT COUNT(*) FROM k8s_clusters WHERE enabled = 1),
+		(SELECT COUNT(*) FROM k8s_clusters WHERE enabled = 1 AND last_status = 'ok'),
 		(SELECT COUNT(*) FROM prom_datasources WHERE enabled = 1),
+		(SELECT COUNT(*) FROM prom_datasources WHERE enabled = 1 AND last_status = 'ok'),
 		(SELECT COUNT(*) FROM releases WHERE status = 'deploying'),
 		(SELECT COUNT(*) FROM releases WHERE status = 'pending_approval'),
 		(SELECT COUNT(*) FROM releases WHERE status = 'failed'),
+		(SELECT COUNT(*) FROM releases WHERE status = 'success'),
 		(SELECT COUNT(*) FROM aiops_findings WHERE status = 'open')`
-	if err := r.db.QueryRowContext(ctx, q).Scan(&out.Hosts, &out.OnlineHosts, &out.Services,
-		&out.Clusters, &out.Datasources, &out.RunningRelease, &out.PendingApprove,
-		&out.FailedRelease, &out.OpenFindings); err != nil {
+	if err := r.db.QueryRowContext(ctx, q).Scan(&out.Hosts, &out.OnlineHosts, &out.OfflineHosts,
+		&out.DegradedHosts, &out.Services, &out.Clusters, &out.HealthyCluster,
+		&out.Datasources, &out.HealthyDatasource, &out.RunningRelease, &out.PendingApprove,
+		&out.FailedRelease, &out.SuccessRelease, &out.OpenFindings); err != nil {
 		return PlatformKPI{}, err
 	}
 	return out, nil

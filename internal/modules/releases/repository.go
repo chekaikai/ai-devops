@@ -28,6 +28,9 @@ const (
 	StatusFailed          = "failed"
 	StatusRejected        = "rejected"
 	StatusCancelled       = "cancelled"
+	// StatusRollingBack 是「指定版本回滚」的执行态：
+	// 回滚单创建后即进入该状态，由执行器把目标版本重新部署上去。
+	StatusRollingBack = "rolling_back"
 )
 
 // 流水线步骤状态。
@@ -76,6 +79,16 @@ type Row struct {
 	// Pipeline 是用户编辑过的 Jenkinsfile 快照。
 	// 空串表示「用平台默认生成」，非空则原样存档，下次发布继续沿用。
 	Pipeline string
+	// ApprovalChain 是多级会签链的级名（JSON 数组，如 ["运营","运维","安全"]）。
+	// 空串或 "[]" 表示单级审批，行为与旧版完全一致。
+	ApprovalChain string
+	// GrayWeights 是灰度放量序列（JSON 数组，如 [10,50,100]，百分比）。
+	// 空串或 "[]" 表示一次性全量发布（不灰度）。
+	GrayWeights string
+	// RollbackFrom 是回滚来源发布单 id，空串表示本单不是回滚单。
+	RollbackFrom string
+	// RollbackToVersion 是回滚目标版本，仅在回滚单上非空。
+	RollbackToVersion string
 }
 
 // StepRow 是流水线的一步。
@@ -121,6 +134,8 @@ type Patch struct {
 	StartedAt      *string
 	FinishedAt     *string
 	UpdatedAt      *string
+	// GrayWeights 更新灰度序列（回滚单用）。
+	GrayWeights *string
 }
 
 type Repository struct {
@@ -134,6 +149,7 @@ const selectRelease = `SELECT r.id, r.service_id, r.env, r.version, r.branch, r.
 	r.reject_reason, r.jenkins_build_no, r.failure_reason, r.started_at, r.finished_at,
 	r.created_at, r.updated_at, r.target_type, r.target_json, r.dry_run,
 	r.skip_build, r.registry_id, r.redeploy_from, r.image, r.pipeline,
+	r.approval_chain, r.gray_weights, r.rollback_from, r.rollback_to_version,
 	s.name, s.key, s.jenkins_job
 	FROM releases r JOIN services s ON s.id = r.service_id`
 
@@ -146,6 +162,8 @@ func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
 		buildNo                                sql.NullInt64
 		targetJSON                             sql.NullString
 		dryRun, skipBuild                      sql.NullInt64
+		approvalChain, grayWeights             sql.NullString
+		rollbackFrom, rollbackToVersion        sql.NullString
 	)
 	err := scanner.Scan(
 		&row.ID, &row.ServiceID, &row.Env, &row.Version, &row.Branch, &row.CommitSHA, &row.Status,
@@ -153,6 +171,7 @@ func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
 		&rejectReason, &buildNo, &failureReason, &startedAt, &finishedAt,
 		&row.CreatedAt, &row.UpdatedAt, &row.TargetType, &targetJSON, &dryRun,
 		&skipBuild, &row.RegistryID, &row.RedeployFrom, &row.Image, &row.Pipeline,
+		&approvalChain, &grayWeights, &rollbackFrom, &rollbackToVersion,
 		&row.ServiceName, &row.ServiceKey, &row.JenkinsJob,
 	)
 	if err != nil {
@@ -169,6 +188,10 @@ func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
 		row.JenkinsBuildNo = int(buildNo.Int64)
 		row.HasBuildNo = true
 	}
+	row.ApprovalChain = approvalChain.String
+	row.GrayWeights = grayWeights.String
+	row.RollbackFrom = rollbackFrom.String
+	row.RollbackToVersion = rollbackToVersion.String
 	// 历史发布单没有目标列，统一按「虚拟机 / 预演」解释，保证老数据可读。
 	row.DryRun = true
 	parsed, parseErr := deploy.ParseTarget(targetJSON.String)
@@ -253,13 +276,15 @@ func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, row Row) error {
 	const q = `INSERT INTO releases (id, service_id, env, version, branch, commit_sha, status,
 		requested_by, requested_by_name, approved_by, approved_by_name, approved_at,
 		reject_reason, jenkins_build_no, failure_reason, started_at, finished_at, created_at, updated_at,
-		target_type, target_json, dry_run, skip_build, registry_id, redeploy_from, image, pipeline)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		target_type, target_json, dry_run, skip_build, registry_id, redeploy_from, image, pipeline,
+		approval_chain, gray_weights, rollback_from, rollback_to_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := tx.ExecContext(ctx, q,
 		row.ID, row.ServiceID, row.Env, row.Version, row.Branch, row.CommitSHA, row.Status,
 		row.RequestedBy, row.RequestedByName, row.CreatedAt, row.UpdatedAt,
 		row.TargetType, row.Target.JSON(), boolInt(row.DryRun),
-		boolInt(row.SkipBuild), row.RegistryID, row.RedeployFrom, row.Image, row.Pipeline)
+		boolInt(row.SkipBuild), row.RegistryID, row.RedeployFrom, row.Image, row.Pipeline,
+		row.ApprovalChain, row.GrayWeights, row.RollbackFrom, row.RollbackToVersion)
 	if err != nil {
 		return fmt.Errorf("写入发布单失败: %w", err)
 	}
@@ -302,6 +327,9 @@ func (r *Repository) Update(ctx context.Context, id string, p Patch) error {
 	}
 	if p.FinishedAt != nil {
 		add("finished_at = ?", nullIfEmpty(*p.FinishedAt))
+	}
+	if p.GrayWeights != nil {
+		add("gray_weights = ?", *p.GrayWeights)
 	}
 	add("updated_at = ?", clock.Now())
 
@@ -494,7 +522,7 @@ func (r *Repository) LatestTerminal(ctx context.Context, serviceID, env string) 
 
 // HasActive 判断某服务在某环境是否已有进行中的发布单。
 func (r *Repository) HasActive(ctx context.Context, serviceID, env string) (*Row, error) {
-	q := selectRelease + ` WHERE r.service_id = ? AND r.env = ? AND r.status IN ('pending_approval','approved','deploying')
+	q := selectRelease + ` WHERE r.service_id = ? AND r.env = ? AND r.status IN ('pending_approval','approved','deploying','rolling_back')
 		ORDER BY r.created_at DESC LIMIT 1`
 	row, err := scanRow(r.db.QueryRowContext(ctx, q, serviceID, env))
 	if errors.Is(err, sql.ErrNoRows) {

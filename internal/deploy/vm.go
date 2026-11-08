@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/pcxx/ops-platform/internal/modules/connectivity"
 )
@@ -105,7 +106,9 @@ func (d *VMDeployer) Apply(ctx context.Context, req Request, log func(string)) e
 	return nil
 }
 
-// Rollout 分两批重启业务进程，避免所有实例同时不可用。
+// Rollout 分批次重启业务进程，避免所有实例同时不可用。
+// 配置了灰度权重（GrayWeights）时按权重序列逐步放量：每批重启对应比例的主机，
+// 批与批之间留出观察窗口；未配置灰度时按固定两批滚动。
 func (d *VMDeployer) Rollout(ctx context.Context, req Request, log func(string)) error {
 	hosts, err := d.hosts(ctx, req, log)
 	if err != nil {
@@ -118,6 +121,12 @@ func (d *VMDeployer) Rollout(ctx context.Context, req Request, log func(string))
 	if cmd == "" {
 		cmd = defaultRestartCmd
 	}
+
+	// 有灰度权重时按权重分批；否则回落到固定两批。
+	if len(req.GrayWeights) > 0 {
+		return d.rolloutByWeight(ctx, req, hosts, cmd, log)
+	}
+
 	batches := 2
 	if len(hosts) < 2 {
 		batches = 1
@@ -147,6 +156,56 @@ func (d *VMDeployer) Rollout(ctx context.Context, req Request, log func(string))
 		} else {
 			log("全部批次重启完成")
 		}
+	}
+	return nil
+}
+
+// rolloutByWeight 按灰度权重序列分批重启主机：每批放量 = 累计占比 × 主机数。
+// 例如 [10,50,100] 在 20 台主机上即先重启 2 台、再补到 10 台、最后全量 20 台。
+func (d *VMDeployer) rolloutByWeight(ctx context.Context, req Request, hosts []VMHost, cmd string, log func(string)) error {
+	total := len(hosts)
+	restarted := 0
+	for i, w := range req.GrayWeights {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		target := int(float64(total)*float64(w)/100 + 0.5)
+		if target > total {
+			target = total
+		}
+		if target <= restarted {
+			continue
+		}
+		part := hosts[restarted:target]
+		log(fmt.Sprintf("%s灰度第 %d/%d 批：放量到 %d%%（本次 %d 台，累计 %d/%d）",
+			dryPrefix(req), i+1, len(req.GrayWeights), w, len(part), target, total))
+		for _, host := range part {
+			script := req.Target.Render(cmd, req)
+			log(fmt.Sprintf("→ %s (%s)：%s", host.Name, host.IP, script))
+			if req.DryRun {
+				log("[预演] 未建立 SSH 连接，命令未执行")
+				continue
+			}
+			out, err := connectivity.Exec(ctx, host.IP, host.Credentials, script)
+			if strings.TrimSpace(out) != "" {
+				log(strings.TrimSpace(out))
+			}
+			if err != nil {
+				return fmt.Errorf("主机 %s(%s) 重启失败：%w", host.Name, host.IP, err)
+			}
+		}
+		restarted = target
+		// 批与批之间留观察窗口，让上一批先稳住再放下一批。
+		if restarted < total && !req.DryRun {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+	if restarted < total {
+		log(fmt.Sprintf("%s灰度序列未覆盖全部主机（%d/%d），其余保持原版本", dryPrefix(req), restarted, total))
 	}
 	return nil
 }

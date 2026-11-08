@@ -6,6 +6,7 @@ package app
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/pcxx/ops-platform/internal/adapters"
+	buildadapter "github.com/pcxx/ops-platform/internal/adapters/build"
 	"github.com/pcxx/ops-platform/internal/apperr"
 	"github.com/pcxx/ops-platform/internal/config"
 	"github.com/pcxx/ops-platform/internal/cryptox"
@@ -27,6 +29,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/jobs"
 	"github.com/pcxx/ops-platform/internal/modules/aiops"
 	"github.com/pcxx/ops-platform/internal/modules/approvals"
+	"github.com/pcxx/ops-platform/internal/modules/artifacts"
 	"github.com/pcxx/ops-platform/internal/modules/audit"
 	"github.com/pcxx/ops-platform/internal/modules/auth"
 	"github.com/pcxx/ops-platform/internal/modules/catalog"
@@ -54,6 +57,9 @@ type App struct {
 	handler http.Handler
 
 	cipher *cryptox.Cipher
+
+	// 制品存储（jar/war 制品落盘与签名下载）。
+	artifactStore *artifacts.Store
 
 	// ── 仓储层 ──────────────────────────────────────────────
 	auditRepo       *audit.Repository
@@ -127,6 +133,9 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 		cipher:  cipher,
 	}
 
+	// 制品存储：jar/war 制品的落盘与签名下载（复用 CREDENTIAL_KEY 做 HMAC）。
+	a.artifactStore = artifacts.NewStore(cfg.ArtifactDir, cfg.CredentialKey)
+
 	// 仓储层
 	a.auditRepo = audit.NewRepository(db)
 	a.authRepo = auth.NewRepository(db)
@@ -149,12 +158,39 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	// 服务层
 	a.authService = auth.NewService(a.authRepo, a.auditRepo, cfg.Auth, log)
 	a.hostService = hosts.NewService(a.hostRepo, a.metricsSvc, a.auditRepo, cipher, cfg.Adapters.Metrics.SSH, log)
-	a.catalogService = catalog.NewService(a.catalogRepo)
+	a.catalogService = catalog.NewService(a.catalogRepo, cipher)
 	a.approvalService = approvals.NewService(a.approvalRepo)
 	a.integrationSvc = integrations.NewService(a.integrationRepo, cipher, a.auditRepo, log)
 	a.k8sSvc = k8s.NewService(a.k8sRepo, cipher, a.auditRepo, log)
 	a.monitorSvc = monitoring.NewService(a.monitorRepo, cipher, a.auditRepo, a.hostSnapshots, log)
 	a.registrySvc = registries.NewService(a.registryRepo, cipher, a.auditRepo, log)
+
+	// 平台内构建引擎（不依赖外部 Jenkins）。开启 PLATFORM_BUILD=kaniko 时装配，
+	// 否则 bundle.Build 保持 nil，发布流水线回落原有 Jenkins / mock 路径。
+	// 两种引擎并存：K8s 目标走 Kaniko 构建 Pod，虚拟机目标走本机 docker build。
+	if cfg.Adapters.Build.Mode == "kaniko" {
+		var kanikoEngine *buildadapter.Kaniko
+		// K8s 部署目标需要 Kaniko：优先独立构建集群，回落到目标集群本身。
+		kanikoEngine = buildadapter.NewKaniko(
+			func(ctx context.Context, clusterID string) (*k8s.Client, string, error) {
+				if conn, ok := a.buildClusterConn(cfg); ok {
+					client, err := k8s.NewClientFromRaw(conn)
+					if err != nil {
+						return nil, "", err
+					}
+					return client, "构建集群", nil
+				}
+				return a.k8sSvc.ClientFor(ctx, clusterID)
+			},
+			cfg.Adapters.Build.KanikoImage,
+			cfg.Adapters.Build.GitImage,
+			cfg.Adapters.Build.BuildNamespace,
+			cfg.Adapters.Build.Timeout,
+		)
+		dockerEngine := buildadapter.NewDockerBuilder("", cfg.Adapters.Build.Timeout)
+		bundle.Build = buildadapter.NewRouter(kanikoEngine, dockerEngine)
+		log.Info("平台内构建已开启", "mode", "kaniko+docker", "namespace", cfg.Adapters.Build.BuildNamespace)
+	}
 
 	// 服务级 Jenkins/GitLab 绑定：由组装层把 catalog 的绑定字段翻译成领域能力，
 	// releases 包只依赖函数签名，不认识 integrations / catalog 的存储细节。
@@ -174,6 +210,85 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			return nil, err
 		}
 		return a.integrationSvc.JenkinsFor(ctx, b.JenkinsIntegrationID)
+	}
+
+	// 平台内构建规格组装：把 catalog 的构建配置 + 仓库推送凭据 + 目标集群，
+	// 翻译成 releases 只依赖的最小 BuildSpec。返回 (nil, nil) 表示该服务不适用。
+	buildResolver := func(ctx context.Context, row releases.Row, service catalog.ServiceRow) (*ports.BuildSpec, error) {
+		if strings.TrimSpace(service.RepoURL) == "" {
+			return nil, nil // 无代码仓库，无法平台构建，回落原路径
+		}
+		// 分支：发布单指定 > 绑定默认分支 > master。
+		branch := strings.TrimSpace(row.Branch)
+		if branch == "" {
+			b, err := resolveBindings(ctx, service.ID)
+			if err == nil {
+				branch = b.DefaultBranch
+			}
+		}
+		if branch == "" {
+			branch = "master"
+		}
+
+		// git 凭据（私有仓库）。
+		gitCred, err := a.catalogService.GitCredential(ctx, service.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		// 仓库推送凭据。
+		cred, err := a.registrySvc.PushCredential(ctx, row.RegistryID)
+		if err != nil {
+			return nil, err
+		}
+
+		// 目标镜像与部署阶段严格一致。
+		image := strings.TrimSpace(row.Image)
+		if image == "" {
+			image = row.Target.Image(row.ServiceKey, row.Version)
+		}
+
+		// 构建方式按部署目标分流：K8s 用 Kaniko 构建 Pod，虚拟机用本机 docker build。
+		method := ports.BuildMethodDocker
+		clusterID := ""
+		buildNS := ""
+		artifactPath := ""
+		artifactDest := ""
+		artifactURL := ""
+		if row.TargetType == deploy.TypeK8s || row.Target.Type == deploy.TypeK8s {
+			method = ports.BuildMethodKaniko
+			clusterID = row.Target.ClusterID
+			buildNS = row.Target.Namespace
+		} else if row.Target.ArtifactType == deploy.ArtifactJar || row.Target.ArtifactType == deploy.ArtifactWar {
+			// jar/war 部署：构建完成后从镜像里导出制品，落到制品库并生成签名下载 URL。
+			artifactPath = deriveArtifactPath(row.Target.ArtifactType, row.Target.Artifact, service.Key, row.Version)
+			ext := "jar"
+			if row.Target.ArtifactType == deploy.ArtifactWar {
+				ext = "war"
+			}
+			rel := a.artifactStore.RelPath(service.Key, row.Version, ext)
+			artifactDest = a.artifactStore.AbsPath(rel)
+			artifactURL = a.artifactStore.SignURL(rel)
+		}
+
+		return &ports.BuildSpec{
+			Method:           method,
+			ClusterID:        clusterID,
+			BuildNamespace:   buildNS,
+			RepoURL:          service.RepoURL,
+			Branch:           branch,
+			GitCred:          gitCred,
+			DockerfilePath:   service.DockerfilePath,
+			BuildArgs:        parseBuildArgs(service.BuildArgs),
+			Destination:      image,
+			RegistryHost:     cred.Host,
+			RegistryUsername: cred.Username,
+			RegistryPassword: cred.Password,
+			RegistryInsecure: cred.Insecure,
+			ArtifactPath:     artifactPath,
+			ArtifactDest:     artifactDest,
+			ArtifactURL:      artifactURL,
+		}, nil
 	}
 
 	events := releases.NewEventStore(db)
@@ -215,7 +330,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	// 任务执行器：发布与配置下发共用同一条队列，靠 kind 区分。
 	a.dispatcher = jobs.NewDispatcher(a.jobsRepo, log, 2)
 	a.dispatcher.Register(jobs.KindRelease,
-		releases.NewRunner(a.releaseRepo, events, a.catalogService, bundle, log, jenkinsResolver, deployers, verifyImage))
+		releases.NewRunner(a.releaseRepo, events, a.catalogService, bundle, log, jenkinsResolver, buildResolver, deployers, verifyImage))
 	a.dispatcher.Register(jobs.KindConfigDeploy, configs.NewDeployRunner(a.configRepo, bundle, log))
 
 	// AIOps 的信号来源由组装层注入：规则引擎不认识 hosts / k8s 的具体类型。
@@ -431,6 +546,13 @@ func (a *App) buildRouter() http.Handler {
 		// （浏览器 WebSocket API 无法设置 Authorization 头）。
 		api.Get("/terminal", a.terminalService.HandleWS)
 
+		// 制品下载：虚拟机部署时匿名拉取（curl），不能走 JWT。
+		// 安全性由 URL 里的 HMAC 签名 + 过期时间保证。
+		if a.artifactStore != nil {
+			artifactHandler := artifacts.NewHandler(a.artifactStore)
+			api.Get("/artifacts/{path}", artifactHandler.Download)
+		}
+
 		// 其余全部接口都要登录。
 		api.Group(func(protected chi.Router) {
 			protected.Use(auth.RequireAuth(a.authService))
@@ -562,4 +684,64 @@ func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, fmt.Errorf("底层 ResponseWriter 不支持 Hijack，无法升级为 WebSocket")
 	}
 	return hijacker.Hijack()
+}
+
+// parseBuildArgs 把服务上存的 JSON 数组（如 ["K=V","A=B"]）解析成 map。
+// 非法值静默跳过，构建参数本就不该是发布失败的原因。
+func parseBuildArgs(raw string) map[string]string {
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(list))
+	for _, item := range list {
+		k, v, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if k != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// buildClusterConn 从 .env 读取独立构建集群的连接参数。
+// 返回 (conn, false) 表示未配置，调用方回落到发布目标自身的集群。
+func (a *App) buildClusterConn(cfg config.Config) (k8s.RawClusterConn, bool) {
+	bc := cfg.Adapters.Build
+	if strings.TrimSpace(bc.BuildClusterKubeconfig) == "" &&
+		strings.TrimSpace(bc.BuildClusterAPIServer) == "" {
+		return k8s.RawClusterConn{}, false
+	}
+	return k8s.RawClusterConn{
+		Kubeconfig: bc.BuildClusterKubeconfig,
+		APIServer:  bc.BuildClusterAPIServer,
+		Token:      bc.BuildClusterToken,
+		CACert:     bc.BuildClusterCACert,
+		SkipTLS:    bc.BuildClusterInsecure,
+		Namespace:  bc.BuildNamespace,
+	}, true
+}
+
+// deriveArtifactPath 推导 jar/war 制品在构建镜像内的路径。
+// 用户没显式填制品路径时，按「构建产物的常见落点」约定推导：
+// jar → /app/<serviceKey>.jar，war → /app/<serviceKey>.war。
+// 真正的制品导出路径以发布单 Target.Artifact 显式填写为准。
+func deriveArtifactPath(artifactType, artifact, serviceKey, version string) string {
+	if strings.TrimSpace(artifact) != "" {
+		return artifact
+	}
+	ext := ".jar"
+	if artifactType == deploy.ArtifactWar {
+		ext = ".war"
+	}
+	return "/app/" + serviceKey + "-" + version + ext
 }

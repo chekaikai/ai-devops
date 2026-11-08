@@ -282,6 +282,9 @@ type Request struct {
 	HealthURL   string
 	DryRun      bool
 	Timeout     time.Duration
+	// GrayWeights 是灰度放量序列（百分比，如 [10,50,100]）。
+	// 空表示一次性全量，不灰度。虚拟机部署按此序列分批重启主机。
+	GrayWeights []int
 }
 
 // Deployer 是目标能力的统一抽象，对应流水线的第 3~5 步。

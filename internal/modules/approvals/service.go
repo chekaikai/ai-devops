@@ -22,6 +22,11 @@ type View struct {
 	Comment         string  `json:"comment"`
 	DecidedAt       *string `json:"decidedAt"`
 	CreatedAt       string  `json:"createdAt"`
+	// Seq / Total 描述会签链进度：单级审批时均为 1。
+	Seq int `json:"seq"`
+	Total int `json:"total"`
+	// LevelName 是当前级名称（如「运营审批」），单级时为空。
+	LevelName string `json:"levelName"`
 }
 
 // ListResult 是审批列表的响应体。
@@ -67,6 +72,9 @@ func (s *Service) List(ctx context.Context, status string) (ListResult, error) {
 			RequestedByName: row.RequestedByName,
 			Comment:         row.Comment,
 			CreatedAt:       row.CreatedAt,
+			Seq:             row.Seq,
+			Total:           row.Total,
+			LevelName:       row.LevelName,
 		}
 		view.DecidedByName = nullable(row.DecidedByName)
 		view.DecidedAt = nullable(row.DecidedAt)

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/pcxx/ops-platform/internal/apperr"
+	"github.com/pcxx/ops-platform/internal/cryptox"
 )
 
 // TargetView 是发布目标的对外表示。
@@ -27,14 +28,21 @@ type ServiceView struct {
 	DeployMode     string       `json:"deployMode"`
 	ArtifactType   string       `json:"artifactType"`
 	HealthCheckURL string       `json:"healthCheckUrl"`
+	// 平台内构建配置（不依赖外部 Jenkins）。
+	DockerfilePath string `json:"dockerfilePath"`
+	BuildArgs      string `json:"buildArgs"`
+	HasGitCred     bool   `json:"hasGitCred"` // 是否已配置 git 访问凭据（凭据本身不回传）
 	Targets        []TargetView `json:"targets"`
 }
 
 type Service struct {
-	repo *Repository
+	repo   *Repository
+	cipher *cryptox.Cipher
 }
 
-func NewService(repo *Repository) *Service { return &Service{repo: repo} }
+func NewService(repo *Repository, cipher *cryptox.Cipher) *Service {
+	return &Service{repo: repo, cipher: cipher}
+}
 
 // List 返回全部服务及其环境目标。
 func (s *Service) List(ctx context.Context) ([]ServiceView, error) {
@@ -166,5 +174,68 @@ func toView(row ServiceRow) ServiceView {
 		DeployMode:     row.DeployMode,
 		ArtifactType:   row.ArtifactType,
 		HealthCheckURL: row.HealthCheckURL,
+		DockerfilePath: row.DockerfilePath,
+		BuildArgs:      row.BuildArgs,
+		HasGitCred:     row.GitCredential != "",
 	}
+}
+
+// BuildConfigInput 是平台内构建配置的更新入参。
+type BuildConfigInput struct {
+	DockerfilePath string `json:"dockerfilePath"`
+	BuildArgs      string `json:"buildArgs"`
+	// GitCredential 留空表示不修改；传入 "*" 表示清空。
+	GitCredential string `json:"gitCredential"`
+}
+
+// UpdateBuildConfig 更新服务的平台内构建配置并返回最新视图。
+// git 凭据在落库前用 cipher 加密，读取时只回传「是否已配置」标志。
+func (s *Service) UpdateBuildConfig(ctx context.Context, id string, in BuildConfigInput) (ServiceView, error) {
+	if _, err := s.MustFind(ctx, id); err != nil {
+		return ServiceView{}, err
+	}
+	dockerfilePath := strings.TrimSpace(in.DockerfilePath)
+	buildArgs := strings.TrimSpace(in.BuildArgs)
+
+	var encrypted string
+	if in.GitCredential == "*" {
+		encrypted = "" // 清空
+	} else if strings.TrimSpace(in.GitCredential) != "" {
+		if s.cipher == nil {
+			return ServiceView{}, apperr.Internal("未配置凭据加密密钥", nil)
+		}
+		enc, err := s.cipher.Encrypt(strings.TrimSpace(in.GitCredential))
+		if err != nil {
+			return ServiceView{}, apperr.Internal("加密 git 凭据失败", err)
+		}
+		encrypted = enc
+	} else {
+		// 留空：不修改。读取现有值保持不动。
+		existing, err := s.MustFind(ctx, id)
+		if err != nil {
+			return ServiceView{}, err
+		}
+		encrypted = existing.GitCredential
+	}
+
+	if err := s.repo.UpdateBuildConfig(ctx, id, dockerfilePath, buildArgs, encrypted); err != nil {
+		return ServiceView{}, err
+	}
+	return s.Detail(ctx, id)
+}
+
+// GitCredential 返回服务配置的 git 访问凭据明文（供构建引擎 clone 私有仓库）。
+// 仅供内部构建链路调用，绝不通过 HTTP 暴露。
+func (s *Service) GitCredential(ctx context.Context, id string) (string, error) {
+	row, err := s.MustFind(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if row.GitCredential == "" {
+		return "", nil
+	}
+	if s.cipher == nil {
+		return "", apperr.Internal("未配置凭据加密密钥", nil)
+	}
+	return s.cipher.Decrypt(row.GitCredential)
 }

@@ -101,14 +101,28 @@ type PanelResult struct {
 	Error      string  `json:"error,omitempty"`
 }
 
+// ComponentHealth 是单个组件的健康度汇总，前端用它渲染「组件健康度」卡片。
+type ComponentHealth struct {
+	Key      string `json:"key"`
+	Label    string `json:"label"`
+	Healthy  int    `json:"healthy"`
+	Warning  int    `json:"warning"`
+	Critical int    `json:"critical"`
+	Unknown  int    `json:"unknown"`
+	Total    int    `json:"total"`
+	// Score 是健康度百分比 0~100：healthy / total（total 为 0 时记 100，表示「无对象即无风险」）。
+	Score int `json:"score"`
+}
+
 // BigScreen 是大屏一次性拿到的全部数据。
 type BigScreen struct {
-	GeneratedAt   string        `json:"generatedAt"`
-	KPI           PlatformKPI   `json:"kpi"`
-	Hosts         []HostSnapshot `json:"hosts"`
-	Panels        []PanelResult `json:"panels"`
-	Datasources   []DatasourceView `json:"datasources"`
-	MetricsSource string        `json:"metricsSource"`
+	GeneratedAt   string            `json:"generatedAt"`
+	KPI           PlatformKPI       `json:"kpi"`
+	Health        []ComponentHealth `json:"health"`
+	Hosts         []HostSnapshot    `json:"hosts"`
+	Panels        []PanelResult     `json:"panels"`
+	Datasources   []DatasourceView  `json:"datasources"`
+	MetricsSource string            `json:"metricsSource"`
 }
 
 type Service struct {
@@ -450,11 +464,59 @@ func (s *Service) BigScreenData(ctx context.Context) (BigScreen, error) {
 	return BigScreen{
 		GeneratedAt:   time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		KPI:           kpi,
+		Health:        buildHealth(kpi),
 		Hosts:         hostList,
 		Panels:        results,
 		Datasources:   datasources,
 		MetricsSource: "prometheus+ssh",
 	}, nil
+}
+
+// buildHealth 基于 KPI 汇总各组件健康度。
+// 业务服务暂无独立健康检查结果，健康度用「最近发布成功率」近似；
+// 主机/集群/数据源用各自的探测状态；发布流水线用成功/失败发布单。
+func buildHealth(kpi PlatformKPI) []ComponentHealth {
+	items := []ComponentHealth{
+		{
+			Key: "hosts", Label: "主机",
+			Healthy:  kpi.OnlineHosts,
+			Warning:  kpi.DegradedHosts,
+			Critical: kpi.OfflineHosts,
+			Total:    kpi.Hosts,
+		},
+		{
+			Key: "clusters", Label: "K8s 集群",
+			Healthy:  kpi.HealthyCluster,
+			Critical: kpi.Clusters - kpi.HealthyCluster,
+			Total:    kpi.Clusters,
+		},
+		{
+			Key: "datasources", Label: "数据源",
+			Healthy:  kpi.HealthyDatasource,
+			Critical: kpi.Datasources - kpi.HealthyDatasource,
+			Total:    kpi.Datasources,
+		},
+		{
+			Key: "services", Label: "业务服务",
+			Healthy:  kpi.Services,
+			Total:    kpi.Services,
+		},
+		{
+			Key: "pipelines", Label: "发布流水线",
+			Healthy:  kpi.SuccessRelease,
+			Critical: kpi.FailedRelease,
+			Total:    kpi.SuccessRelease + kpi.FailedRelease,
+		},
+	}
+	for i := range items {
+		it := &items[i]
+		if it.Total == 0 {
+			it.Score = 100
+			continue
+		}
+		it.Score = it.Healthy * 100 / it.Total
+	}
+	return items
 }
 
 // ── 内部 ────────────────────────────────────────────────────

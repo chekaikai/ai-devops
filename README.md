@@ -1,8 +1,8 @@
-# devops运维平台
+# devops 运维平台（后端）
 
 按「Web UI → 编排层 → Jenkins / GitLab / Prometheus / Kubernetes / AIOps → 主机与集群」落地的运维发布平台。
 
-当前仓库**只保留 Go + Vue 新版**：后端 `backend/`（Go + chi + 纯 Go SQLite），前端 `frontend/`（Vue 3 + Element Plus）。旧的 Node + React 实现已移除。
+本仓库是**后端**（Go + chi + 纯 Go SQLite）。前端（Vue 3 + Element Plus）已拆分为独立仓库 `devops-frontend`，由 Go 单进程通过挂载前端 `dist` 提供静态资源（生产）或由 Vite dev server 独立提供（开发）。
 
 - 访问地址：<http://localhost:8081>（Go 单进程同时提供 API 与前端静态资源）
 - 设计说明：[`docs/go-backend.md`](docs/go-backend.md)；架构演进记录：[`docs/refactor-architecture.md`](docs/refactor-architecture.md)
@@ -14,8 +14,7 @@
 | 层 | 技术 |
 | --- | --- |
 | 后端 | Go 1.23、`chi` v5、`modernc.org/sqlite`（纯 Go，无 cgo）、`x/crypto/ssh`、`coder/websocket`、`slog` |
-| 前端 | Vue 3.5 `<script setup>`、Pinia、Vue Router、Element Plus、TanStack Query、`@xterm/xterm` |
-| 数据库 | SQLite（WAL + 外键 + embed SQL 迁移，`schema_migrations` v1~v7） |
+| 数据库 | SQLite（WAL + 外键 + embed SQL 迁移，`schema_migrations` v1~v12） |
 | 认证 | JWT access token（15m）+ 可撤销 refresh token（httpOnly Cookie，7d，轮换 + 重放检测） |
 | 实时 | SSE（`Last-Event-ID` 断线回放）+ WebSocket（浏览器 SSH 终端） |
 | 安全 | SSH / 集成 / K8s / 镜像仓库凭据 AES-256-GCM 加密落库，密文前缀 `enc:v1:` |
@@ -26,57 +25,62 @@
 
 ## 二、目录结构
 
-```
+```text
 .
-├── backend/
-│   ├── cmd/server/main.go          启动入口
-│   └── internal/
-│       ├── config/                 环境变量解析，启动期一次性校验
-│       ├── store/                  连接、PRAGMA、migrations/0001~0006 SQL
-│       ├── jobs/                   任务队列：投递 / 领取 / 取消 / 启动恢复
-│       ├── httpx/                  外部系统统一 HTTP 客户端（超时 / TLS / 鉴权 / 单次头部）
-│       ├── deploy/                 发布目标抽象：K8s 部署器 / 虚拟机部署器
-│       ├── cryptox/                AES-256-GCM 凭据加解密
-│       ├── httpapi/  apperr/  identity/  logging/
-│       ├── ports/  adapters/      外部能力接口与 mock / real 实现
-│       ├── modules/                auth / hosts / metrics / connectivity / releases /
-│       │                          approvals / catalog / configs / audit / dashboard /
-│       │                          integrations / monitoring / k8s / aiops /
-│       │                          registries / users
-│       └── app/app.go              组装根（只做 wiring）
-├── frontend/
-│   ├── src/router/index.ts         路由与菜单
-│   ├── src/layouts/AppLayout.vue   侧边栏 + 顶栏
-│   ├── src/lib/                    API 客户端、类型定义
-│   ├── src/pages/                  15 个页面
-│   ├── src/components/             流水线阶段视图、参数化发布弹窗等
-│   └── dist/                       生产构建产物（Go 自动挂载）
-├── data/platform.db                SQLite 数据库（唯一数据文件）
-├── scripts/                        冒烟 / 回归脚本
-├── docs/                           设计与架构文档
-├── bin/opsdeck3                    当前可执行文件
-└── .env                            运行时配置
+├── cmd/
+│   ├── server/main.go          启动入口
+│   └── wsprobe/main.go         WebSocket 探针工具
+├── internal/
+│   ├── config/                 环境变量解析，启动期一次性校验
+│   ├── store/                  连接、PRAGMA、migrations/0001~0012 SQL
+│   ├── jobs/                   任务队列：投递 / 领取 / 取消 / 启动恢复
+│   ├── httpx/                  外部系统统一 HTTP 客户端（超时 / TLS / 鉴权 / 单次头部）
+│   ├── deploy/                 发布目标抽象：K8s 部署器 / 虚拟机部署器（含灰度分批）
+│   ├── cryptox/                AES-256-GCM 凭据加解密
+│   ├── httpapi/  apperr/  identity/  logging/
+│   ├── ports/  adapters/      外部能力接口与 mock / real 实现
+│   ├── modules/                auth / hosts / metrics / connectivity / releases /
+│   │                          approvals / catalog / configs / audit / dashboard /
+│   │                          integrations / monitoring / k8s / aiops /
+│   │                          registries / users
+│   └── app/app.go              组装根（只做 wiring）
+├── scripts/                    冒烟 / 回归脚本
+├── docs/                       设计与架构文档
+├── .env.example                配置样例（占位值）
+└── .gitignore
 ```
+
+> 数据库文件 `data/platform.db` 与编译产物 `bin/` 均在 `.gitignore` 中，不入库。
+> 前端源码在独立仓库 `devops-frontend`；本仓库不包含 `frontend/` 目录。
 
 ---
 
 ## 三、启动
 
 ```bash
-# 直接运行（推荐）：读取 .env → 自动跑迁移 → 监听 8081
-./bin/opsdeck3
+# 1. 准备配置
+cp .env.example .env          # 填入 CREDENTIAL_KEY / JWT_ACCESS_SECRET 等真实值
 
-# 重新编译后端
-cd backend && go build -o ../bin/opsdeck3 ./cmd/server && cd ..
+# 2. 直接运行（推荐）：读取 .env → 自动跑迁移 → 监听 8081
+go run ./cmd/server
 
-# 前端生产构建（产物 frontend/dist，Go 会自动挂载）
-cd frontend && npm install && npm run build && cd ..
+# 或编译成二进制再运行
+go build -o bin/opsdeck ./cmd/server && ./bin/opsdeck
 
-# 前端开发模式（Vite 5174，/api 与 WebSocket 代理到 8081）
-cd frontend && npm run dev
+# 3. 前端（在独立仓库 devops-frontend 中）
+#    生产：npm install && npm run build   → 产物放回本仓库可被 Go 挂载的位置（见「前端静态资源」）
+#    开发：npm run dev                     → Vite 5174，/api 与 WebSocket 代理到 8081
 ```
 
 健康检查：`GET /health`、`GET /ready`。
+
+### 前端静态资源
+
+后端 `app.go` 里的 `locateWebDist()` 会依次尝试 `frontend/dist`、`../frontend/dist`、`dist` 三个位置寻找 `index.html`。三种常见做法任选其一：
+
+1. 把 `devops-frontend` 构建产物软链或复制到本仓库的 `dist/`；
+2. 把前端仓库克隆到本仓库同级目录，保持 `../frontend/dist` 结构；
+3. 开发期用 Vite dev server（5174），后端不挂载静态资源、只提供 API。
 
 初始账号（数据在 `data/platform.db` 中）。登录框的「账号」可填完整邮箱，也可直接填 `@` 前的账号名，例如 `admin`：
 
@@ -94,15 +98,21 @@ cd frontend && npm run dev
 | 模块 | 路由 | 能力 |
 | --- | --- | --- |
 | 主机总览 | `/dashboard` | 主机 CRUD、可编辑 SSH 凭据、连通性探测、浏览器 SSH 终端、真实 /proc 指标 |
-| 服务发布 | `/releases` | Jenkins 风格五阶段流水线（横向 stage 视图、SSE 日志回放、审批、重试）。发布按「参数化构建」组织：**K8s 只选版本 + 命名空间 + 服务名称**，**虚拟机只选版本**，其余沿用上一次发布；虚拟机支持三种制品——**镜像 / JAR 包 / WAR 包**（Java 包下发不走镜像，命令用 {{artifact}} 占位）；「Pipeline 脚本」按参数实时渲染出可粘贴、**可编辑**的 Jenkinsfile（agent/options/stages/post 齐全，stage 与平台执行步骤一一对应，编辑后存档、下次沿用）；立即发布只显示版本与目标坐标；默认预演、可切真实执行；可绑定外部 Jenkins + GitLab |
+| 服务发布 | `/releases` | Jenkins 风格五阶段流水线（横向 stage 视图、SSE 日志回放、审批、重试）。发布按「参数化构建」组织：**K8s 只选版本 + 命名空间 + 服务名称**，**虚拟机只选版本**，其余沿用上一次发布；虚拟机支持三种制品——**镜像 / JAR 包 / WAR 包**（Java 包下发不走镜像，命令用 {{artifact}} 占位）；「Pipeline 脚本」按参数实时渲染出可粘贴、**可编辑**的 Jenkinsfile；立即发布只显示版本与目标坐标；默认预演、可切真实执行；可绑定外部 Jenkins + GitLab。支持 **灰度权重分批放量**、**指定版本回滚**、**多级会签** |
 | 镜像仓库 | `/registries` | Docker Registry V2 / Harbor 纳管（凭据加密）、连通性测试、镜像与 tag 浏览、默认来源；发布表单可选仓库与 tag 自动填镜像地址，跳过构建时校验制品是否存在 |
 | 集成管理 | `/integrations` | Jenkins / GitLab 地址与凭据加密落库、连通性测试、任务/项目/分支查询、服务级绑定 |
 | 监控大屏 | `/monitor` | 平台 KPI、主机水位、自定义面板实时曲线、全屏与 15s 自动刷新 |
 | 自定义监控 | `/monitor-config` | 填一个 Prometheus 地址即可试跑 PromQL、编排面板与阈值 |
 | K8s 集群 | `/k8s` | 多集群纳管、Token / kubeconfig、节点 / 工作负载 / Pod / 事件、扩缩容与滚动重启 |
-| AIOps | `/aiops` | 规则引擎巡检 + 可选 LLM 分析、指纹去重、自动收敛、确认 / 解决流转 |
-| 配置管理 / 审批 / 审计 | `/configs` `/approvals` `/audit` | 版本化配置、审批（管理员可自审）、全量操作审计 |
+| AIOps | `/aiops` | 规则引擎巡检 + 可选 LLM 分析、指纹去重、自动收敛、确认 / 解决流转；可配置自定义模型与 MCP agent |
+| 配置管理 / 审批 / 审计 | `/configs` `/approvals` `/audit` | 版本化配置、多级会签审批（管理员可自审）、全量操作审计 |
 | 用户与权限 | `/users` | 账号增删改、分配角色、重置密码（仅管理员）；顶栏可改自己的密码 |
+
+### 灰度 / 回滚 / 会签
+
+- **灰度权重**：发布表单可填灰度序列（如 `10,50,100`），虚拟机目标按比例分批重启主机，批间留观察窗口；K8s 由滚动更新天然灰度。
+- **指定版本回滚**：成功发布单提供「回滚」入口，回滚是应急操作、自动放行并立即执行，落库留审计、可追溯。
+- **多级会签**：发布表单可填会签级名序列（如 `运营审批,安全审批`），审批逐级流转，全部通过才进入发布；单级时行为与旧版一致。
 
 > AIOps 未配置 `AIOPS_LLM_BASE_URL` / `AIOPS_LLM_API_KEY` 时是**纯规则引擎**，界面会明确标注分析来源，不会把阈值匹配伪装成大模型推断。未接入真实 Prometheus / Jenkins / GitLab / K8s 时，界面也不会用模拟数据冒充真实数据。
 
@@ -110,7 +120,7 @@ cd frontend && npm run dev
 
 ## 五、配置要点
 
-配置集中在 `.env`，由 `backend/internal/config` 读取并在启动期校验，缺项直接拒绝启动。示例见 `.env.example`。
+配置集中在 `.env`，由 `internal/config` 读取并在启动期校验，缺项直接拒绝启动。示例见 `.env.example`。
 
 | 变量 | 说明 |
 | --- | --- |
@@ -136,23 +146,21 @@ python3 scripts/smoke-modules.py    # 新增四模块 45 项
 python3 scripts/smoke-users.py      # 用户权限 + 管理员自审批
 python3 scripts/smoke-deploy.py     # 双栈发布目标 42 项
 python3 scripts/smoke-registry.py   # 镜像仓库 + 立即发布（含换镜像） 76 项
-cd backend && go vet ./... && go test ./...
-cd frontend && npm run typecheck
+go vet ./... && go test ./...
 ```
 
 落地约束：
 
 - 权限变更即时生效：鉴权每次回库读取最新角色，删号或降级后旧令牌立即失效
 - 发布任务落 `jobs` 表，进程被强杀后重启能收敛为可重试失败态，不卡单
-- 发布目标写在发布单（`target_type` / `target_json` / `dry_run`，迁移 v5）；凭据只按 ID 从加密列读取，不落在发布单里
-- 一键重新发布（迁移 v6 的 `skip_build` / `registry_id` / `redeploy_from`）仍生成完整新发布单、自动审批并留审计，不会改写历史记录；**本次镜像在迁移 v7 里独立成列 `releases.image`**，因此换 tag 不必改版本号，历史单的镜像也不会因仓库地址变化而漂移；真实执行前会核对镜像 tag 存在性
-- 立即发布改目标时只覆盖传过来的字段（`deploy.Merge`）：K8s 每次重新选命名空间与服务名称，集群与镜像地址仍沿用模板；目标类型一旦从虚拟机切到 K8s，另一类坐标会被整体丢弃，不会把主机 ID 混进 K8s 目标
-- 不勾选「真实执行」时全部为预演：只打印将执行的动作，不调用 K8s API、不建立 SSH 连接，日志带 `[预演]` 前缀
+- 发布目标写在发布单（`target_type` / `target_json` / `dry_run`）；凭据只按 ID 从加密列读取，不落在发布单里
+- 一键重新发布仍生成完整新发布单、自动审批并留审计，不会改写历史记录；本次镜像独立成列 `releases.image`，换 tag 不必改版本号
+- 立即发布改目标时只覆盖传过来的字段（`deploy.Merge`）
+- 不勾选「真实执行」时全部为预演：只打印将执行的动作，日志带 `[预演]` 前缀
 - 流水线事件写 `release_events`，SSE 支持 `Last-Event-ID` 精确回放
 - 所有 DDL 走版本化迁移；多步写入用事务；列表接口避免 N+1
 - 错误统一 `{ "error": { code, message, details, requestId } }`；500 不返回堆栈
 - `/health` 与 `/ready` 分离、SIGTERM 优雅停机、SSE 心跳 15s
-- 前端生产构建当前关闭压缩与 `emptyOutDir`（本机安全策略限制临时文件写入），CI 上可改回 `minify: true`
 
 ---
 
@@ -160,4 +168,4 @@ cd frontend && npm run typecheck
 
 1. 事件广播为进程内实现，多副本部署需换成 Redis Pub/Sub 或 NATS。
 2. 外部系统（Jenkins / GitLab / Prometheus / K8s / 镜像仓库）目前只验证了接口契约与不可达错误路径；真实环境需在界面中填入地址后实测。平台自带的「示例仓库」是明确标注的演示数据，不连接任何外部系统。
-3. 灰度权重、指定版本回滚、多级会签尚未实现，状态机已预留扩展位。
+3. 灰度放量当前仅对**虚拟机目标**按主机分批生效；K8s 依赖 Deployment 滚动更新天然灰度，尚未做基于 Service/Ingress 权重的流量切分。

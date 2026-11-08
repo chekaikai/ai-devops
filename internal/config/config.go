@@ -63,12 +63,34 @@ type AnsibleConfig struct {
 	Timeout     time.Duration
 }
 
+// BuildConfig 控制平台内构建（不依赖外部 Jenkins）。
+// Mode: off | kaniko。off 时回落到原有 Jenkins / mock 行为。
+//
+// 构建集群（BuildCluster*）是平台内构建专用 K8s 集群，与业务集群隔离：
+// 不管最终部署目标是 K8s 还是虚拟机，构建 Job 都跑在这里。
+// 未配置时回退到「用发布目标自己的集群」构建。
+type BuildConfig struct {
+	Mode           string // off | kaniko
+	KanikoImage    string // kaniko 执行器镜像，默认 gcr.io/kaniko-project/executor:latest
+	GitImage       string // git clone 用镜像，默认 alpine/git:latest
+	BuildNamespace string // 构建 Pod 运行的命名空间，默认 default
+	Timeout        time.Duration
+
+	// 独立构建集群（可选）。二选一：Kubeconfig 优先，其次 API Server + Token。
+	BuildClusterKubeconfig string // 完整 kubeconfig（YAML），含 CA 与 ServiceAccount Token
+	BuildClusterAPIServer  string // 直接填 API Server 地址（配合 BuildClusterToken 用）
+	BuildClusterToken      string // ServiceAccount Token
+	BuildClusterCACert     string // CA 证书 PEM（base64，可选）
+	BuildClusterInsecure   bool   // 跳过 TLS 校验（仅测试环境）
+}
+
 type AdaptersConfig struct {
 	Mode       string // mock | real
 	Metrics    MetricsConfig
 	Jenkins    JenkinsConfig
 	Prometheus PrometheusConfig
 	Ansible    AnsibleConfig
+	Build      BuildConfig
 }
 
 // AIOpsConfig 是可选的 LLM 增强分析配置。
@@ -91,6 +113,8 @@ type Config struct {
 	CORSOrigins  []string
 	Adapters     AdaptersConfig
 	AIOps        AIOpsConfig
+	// ArtifactDir 是平台内构建产出的非镜像制品（jar/war）的本地存储目录。
+	ArtifactDir string
 
 	// CredentialKey 用于 SSH 密码落库前的 AES-256-GCM 加密，长度必须为 32 字节。
 	// 允许留空：开发环境会用数据库所在目录的 .credential.key 自动生成并持久化，
@@ -110,6 +134,7 @@ func Load() (Config, error) {
 		Env:          envString("APP_ENV", "development"),
 		LogLevel:     parseLevel(envString("LOG_LEVEL", "info")),
 		DatabasePath: envString("API_DATABASE_PATH", "./data/platform.db"),
+		ArtifactDir:  envString("ARTIFACT_DIR", "./data/artifacts"),
 	}
 
 	switch cfg.Env {
@@ -177,6 +202,19 @@ func Load() (Config, error) {
 			SSHKeyPath:  envString("ANSIBLE_SSH_KEY_PATH", ""),
 			Timeout:     time.Duration(envInt("ANSIBLE_TIMEOUT_MS", 120000)) * time.Millisecond,
 		},
+		Build: BuildConfig{
+			Mode:           envString("PLATFORM_BUILD", "off"),
+			KanikoImage:    envString("KANIKO_IMAGE", "gcr.io/kaniko-project/executor:latest"),
+			GitImage:       envString("BUILD_GIT_IMAGE", "alpine/git:latest"),
+			BuildNamespace: envString("BUILD_NAMESPACE", "default"),
+			Timeout:        time.Duration(envInt("BUILD_TIMEOUT_MS", 600000)) * time.Millisecond,
+
+			BuildClusterKubeconfig: envString("BUILD_CLUSTER_KUBECONFIG", ""),
+			BuildClusterAPIServer:  envString("BUILD_CLUSTER_API_SERVER", ""),
+			BuildClusterToken:      envString("BUILD_CLUSTER_TOKEN", ""),
+			BuildClusterCACert:     envString("BUILD_CLUSTER_CA_CERT", ""),
+			BuildClusterInsecure:   envBool("BUILD_CLUSTER_INSECURE"),
+		},
 	}
 
 	cfg.AIOps = AIOpsConfig{
@@ -202,6 +240,22 @@ func Load() (Config, error) {
 	case "auto", "mock", "prometheus", "ssh":
 	default:
 		problems = append(problems, fmt.Sprintf("METRICS_BACKEND=%q 不合法，只能是 auto / mock / prometheus / ssh", cfg.Adapters.Metrics.Backend))
+	}
+
+	switch cfg.Adapters.Build.Mode {
+	case "off", "kaniko":
+	default:
+		problems = append(problems, fmt.Sprintf("PLATFORM_BUILD=%q 不合法，只能是 off 或 kaniko", cfg.Adapters.Build.Mode))
+	}
+	// 独立构建集群：API Server 与 Token 必须成对出现，否则连不上还会误以为配置正确。
+	if cfg.Adapters.Build.Mode == "kaniko" {
+		bc := cfg.Adapters.Build
+		if bc.BuildClusterAPIServer != "" && bc.BuildClusterToken == "" {
+			problems = append(problems, "配置了 BUILD_CLUSTER_API_SERVER 时必须提供 BUILD_CLUSTER_TOKEN")
+		}
+		if bc.BuildClusterAPIServer == "" && bc.BuildClusterToken != "" {
+			problems = append(problems, "配置了 BUILD_CLUSTER_TOKEN 时必须提供 BUILD_CLUSTER_API_SERVER")
+		}
 	}
 
 	if key, err := resolveCredentialKey(); err != nil {
@@ -309,6 +363,18 @@ func envInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func envBool(key string) bool {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func parseDuration(raw string) time.Duration {
