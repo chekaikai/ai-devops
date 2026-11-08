@@ -130,7 +130,7 @@ async function submitPassword() {
             <template #title>
               <span class="nav-row">
                 <span>审批中心</span>
-                <el-badge v-if="pendingCount > 0" :value="pendingCount" type="danger" class="nav-badge" />
+                <el-badge v-if="pendingCount > 0" :value="pendingCount" class="nav-badge" />
               </span>
             </template>
           </el-menu-item>
@@ -181,7 +181,15 @@ async function submitPassword() {
         </div>
 
         <div class="topbar-right">
-          <el-tag v-if="pendingCount > 0" type="danger" effect="light" round size="small" class="pending-tag">
+          <el-tag
+            v-if="pendingCount > 0"
+            type="danger"
+            effect="light"
+            round
+            size="small"
+            class="pending-tag"
+            @click="router.push('/approvals')"
+          >
             {{ pendingCount }} 条待审批
           </el-tag>
 
@@ -343,6 +351,24 @@ async function submitPassword() {
 
 .nav-badge {
   margin-left: 8px;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  /* 覆盖 el-badge 默认的上标 sup 定位：让数字徽标与文字基线垂直居中对齐。 */
+  vertical-align: middle;
+}
+
+.nav-badge :deep(.el-badge__content) {
+  position: static;
+  transform: none;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  line-height: 18px;
+  font-size: 11px;
+  border-radius: 9px;
+  background: #f56c6c;
+  border: none;
 }
 
 .side-foot {
@@ -377,7 +403,11 @@ async function submitPassword() {
 }
 
 .pending-tag {
-  cursor: default;
+  cursor: pointer;
+}
+
+.pending-tag:hover {
+  opacity: 0.85;
 }
 
 .user {
