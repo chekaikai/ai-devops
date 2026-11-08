@@ -378,7 +378,7 @@ async function submitPassword() {
 .topbar {
   height: 56px;
   background: var(--surface);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid #eef1f6;
   display: flex;
   align-items: center;
   justify-content: flex-end;
