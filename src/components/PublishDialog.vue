@@ -282,7 +282,9 @@ function autoImageRepo(serviceKey: string, registryId: string) {
 function applyTemplate(t: Release) {
   if (appliedTemplateId.value === t.id) return
   appliedTemplateId.value = t.id
-  form.targetType = t.targetType
+  // 立即发布沿用模板的目标类型；新建发布让用户自由选择，不被历史锁定——
+  // 否则服务上次发的是 K8s，弹窗一打开就停在 K8s，看不到「目标主机 / 部署命令」。
+  if (isRedeploy.value) form.targetType = t.targetType
   // 新建发布一律从预演开始：真实执行必须是这一次显式选的。
   form.dryRun = isRedeploy.value ? t.dryRun : true
   // 立即发布复用镜像；新建发布默认完整走一次构建。
@@ -295,7 +297,7 @@ function applyTemplate(t: Release) {
   form.imageTag = splitImage(t.image).tag
   form.imageTouched = false
 
-  if (t.targetType === 'k8s') {
+  if (form.targetType === 'k8s') {
     form.clusterId = t.target.clusterId || form.clusterId
     form.namespace = t.target.namespace ?? ''
     form.deployment = t.target.deployment ?? ''
@@ -576,7 +578,7 @@ async function submit() {
         },
       })).release
 
-    ElMessage.success(props.releaseId ? '已开始发布' : '发布单已提交，等待审批')
+    ElMessage.success('发布单已提交，等待审批')
     visible.value = false
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
     emit('deployed', release)
@@ -894,7 +896,7 @@ async function submit() {
         <div class="footer-actions">
           <el-button @click="visible = false">取消</el-button>
           <el-button type="primary" :loading="busy" @click="submit">
-            {{ isRedeploy ? '立即发布' : '提交审批' }}
+            提交审批
           </el-button>
         </div>
       </div>
