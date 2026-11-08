@@ -22,6 +22,9 @@ const { data: approvals } = useQuery({
 
 const pendingCount = computed(() => approvals.value?.pendingCount ?? 0)
 
+// 深色页面（监控大屏）：顶部栏背景跟随页面变深，保持一致、不突兀。
+const isDarkPage = computed(() => route.name === 'monitor')
+
 const roleLabel: Record<string, string> = {
   admin: '管理员',
   operator: '运维',
@@ -170,31 +173,43 @@ async function submitPassword() {
           <el-icon><component :is="collapsed ? 'Expand' : 'Fold'" /></el-icon>
         </el-button>
       </div>
+    </el-aside>
 
-      <div class="side-user">
-        <el-dropdown trigger="click" @command="handleCommand">
-          <div class="user">
-            <el-avatar :size="30" class="avatar">{{ auth.user?.name?.slice(0, 1) }}</el-avatar>
-            <template v-if="!collapsed">
+    <el-container class="content">
+      <el-header class="topbar" :class="{ dark: isDarkPage }">
+        <div class="topbar-right">
+          <el-tag
+            v-if="pendingCount > 0"
+            type="danger"
+            effect="light"
+            round
+            size="small"
+            class="pending-tag"
+            @click="router.push('/approvals')"
+          >
+            {{ pendingCount }} 条待审批
+          </el-tag>
+
+          <el-dropdown trigger="click" @command="handleCommand">
+            <div class="user">
+              <el-avatar :size="28" class="avatar">{{ auth.user?.name?.slice(0, 1) }}</el-avatar>
               <div class="user-meta">
                 <div class="user-name">{{ auth.user?.name }}</div>
                 <div class="user-role">{{ roleLabel[auth.user?.role ?? 'viewer'] }}</div>
               </div>
               <el-icon class="chev"><ArrowDown /></el-icon>
+            </div>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item disabled>{{ auth.user?.email }}</el-dropdown-item>
+                <el-dropdown-item divided command="password">修改我的密码</el-dropdown-item>
+                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
+              </el-dropdown-menu>
             </template>
-          </div>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item disabled>{{ auth.user?.email }}</el-dropdown-item>
-              <el-dropdown-item divided command="password">修改我的密码</el-dropdown-item>
-              <el-dropdown-item command="logout">退出登录</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-      </div>
-    </el-aside>
+          </el-dropdown>
+        </div>
+      </el-header>
 
-    <el-container class="content">
       <el-main class="main">
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in">
@@ -367,9 +382,48 @@ async function submitPassword() {
   flex-direction: column;
 }
 
-.side-user {
-  padding: 10px 12px 16px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+.topbar {
+  height: 56px;
+  background: var(--surface);
+  border-bottom: 1px solid #eef1f6;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 22px;
+  flex-shrink: 0;
+}
+
+/* 深色页面（监控大屏）：顶部栏与页面背景同色，视觉一体。 */
+.topbar.dark {
+  background: #080f1e;
+  border-bottom: 1px solid #1b2c47;
+}
+
+.topbar.dark .user-name {
+  color: #e6ecf5;
+}
+
+.topbar.dark .user-role,
+.topbar.dark .chev {
+  color: #64748b;
+}
+
+.topbar.dark .user:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.pending-tag {
+  cursor: pointer;
+}
+
+.pending-tag:hover {
+  opacity: 0.85;
 }
 
 .user {
@@ -377,12 +431,12 @@ async function submitPassword() {
   align-items: center;
   gap: 9px;
   cursor: pointer;
-  padding: 6px 8px;
+  padding: 4px 6px;
   border-radius: 8px;
 }
 
 .user:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: #f3f5f9;
 }
 
 .avatar {
@@ -398,16 +452,15 @@ async function submitPassword() {
 .user-name {
   font-size: 13px;
   font-weight: 600;
-  color: #e6ecf5;
 }
 
 .user-role {
   font-size: 11px;
-  color: #64748b;
+  color: var(--ink-3);
 }
 
 .chev {
-  color: #64748b;
+  color: var(--ink-3);
 }
 
 .main {
