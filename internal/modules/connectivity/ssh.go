@@ -36,6 +36,14 @@ type Credentials struct {
 	Timeout  time.Duration
 }
 
+// Host 是一台可连接的目标主机，供上层（配置下发、批量执行）使用。
+// 把「主机 + 凭据」打包成一个最小结构，避免上层依赖 hosts 的 Row 内部字段。
+type Host struct {
+	Name string
+	IP   string
+	Cred Credentials
+}
+
 // Address 拼出 host:port。
 func (c Credentials) Address(ip string) string {
 	return net.JoinHostPort(ip, strconv.Itoa(c.Port))

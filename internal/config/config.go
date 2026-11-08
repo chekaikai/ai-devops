@@ -50,9 +50,9 @@ type JenkinsConfig struct {
 }
 
 type PrometheusConfig struct {
-	BaseURL       string
-	BearerToken   string
-	SSHFallback   SSHCredential
+	BaseURL     string
+	BearerToken string
+	SSHFallback SSHCredential
 }
 
 type AnsibleConfig struct {
@@ -60,6 +60,18 @@ type AnsibleConfig struct {
 	Inventory   string
 	SSHUser     string
 	SSHKeyPath  string
+	Timeout     time.Duration
+}
+
+// ConfigDeployConfig 决定「配置下发」走哪条路径，独立于 ADAPTER_MODE（后者管 Jenkins/构建）。
+// Backend: ansible | ssh | mock。ssh 表示直接 SSH 到纳管主机推送配置，不依赖 Ansible。
+type ConfigDeployConfig struct {
+	Backend     string // ansible | ssh | mock
+	TargetDir   string // 配置在目标主机上的落盘目录，默认 /etc/{{service}}/conf.d
+	ReloadCmd   string // 下发后触发的 reload 命令，默认 systemctl reload {{service}}
+	SSHUser     string // SSH 直连默认用户（未在主机级配置时用）
+	SSHKeyPath  string // SSH 直连默认私钥
+	SSHPassword string // SSH 直连默认密码
 	Timeout     time.Duration
 }
 
@@ -85,12 +97,13 @@ type BuildConfig struct {
 }
 
 type AdaptersConfig struct {
-	Mode       string // mock | real
-	Metrics    MetricsConfig
-	Jenkins    JenkinsConfig
-	Prometheus PrometheusConfig
-	Ansible    AnsibleConfig
-	Build      BuildConfig
+	Mode         string // mock | real
+	Metrics      MetricsConfig
+	Jenkins      JenkinsConfig
+	Prometheus   PrometheusConfig
+	Ansible      AnsibleConfig
+	ConfigDeploy ConfigDeployConfig
+	Build        BuildConfig
 }
 
 // AIOpsConfig 是可选的 LLM 增强分析配置。
@@ -202,6 +215,15 @@ func Load() (Config, error) {
 			SSHKeyPath:  envString("ANSIBLE_SSH_KEY_PATH", ""),
 			Timeout:     time.Duration(envInt("ANSIBLE_TIMEOUT_MS", 120000)) * time.Millisecond,
 		},
+		ConfigDeploy: ConfigDeployConfig{
+			Backend:     envString("CONFIG_DEPLOY_BACKEND", "mock"),
+			TargetDir:   envString("CONFIG_DEPLOY_TARGET_DIR", "/etc/{{service}}/conf.d"),
+			ReloadCmd:   envString("CONFIG_DEPLOY_RELOAD_CMD", "sudo systemctl reload {{service}}"),
+			SSHUser:     envString("CONFIG_DEPLOY_SSH_USER", "root"),
+			SSHKeyPath:  envString("CONFIG_DEPLOY_SSH_KEY_PATH", ""),
+			SSHPassword: envString("CONFIG_DEPLOY_SSH_PASSWORD", ""),
+			Timeout:     time.Duration(envInt("CONFIG_DEPLOY_TIMEOUT_MS", 120000)) * time.Millisecond,
+		},
 		Build: BuildConfig{
 			Mode:           envString("PLATFORM_BUILD", "off"),
 			KanikoImage:    envString("KANIKO_IMAGE", "gcr.io/kaniko-project/executor:latest"),
@@ -246,6 +268,12 @@ func Load() (Config, error) {
 	case "off", "kaniko":
 	default:
 		problems = append(problems, fmt.Sprintf("PLATFORM_BUILD=%q 不合法，只能是 off 或 kaniko", cfg.Adapters.Build.Mode))
+	}
+
+	switch cfg.Adapters.ConfigDeploy.Backend {
+	case "ansible", "ssh", "mock":
+	default:
+		problems = append(problems, fmt.Sprintf("CONFIG_DEPLOY_BACKEND=%q 不合法，只能是 ansible / ssh / mock", cfg.Adapters.ConfigDeploy.Backend))
 	}
 	// 独立构建集群：API Server 与 Token 必须成对出现，否则连不上还会误以为配置正确。
 	if cfg.Adapters.Build.Mode == "kaniko" {

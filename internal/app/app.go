@@ -34,6 +34,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/auth"
 	"github.com/pcxx/ops-platform/internal/modules/catalog"
 	"github.com/pcxx/ops-platform/internal/modules/configs"
+	"github.com/pcxx/ops-platform/internal/modules/connectivity"
 	"github.com/pcxx/ops-platform/internal/modules/dashboard"
 	"github.com/pcxx/ops-platform/internal/modules/hosts"
 	"github.com/pcxx/ops-platform/internal/modules/hosts/terminal"
@@ -294,7 +295,25 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	events := releases.NewEventStore(db)
 	a.releaseService = releases.NewService(
 		a.releaseRepo, a.approvalRepo, a.catalogService, a.jobsRepo, events, a.auditRepo, db, log, commitResolver)
+
+	// 配置下发后端：独立于 ADAPTER_MODE（后者管 Jenkins/构建）。
+	// ssh 时直接 SSH 到纳管主机推送配置，不依赖 Ansible；ansible / mock 保持原行为。
 	a.configService = configs.NewService(a.configRepo, a.catalogService, a.jobsRepo, bundle, a.auditRepo, log)
+	switch cfg.Adapters.ConfigDeploy.Backend {
+	case "ssh":
+		cfgDep := cfg.Adapters.ConfigDeploy
+		resolve := func(ctx context.Context, group string) ([]connectivity.Host, error) {
+			return a.hostService.HostsByGroup(ctx, group)
+		}
+		bundle.Automation = configs.NewSSHPush(resolve, cfgDep.TargetDir, cfgDep.ReloadCmd, cfgDep.Timeout)
+		a.configService.SetDeployMode("real")
+		log.Info("配置下发使用 SSH 直连", "backend", "ssh")
+	case "ansible":
+		// ansible 后端是否真实取决于 ADAPTER_MODE=real 且 Ansible 参数齐全（NewBundle 已校验）。
+		if cfg.Adapters.Mode == "real" {
+			a.configService.SetDeployMode("real")
+		}
+	}
 
 	// 双栈发布目标：K8s 走集群 REST，虚拟机走纳管主机 SSH。
 	// 两个 resolver 都只回传内存中的连接参数，凭据解密留在各自模块里，

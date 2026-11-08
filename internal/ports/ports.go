@@ -140,6 +140,11 @@ type PlaybookRequest struct {
 	Playbook  string
 	Limit     string
 	ExtraVars map[string]string
+	// Content 是本次要下发的配置正文（SSH 直连实现需要它落盘到目标主机；
+	// Ansible 实现可以从服务端自行拉取，可忽略）。
+	Content string
+	// FilePath 是配置在目标主机上的落盘路径（SSH 直连实现用；Ansible 忽略）。
+	FilePath string
 }
 
 // Automation 是配置下发与批量执行能力接口。

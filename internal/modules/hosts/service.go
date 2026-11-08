@@ -517,6 +517,25 @@ func (s *Service) DeployHost(ctx context.Context, id string) (string, string, co
 	return target.Name, target.IP, creds, nil
 }
 
+// HostsByGroup 返回某个主机组内全部可连接主机（含解密凭据），供配置下发 SSH 直连使用。
+func (s *Service) HostsByGroup(ctx context.Context, group string) ([]connectivity.Host, error) {
+	rows, err := s.repo.ListByGroup(ctx, group)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]connectivity.Host, 0, len(rows))
+	for _, row := range rows {
+		creds, err := s.credentials(row)
+		if err != nil {
+			// 单台主机凭据缺失不阻断整组下发，但明确报出来让调用方知道漏了哪台。
+			s.log.Warn("主机凭据缺失，跳过下发", "host", row.Name, "error", err)
+			continue
+		}
+		out = append(out, connectivity.Host{Name: row.Name, IP: row.IP, Cred: creds})
+	}
+	return out, nil
+}
+
 // EncryptLegacyCredentials 在启动时把历史明文密码就地加密。
 //
 // 幂等：已经带 enc:v1: 前缀的行会被跳过，可以每次启动都跑。

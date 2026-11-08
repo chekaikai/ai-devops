@@ -119,6 +119,26 @@ func (r *Repository) CountAll(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// ListByGroup 返回某个主机组下的全部主机，供配置下发（SSH 直连）定位目标。
+func (r *Repository) ListByGroup(ctx context.Context, group string) ([]Row, error) {
+	q := "SELECT " + selectColumns + " FROM hosts WHERE group_name = ? ORDER BY name"
+	rows, err := r.db.QueryContext(ctx, q, group)
+	if err != nil {
+		return nil, fmt.Errorf("查询主机组失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Row
+	for rows.Next() {
+		row, err := scanRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 func (r *Repository) FindByID(ctx context.Context, id string) (*Row, error) {
 	q := "SELECT " + selectColumns + " FROM hosts WHERE id = ?"
 	return r.queryOne(ctx, q, id)

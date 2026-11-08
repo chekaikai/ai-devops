@@ -74,9 +74,9 @@ type View struct {
 	// ApprovalChain 是多级会签链的级名；空数组表示单级审批。
 	ApprovalChain []string `json:"approvalChain"`
 	// ApprovalProgress 表示会签进度：第几级 / 共几级。单级时 1/1。
-	ApprovalSeq     int    `json:"approvalSeq"`
-	ApprovalTotal   int    `json:"approvalTotal"`
-	ApprovalLevel   string `json:"approvalLevel"`
+	ApprovalSeq   int    `json:"approvalSeq"`
+	ApprovalTotal int    `json:"approvalTotal"`
+	ApprovalLevel string `json:"approvalLevel"`
 	// GrayWeights 是灰度放量序列（百分比）；空数组表示不灰度。
 	GrayWeights []int `json:"grayWeights"`
 	// RollbackFrom 是回滚来源发布单 id；RollbackToVersion 是回滚目标版本。
@@ -362,15 +362,22 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 	action, detail := "release.create",
 		fmt.Sprintf("%s %s → %s（分支 %s，目标 %s，%s）",
 			service.Key, in.Version, in.Env, in.Branch, target.Summary(), mode)
-	if autoApprove {
+	// 立即发布 / 回滚复用历史配置：即使重新走审批，审计里也标注「一键重新发布」来源。
+	if in.RedeployFrom != "" {
 		action = "release.redeploy"
 		build := "跳过构建"
 		if !in.SkipBuild {
 			build = "重新构建"
 		}
-		detail = fmt.Sprintf("一键重新发布：复用发布单 %s 的配置（%s %s → %s，目标 %s，镜像 %s，%s，%s，自动放行审批）",
+		approveNote := "自动放行审批"
+		if !autoApprove {
+			approveNote = "重新进入待审批"
+		}
+		detail = fmt.Sprintf("一键重新发布：复用发布单 %s 的配置（%s %s → %s，目标 %s，镜像 %s，%s，%s，%s）",
 			in.RedeployFrom, service.Key, in.Version, in.Env, target.Summary(),
-			image, mode, build)
+			image, mode, build, approveNote)
+	}
+	if autoApprove {
 		// 与审批通过走同一条路径：即使进程此刻崩溃，任务也在表里，重启后会重新领取。
 		if _, err := s.jobs.Enqueue(ctx, jobs.KindRelease, releaseID); err != nil {
 			return View{}, err
@@ -506,6 +513,8 @@ func (s *Service) redeployFrom(ctx context.Context, tmpl Row, in RedeployInput, 
 		target.ImageRepo = repo
 	}
 
+	// autoApprove=false：立即发布也重新进入待审批，而不是复用上次配置直接放行。
+	// 回滚仍走 Rollback（保持自动放行），这里只收紧「一键重新发布」。
 	return s.create(ctx, CreateInput{
 		ServiceID:    tmpl.ServiceID,
 		Env:          tmpl.Env,
@@ -518,7 +527,7 @@ func (s *Service) redeployFrom(ctx context.Context, tmpl Row, in RedeployInput, 
 		RedeployFrom: tmpl.ID,
 		Image:        image,
 		Pipeline:     pipelineForRedeploy(tmpl, in),
-	}, actor, true)
+	}, actor, false)
 }
 
 // pipelineForRedeploy 决定「立即发布」这次用什么 Jenkinsfile。
@@ -869,39 +878,39 @@ func (s *Service) toView(ctx context.Context, row Row, includeSteps bool) View {
 	}
 
 	view := View{
-		TargetType:      row.TargetType,
-		Target:          row.Target,
-		DryRun:          row.DryRun,
-		SkipBuild:       row.SkipBuild,
-		RegistryID:      row.RegistryID,
-		RedeployFrom:    row.RedeployFrom,
-		Image:           releaseImage(row),
-		Pipeline:        row.Pipeline,
-		ID:              row.ID,
-		ServiceID:       row.ServiceID,
-		ServiceName:     row.ServiceName,
-		ServiceKey:      row.ServiceKey,
-		JenkinsJob:      row.JenkinsJob,
-		Env:             row.Env,
-		Version:         row.Version,
-		Branch:          row.Branch,
-		CommitSHA:       row.CommitSHA,
-		Status:          row.Status,
-		RequestedBy:     row.RequestedBy,
-		RequestedByName: row.RequestedByName,
-		ApprovedByName:  nullable(row.ApprovedByName),
-		ApprovedAt:      nullable(row.ApprovedAt),
-		RejectReason:    nullable(row.RejectReason),
-		FailureReason:   nullable(row.FailureReason),
-		StartedAt:       nullable(row.StartedAt),
-		FinishedAt:      nullable(row.FinishedAt),
-		CreatedAt:       row.CreatedAt,
-		UpdatedAt:       row.UpdatedAt,
-		Steps:           steps,
-		Running:         row.Status == StatusDeploying || row.Status == StatusApproved || row.Status == StatusRollingBack,
-		ApprovalChain:   decodeChain(row.ApprovalChain),
-		GrayWeights:     decodeWeights(row.GrayWeights),
-		RollbackFrom:    row.RollbackFrom,
+		TargetType:        row.TargetType,
+		Target:            row.Target,
+		DryRun:            row.DryRun,
+		SkipBuild:         row.SkipBuild,
+		RegistryID:        row.RegistryID,
+		RedeployFrom:      row.RedeployFrom,
+		Image:             releaseImage(row),
+		Pipeline:          row.Pipeline,
+		ID:                row.ID,
+		ServiceID:         row.ServiceID,
+		ServiceName:       row.ServiceName,
+		ServiceKey:        row.ServiceKey,
+		JenkinsJob:        row.JenkinsJob,
+		Env:               row.Env,
+		Version:           row.Version,
+		Branch:            row.Branch,
+		CommitSHA:         row.CommitSHA,
+		Status:            row.Status,
+		RequestedBy:       row.RequestedBy,
+		RequestedByName:   row.RequestedByName,
+		ApprovedByName:    nullable(row.ApprovedByName),
+		ApprovedAt:        nullable(row.ApprovedAt),
+		RejectReason:      nullable(row.RejectReason),
+		FailureReason:     nullable(row.FailureReason),
+		StartedAt:         nullable(row.StartedAt),
+		FinishedAt:        nullable(row.FinishedAt),
+		CreatedAt:         row.CreatedAt,
+		UpdatedAt:         row.UpdatedAt,
+		Steps:             steps,
+		Running:           row.Status == StatusDeploying || row.Status == StatusApproved || row.Status == StatusRollingBack,
+		ApprovalChain:     decodeChain(row.ApprovalChain),
+		GrayWeights:       decodeWeights(row.GrayWeights),
+		RollbackFrom:      row.RollbackFrom,
 		RollbackToVersion: row.RollbackToVersion,
 	}
 	// 会签进度：从审批单读当前级次（详情页需要展示「第几级/共几级」）。

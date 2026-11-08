@@ -73,16 +73,22 @@ type Service struct {
 	bundle  ports.Bundle
 	audit   *audit.Repository
 	log     *slog.Logger
+	// deployMode 是配置下发的实际执行模式：mock 或 real。
+	// 与 bundle.Mode（Jenkins/构建的 ADAPTER_MODE）解耦，因为配置下发后端可独立切换。
+	deployMode string
 }
 
 func NewService(repo *Repository, catalogSvc *catalog.Service, jobsRepo *jobs.Repository,
 	bundle ports.Bundle, auditRepo *audit.Repository, log *slog.Logger) *Service {
-	return &Service{repo: repo, catalog: catalogSvc, jobs: jobsRepo, bundle: bundle, audit: auditRepo, log: log}
+	return &Service{repo: repo, catalog: catalogSvc, jobs: jobsRepo, bundle: bundle, audit: auditRepo, log: log, deployMode: bundle.Mode}
 }
+
+// SetDeployMode 由装配层设置配置下发的真实模式（ssh/ansible → real，mock → mock）。
+func (s *Service) SetDeployMode(mode string) { s.deployMode = mode }
 
 // AdapterMode 返回当前下发的执行模式：mock 或 real。
 // 前端据此在 mock 模式下明确标注「模拟下发」，避免把假的下发结果当成真实落地。
-func (s *Service) AdapterMode() string { return s.bundle.Mode }
+func (s *Service) AdapterMode() string { return s.deployMode }
 
 // List 返回配置列表。
 func (s *Service) List(ctx context.Context, f Filter) ([]View, error) {
@@ -320,9 +326,9 @@ func toView(row Row, latest *DeploymentRow) View {
 
 // DeployRunner 执行配置下发任务。
 type DeployRunner struct {
-	repo    *Repository
-	bundle  ports.Bundle
-	log     *slog.Logger
+	repo   *Repository
+	bundle ports.Bundle
+	log    *slog.Logger
 }
 
 func NewDeployRunner(repo *Repository, bundle ports.Bundle, log *slog.Logger) *DeployRunner {
@@ -356,7 +362,11 @@ func (r *DeployRunner) Handle(ctx context.Context, job jobs.Job) error {
 	result, runErr := r.bundle.Automation.RunPlaybook(ctx, ports.PlaybookRequest{
 		Playbook: "config-sync.yml",
 		Limit:    fmt.Sprintf("%s-%s", deployment.TargetGroup, deployment.Env),
+		Content:  config.Content,
+		FilePath: config.Name,
 		ExtraVars: map[string]string{
+			"SERVICE_KEY":    config.ServiceKey,
+			"ENV":            config.Env,
 			"CONFIG_NAME":    config.Name,
 			"CONFIG_VERSION": fmt.Sprintf("%d", config.Version),
 		},
