@@ -11,11 +11,14 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type {
   DeployTarget, DeployTargetType, HostOverview, K8sCluster, K8sOptions,
   RegistryOptions, Release, Service,
 } from '@/lib/types'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   modelValue: boolean
@@ -42,14 +45,17 @@ const VERSION_RE = /^v?\d+\.\d+\.\d+([-+][\w.]+)?$/
 const CMD_PLACEHOLDER = 'docker pull {{image}} && docker rm -f {{service}} || true && docker run -d --name {{service}} {{image}}'
 const CMD_JAR = 'curl -fsSL -o /opt/{{service}}/{{service}}-{{version}}.jar "{{artifact}}" && sudo systemctl restart {{service}}'
 const CMD_WAR = 'curl -fsSL -o /opt/tomcat/webapps/{{service}}.war "{{artifact}}" && sudo systemctl restart tomcat'
-// 占位符说明用常量拼，避免模板里的双大括号被 Vue 当成插值解析。
-const VAR_HINT = '占位符：' + ['{{image}}', '{{artifact}}', '{{service}}', '{{version}}', '{{env}}', '{{port}}'].join(' ')
 
 const cmdPlaceholder = computed(() =>
   form.artifactType === 'jar' ? CMD_JAR : form.artifactType === 'war' ? CMD_WAR : CMD_PLACEHOLDER,
 )
 // 提示里要展示 {{artifact}} 字面量：用常量拼，避免在插值表达式里再出现双大括号。
-const ARTIFACT_HINT = '制品地址可为 URL 或文件名，部署命令用 {{artifact}} 占位；版本号用于归档与审计'
+const artifactHint = computed(() =>
+  t('publish.artifactHint', { key: selectedService.value?.key ?? 'service', version: form.version || 'x.y.z', type: form.artifactType }),
+)
+const varHint = computed(() =>
+  t('publish.placeholderVars') + ['{{image}}', '{{artifact}}', '{{service}}', '{{version}}', '{{env}}', '{{port}}'].join(' '),
+)
 
 const form = reactive({
   serviceId: '',
@@ -252,16 +258,16 @@ function onScriptInput() {
 function restoreScript() {
   customScript.value = generatedScript.value
   scriptTouched.value = true
-  ElMessage.success('已恢复为平台生成的默认脚本')
+  ElMessage.success(t('publish.restoreDefaultDone'))
 }
 
 async function copyScript() {
   if (!customScript.value) return
   try {
     await navigator.clipboard.writeText(customScript.value)
-    ElMessage.success('Jenkinsfile 已复制')
+    ElMessage.success(t('publish.copied'))
   } catch {
-    ElMessage.warning('浏览器拒绝写入剪贴板，请手动全选复制')
+    ElMessage.warning(t('publish.copyFailed'))
   }
 }
 
@@ -506,29 +512,29 @@ function buildTarget(): DeployTarget {
 
 async function submit() {
   if (!form.serviceId) {
-    ElMessage.warning('请选择服务')
+    ElMessage.warning(t('publish.selectServiceRequired'))
     return
   }
   if (form.targetType === 'k8s') {
     if (!form.clusterId) {
-      ElMessage.warning('还没有可用的 K8s 集群，请先去「K8s 集群」模块纳管')
+      ElMessage.warning(t('publish.noClusterAvailable'))
       return
     }
     if (!form.namespace) {
-      ElMessage.warning('请选择命名空间')
+      ElMessage.warning(t('publish.selectNamespaceRequired'))
       return
     }
     if (!form.deployment) {
-      ElMessage.warning('请选择服务名称（Deployment）')
+      ElMessage.warning(t('publish.selectDeploymentRequired'))
       return
     }
   }
   if (!VERSION_RE.test(form.version.trim())) {
-    ElMessage.warning('版本号需形如 v1.4.2 或 1.4.2')
+    ElMessage.warning(t('publish.versionFormat'))
     return
   }
   if (form.targetType === 'vm' && !form.dryRun && (!form.hostIds.length || !form.deployCmd.trim())) {
-    ElMessage.warning('真实执行到虚拟机需要至少一台主机和部署命令')
+    ElMessage.warning(t('publish.vmRequireHost'))
     return
   }
 
@@ -575,12 +581,12 @@ async function submit() {
         },
       })).release
 
-    ElMessage.success('发布单已提交，等待审批')
+    ElMessage.success(t('publish.submitted'))
     visible.value = false
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
     emit('deployed', release)
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '提交失败')
+    ElMessage.error(e instanceof Error ? e.message : t('publish.submitFailed'))
   } finally {
     busy.value = false
   }
@@ -590,7 +596,7 @@ async function submit() {
 <template>
   <el-dialog
     v-model="visible"
-    :title="isRedeploy ? '立即发布' : '新建发布'"
+    :title="isRedeploy ? t('publish.redeploy') : t('publish.create')"
     :width="isRedeploy ? '560px' : '800px'"
     destroy-on-close
     class="publish-dialog"
@@ -600,7 +606,7 @@ async function submit() {
       <div class="head-row">
         <template v-if="!isRedeploy">
           <div class="svc-pick">
-            <el-select v-model="form.serviceId" filterable placeholder="选择服务" class="svc-select" @change="onServiceChange">
+            <el-select v-model="form.serviceId" filterable :placeholder="t('publish.selectService')" class="svc-select" @change="onServiceChange">
               <el-option
                 v-for="svc in services?.items ?? []"
                 :key="svc.id"
@@ -613,8 +619,8 @@ async function submit() {
             </el-select>
           </div>
           <el-radio-group v-model="form.targetType" class="target-switch">
-            <el-radio-button label="k8s">K8s 集群</el-radio-button>
-            <el-radio-button label="vm">虚拟机</el-radio-button>
+            <el-radio-button label="k8s">{{ t('publish.k8sCluster') }}</el-radio-button>
+            <el-radio-button label="vm">{{ t('publish.vm') }}</el-radio-button>
           </el-radio-group>
         </template>
         <template v-else>
@@ -622,7 +628,7 @@ async function submit() {
             <span class="svc-name">{{ selectedService?.name ?? template?.serviceName }}</span>
             <span class="mono svc-key">{{ selectedService?.key ?? template?.serviceKey }}</span>
             <el-tag size="small" effect="plain">{{ form.env }}</el-tag>
-            <el-tag size="small" type="info" effect="plain">{{ form.targetType === 'k8s' ? 'K8s' : '虚拟机' }}</el-tag>
+            <el-tag size="small" type="info" effect="plain">{{ form.targetType === 'k8s' ? 'K8s' : t('publish.vm') }}</el-tag>
           </div>
         </template>
       </div>
@@ -631,13 +637,13 @@ async function submit() {
       <div class="param-box">
         <div class="param-grid" :class="{ 'three-col': form.targetType === 'k8s' }">
           <div class="field">
-            <span class="field-label">版本</span>
+            <span class="field-label">{{ t('publish.version') }}</span>
             <el-select
               v-model="form.version"
               filterable
               allow-create
               default-first-option
-              placeholder="如 v1.4.2"
+              :placeholder="t('publish.versionPlaceholder')"
               style="width: 100%"
             >
               <el-option v-for="v in versionOptions" :key="v" :label="v" :value="v" />
@@ -645,29 +651,29 @@ async function submit() {
           </div>
 
           <div v-if="form.targetType !== 'k8s'" class="field">
-            <span class="field-label">发布到</span>
+            <span class="field-label">{{ t('publish.deployTo') }}</span>
             <div class="summary-text">
               <template v-if="form.hostIds.length">
-                {{ form.hostIds.length }} 台主机
+                {{ t('publish.hostsCount', { n: form.hostIds.length }) }}
               </template>
               <template v-else-if="template?.target.ansibleGroup">
-                <span class="muted">主机组 {{ template.target.ansibleGroup }}</span>
+                <span class="muted">{{ t('publish.hostGroup', { group: template.target.ansibleGroup }) }}</span>
               </template>
               <template v-else>
-                <span class="muted">请在下方选择目标主机</span>
+                <span class="muted">{{ t('publish.selectTargetHost') }}</span>
               </template>
             </div>
           </div>
 
           <template v-if="form.targetType === 'k8s'">
             <div class="field">
-              <span class="field-label">命名空间</span>
+              <span class="field-label">{{ t('publish.namespace') }}</span>
               <el-select
                 v-model="form.namespace"
                 filterable
                 allow-create
                 :loading="k8sLoading"
-                placeholder="选择命名空间"
+                :placeholder="t('publish.selectNamespace')"
                 style="width: 100%"
                 @change="onNamespaceChange"
               >
@@ -675,13 +681,13 @@ async function submit() {
               </el-select>
             </div>
             <div class="field">
-              <span class="field-label">服务名称</span>
+              <span class="field-label">{{ t('publish.serviceName') }}</span>
               <el-select
                 v-model="form.deployment"
                 filterable
                 allow-create
                 :disabled="!form.namespace"
-                placeholder="选择 Deployment"
+                :placeholder="t('publish.selectDeployment')"
                 style="width: 100%"
               >
                 <el-option v-for="d in deployments" :key="d.name" :label="d.name" :value="d.name" />
@@ -692,22 +698,22 @@ async function submit() {
 
         <!-- 部署方式：虚拟机可能是镜像，也可能是 Java 包 -->
         <div v-if="form.targetType !== 'k8s' && !isRedeploy" class="artifact-switch">
-          <span class="image-label">部署方式</span>
+          <span class="image-label">{{ t('publish.deployMethod') }}</span>
           <el-radio-group v-model="form.artifactType" size="small">
-            <el-radio-button label="image">镜像</el-radio-button>
-            <el-radio-button label="jar">JAR 包</el-radio-button>
-            <el-radio-button label="war">WAR 包</el-radio-button>
+            <el-radio-button label="image">{{ t('publish.image') }}</el-radio-button>
+            <el-radio-button label="jar">{{ t('publish.jar') }}</el-radio-button>
+            <el-radio-button label="war">{{ t('publish.war') }}</el-radio-button>
           </el-radio-group>
         </div>
 
         <!-- 镜像：新建时可换仓库/tag，立即发布沿用上次 -->
         <div v-if="form.targetType === 'k8s' || form.artifactType === 'image'" class="image-row">
-          <span class="image-label">镜像</span>
+          <span class="image-label">{{ t('publish.image') }}</span>
           <template v-if="!isRedeploy">
             <el-input
               v-model="form.imageRepo"
               class="mono repo-input"
-              placeholder="registry/项目/服务名"
+              :placeholder="t('publish.imageRepoPlaceholder')"
               @input="form.imageTouched = true"
             />
             <span class="colon">:</span>
@@ -720,7 +726,7 @@ async function submit() {
             <el-select
               v-model="form.registryId"
               clearable
-              placeholder="仓库"
+              :placeholder="t('publish.registry')"
               class="reg-select"
               @change="onRegistryChange"
             >
@@ -732,7 +738,7 @@ async function submit() {
               />
             </el-select>
           </template>
-          <span v-else class="mono image-ref">{{ image || '沿用上次镜像' }}</span>
+          <span v-else class="mono image-ref">{{ image || t('publish.reuseImage') }}</span>
         </div>
 
         <!-- 制品：Java 包部署（jar / war），不经过镜像 -->
@@ -742,39 +748,39 @@ async function submit() {
             <el-input
               v-model="form.artifact"
               class="mono repo-input"
-              :placeholder="`制品下载地址，或文件名（默认 ${selectedService?.key ?? 'service'}-${form.version || 'x.y.z'}.${form.artifactType}）`"
+              :placeholder="t('publish.artifactPlaceholder', { key: selectedService?.key ?? 'service', version: form.version || 'x.y.z', type: form.artifactType })"
             />
           </template>
-          <span v-else class="mono image-ref">{{ form.artifact || `沿用上次 ${form.artifactType} 制品` }}</span>
+          <span v-else class="mono image-ref">{{ form.artifact || t('publish.reuseArtifact', { type: form.artifactType }) }}</span>
         </div>
 
         <div class="image-hint">
           <template v-if="isRedeploy">
-            <span class="tiny muted">{{ form.artifactType === 'image' ? '镜像沿用上次发布，如需更换请走「新建发布」' : '制品沿用上次发布，如需更换请走「新建发布」' }}</span>
+            <span class="tiny muted">{{ form.artifactType === 'image' ? t('publish.reuseImageHint') : t('publish.reuseArtifactHint') }}</span>
           </template>
           <template v-else>
             <template v-if="form.targetType === 'k8s' && currentDeployment">
-              当前运行：<span class="mono">{{ currentDeployment.image }}</span>
+              {{ t('publish.currentRunning') }}<span class="mono">{{ currentDeployment.image }}</span>
             </template>
             <span class="tiny muted">
               {{ form.artifactType === 'image'
-                ? 'tag 留空时跟随版本号；版本号同时用于归档与审计'
-                : ARTIFACT_HINT }}
+                ? t('publish.tagFollowVersion')
+                : artifactHint }}
             </span>
           </template>
           <el-checkbox v-if="!isRedeploy" v-model="form.skipBuild" size="small">
-            {{ form.artifactType === 'image' ? '跳过构建，复用已有镜像' : '跳过构建，复用已有制品' }}
+            {{ form.artifactType === 'image' ? t('publish.skipBuildImage') : t('publish.skipBuildArtifact') }}
           </el-checkbox>
           <span v-if="!isRedeploy && !form.skipBuild" class="tiny muted" style="display:block;margin-top:4px">
-            平台内构建：{{ form.targetType === 'k8s' ? 'K8s 集群内 Kaniko 构建 Pod' : '本机 docker build（虚拟机部署）' }}，无需外部 Jenkins
+            {{ t('publish.buildInPlatform') }}{{ form.targetType === 'k8s' ? t('publish.buildKaniko') : t('publish.buildDocker') }}{{ t('publish.buildNoJenkins') }}
           </span>
         </div>
 
         <div v-if="!isRedeploy && form.targetType === 'k8s' && !clusters?.items?.length" class="param-hint">
-          还没有可用的 K8s 集群：先去「K8s 集群」模块添加并测试连通性，再回来发布。
+          {{ t('publish.noClusterHint') }}
         </div>
         <div v-else-if="!isRedeploy && form.targetType === 'k8s' && (clusters?.items?.length ?? 0) > 1" class="param-hint">
-          当前集群：
+          {{ t('publish.currentCluster') }}
           <el-select v-model="form.clusterId" size="small" style="width: 180px; margin-left: 6px" @change="onClusterChange">
             <el-option v-for="c in clusters?.items ?? []" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
@@ -784,12 +790,12 @@ async function submit() {
       <!-- 虚拟机：发布到哪台机器（新建发布时始终可编辑，立即发布沿用上次） -->
       <div v-if="showVmTarget" class="param-box">
         <div class="box-title">
-          发布目标
-          <span class="tiny muted">选择目标主机与部署命令，之后自动沿用</span>
+          {{ t('publish.releaseTarget') }}
+          <span class="tiny muted">{{ t('publish.releaseTargetHint') }}</span>
         </div>
         <div class="field block">
-          <span class="field-label">目标主机</span>
-          <el-select v-model="form.hostIds" multiple filterable placeholder="选择纳管主机（可多选）" style="width: 100%">
+          <span class="field-label">{{ t('publish.targetHosts') }}</span>
+          <el-select v-model="form.hostIds" multiple filterable :placeholder="t('publish.selectHosts')" style="width: 100%">
             <el-option
               v-for="h in hostData?.items ?? []"
               :key="h.id"
@@ -799,17 +805,17 @@ async function submit() {
           </el-select>
         </div>
         <div class="field block">
-          <span class="field-label">部署命令</span>
+          <span class="field-label">{{ t('publish.deployCmd') }}</span>
           <el-input v-model="form.deployCmd" type="textarea" :rows="2" :placeholder="cmdPlaceholder" />
-          <div class="hint">{{ VAR_HINT }}</div>
+          <div class="hint">{{ varHint }}</div>
         </div>
         <div class="param-grid">
           <div class="field">
-            <span class="field-label">重启命令（可选）</span>
-            <el-input v-model="form.restartCmd" placeholder="留空用 systemctl restart" />
+            <span class="field-label">{{ t('publish.restartCmd') }}</span>
+            <el-input v-model="form.restartCmd" :placeholder="t('publish.restartPlaceholder')" />
           </div>
           <div class="field">
-            <span class="field-label">健康地址（可选）</span>
+            <span class="field-label">{{ t('publish.healthUrl') }}</span>
             <el-input v-model="form.healthUrl" placeholder="http://127.0.0.1:8080/healthz" />
           </div>
         </div>
@@ -818,24 +824,24 @@ async function submit() {
       <!-- 灰度 + 会签：仅新建发布时可配 -->
       <div v-if="!isRedeploy" class="param-box">
         <div class="box-title">
-          发布策略
-          <span class="tiny muted">可选，留空用默认（全量发布 + 单级审批）</span>
+          {{ t('publish.releaseStrategy') }}
+          <span class="tiny muted">{{ t('publish.releaseStrategyHint') }}</span>
         </div>
         <div class="field block">
-          <span class="field-label">灰度放量（百分比序列）</span>
+          <span class="field-label">{{ t('publish.grayWeights') }}</span>
           <el-input
             v-model="form.grayWeights"
-            placeholder="如 10,50,100 —— 先放 10% 再 50% 最后全量；留空一次性全量"
+            :placeholder="t('publish.grayPlaceholder')"
           />
-          <div class="hint">仅对虚拟机目标生效（按比例分批重启主机）；K8s 由滚动更新天然灰度，此处忽略</div>
+          <div class="hint">{{ t('publish.grayHint') }}</div>
         </div>
         <div class="field block">
-          <span class="field-label">多级会签（级名序列）</span>
+          <span class="field-label">{{ t('publish.approvalChain') }}</span>
           <el-input
             v-model="form.approvalChain"
-            placeholder="如 运营审批,安全审批 —— 逐级审批通过后才发布；留空单级审批"
+            :placeholder="t('publish.approvalPlaceholder')"
           />
-          <div class="hint">每个级名代表一层审批，会按顺序逐级流转；审批人仍是「审批/管理员」角色</div>
+          <div class="hint">{{ t('publish.approvalHint') }}</div>
         </div>
       </div>
 
@@ -843,9 +849,9 @@ async function submit() {
       <div v-if="!isRedeploy" class="script-box">
         <button type="button" class="script-toggle" @click="scriptOpen = !scriptOpen">
           <el-icon><component :is="scriptOpen ? 'ArrowDown' : 'ArrowRight'" /></el-icon>
-          <span>Pipeline 脚本</span>
-          <span class="script-tag">Jenkinsfile · 可编辑</span>
-          <span class="script-hint">骨架通用、参数随服务实时填充，可按需改写</span>
+          <span>{{ t('publish.pipelineScript') }}</span>
+          <span class="script-tag">{{ t('publish.scriptTag') }}</span>
+          <span class="script-hint">{{ t('publish.scriptHint') }}</span>
         </button>
 
         <div v-if="scriptOpen" class="script-body">
@@ -856,16 +862,15 @@ async function submit() {
                 v-if="form.targetType === 'k8s'"
                 v-model="form.container"
                 size="small"
-                placeholder="容器名（留空=全部）"
+                :placeholder="t('publish.containerPlaceholder')"
                 style="width: 180px"
               />
-              <el-button text size="small" @click="restoreScript">恢复默认</el-button>
-              <el-button text size="small" :loading="scriptLoading" @click="copyScript">复制</el-button>
+              <el-button text size="small" @click="restoreScript">{{ t('publish.restoreDefault') }}</el-button>
+              <el-button text size="small" :loading="scriptLoading" @click="copyScript">{{ t('publish.copy') }}</el-button>
             </span>
           </div>
           <div class="hint script-note">
-            骨架（agent / options / post）是通用生产惯例，environment 与 stages 里的值按当前服务、环境、
-            目标实时填充；直接改动即可，编辑后的脚本会随这条发布单存档、下次发布沿用。
+            {{ t('publish.scriptNote') }}
           </div>
           <textarea
             v-model="customScript"
@@ -873,7 +878,7 @@ async function submit() {
             class="script-code"
             spellcheck="false"
             rows="18"
-            placeholder="填写版本、命名空间、服务名称后生成脚本"
+            :placeholder="t('publish.scriptPlaceholder')"
             @input="onScriptInput"
           />
         </div>
@@ -883,19 +888,19 @@ async function submit() {
     <template #footer>
       <div class="footer">
         <div class="exec">
-          <span class="exec-label">执行方式</span>
+          <span class="exec-label">{{ t('publish.execMode') }}</span>
           <el-radio-group v-model="form.dryRun">
-            <el-radio-button :label="true">预演</el-radio-button>
-            <el-radio-button :label="false">真实执行</el-radio-button>
+            <el-radio-button :label="true">{{ t('publish.dryRun') }}</el-radio-button>
+            <el-radio-button :label="false">{{ t('publish.realRun') }}</el-radio-button>
           </el-radio-group>
           <span class="hint">
-            {{ form.dryRun ? '只打印动作，不连接目标环境' : '会真的更新 K8s 镜像或执行主机命令' }}
+            {{ form.dryRun ? t('publish.dryRunHint') : t('publish.realRunHint') }}
           </span>
         </div>
         <div class="footer-actions">
-          <el-button @click="visible = false">取消</el-button>
+          <el-button @click="visible = false">{{ t('publish.cancel') }}</el-button>
           <el-button type="primary" :loading="busy" @click="submit">
-            提交审批
+            {{ t('publish.submitApproval') }}
           </el-button>
         </div>
       </div>

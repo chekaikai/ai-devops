@@ -73,8 +73,8 @@ async function submit() {
         </svg>
       </div>
       <div class="brand-text">
-        <span class="brand-name">DevOpsOps 运维平台</span>
-        <span class="brand-sub">统一运维 · 持续观测 · 智能告警</span>
+        <span class="brand-name">{{ t('login.brandName') }}</span>
+        <span class="brand-sub">{{ t('login.hint') }}</span>
       </div>
     </header>
 

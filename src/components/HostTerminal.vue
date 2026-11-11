@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { request } from '@/lib/api'
 import type { TerminalTicket } from '@/lib/types'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   modelValue: boolean
@@ -105,7 +108,7 @@ async function connect() {
       openSocket(ticket)
     } catch (e) {
       state.value = 'error'
-      message.value = e instanceof Error ? e.message : '无法获取终端票据'
+      message.value = e instanceof Error ? e.message : t('terminal.ticketFailed')
     }
   }
 }
@@ -119,7 +122,7 @@ function openSocket(ticket: TerminalTicket) {
 
   ws.onopen = () => {
     state.value = 'open'
-    message.value = `已连接 ${ticket.host.name}（${ticket.host.ip}）`
+    message.value = t('terminal.connectedTo', { name: ticket.host.name, ip: ticket.host.ip })
     latency.value = Math.round(performance.now() - openedAt)
     fit?.fit()
     sendResize()
@@ -135,12 +138,12 @@ function openSocket(ticket: TerminalTicket) {
         if (text) term?.writeln(`\r\n\x1b[38;5;245m[${text}]\x1b[0m`)
         if (msg.state === 'closed') {
           state.value = 'closed'
-          message.value = text || '会话已结束'
+          message.value = text || t('terminal.sessionEnded')
         }
       } else if (msg.type === 'error') {
         state.value = 'error'
-        message.value = typeof msg.message === 'string' ? msg.message : '终端出错'
-        term?.writeln(`\r\n\x1b[38;5;203m[错误] ${message.value}\x1b[0m`)
+        message.value = typeof msg.message === 'string' ? msg.message : t('terminal.terminalError')
+        term?.writeln(`\r\n\x1b[38;5;203m[${t('terminal.error')}] ${message.value}\x1b[0m`)
       }
     } catch {
       term?.write(payload.data as string)
@@ -149,12 +152,12 @@ function openSocket(ticket: TerminalTicket) {
 
   ws.onerror = () => {
     state.value = 'error'
-    message.value = 'WebSocket 连接失败'
+    message.value = t('terminal.wsFailed')
   }
 
   ws.onclose = () => {
     if (state.value === 'open') state.value = 'closed'
-    message.value = message.value || '连接已关闭'
+    message.value = message.value || t('terminal.connectionClosed')
     socket = null
   }
 
@@ -191,7 +194,7 @@ async function reconnect() {
     openSocket(ticket)
   } catch (e) {
     state.value = 'error'
-    message.value = e instanceof Error ? e.message : '重连失败'
+    message.value = e instanceof Error ? e.message : t('terminal.reconnectFailed')
   }
 }
 
@@ -199,9 +202,9 @@ async function copyCommand() {
   const cmd = `ssh ${props.host?.ip ?? ''}`
   try {
     await navigator.clipboard.writeText(cmd)
-    ElMessage.success('已复制登录命令')
+    ElMessage.success(t('terminal.copiedCommand'))
   } catch {
-    ElMessage.warning('浏览器不允许访问剪贴板')
+    ElMessage.warning(t('terminal.clipboardDenied'))
   }
 }
 </script>
@@ -221,7 +224,7 @@ async function copyCommand() {
     <template #header>
       <div class="term-head">
         <div>
-          <div class="term-title">终端 · {{ host?.name }}</div>
+          <div class="term-title">{{ t('terminal.titleWith', { name: host?.name }) }}</div>
           <div class="term-sub mono">{{ host?.ip }}</div>
         </div>
         <div class="term-status">
@@ -230,8 +233,8 @@ async function copyCommand() {
             :class="state === 'open' ? 'dot-ok' : state === 'error' ? 'dot-bad' : state === 'connecting' ? 'dot-warn' : 'dot-idle'"
           ></span>
           <span class="tiny muted">
-            {{ state === 'open' ? '已连接' : state === 'connecting' ? '连接中' : state === 'error' ? '出错' : '已断开' }}
-            <template v-if="latency !== null && state === 'open'"> · 握手 {{ latency }}ms</template>
+            {{ state === 'open' ? t('terminal.connected') : state === 'connecting' ? t('terminal.connecting') : state === 'error' ? t('terminal.error') : t('terminal.closed') }}
+            <template v-if="latency !== null && state === 'open'"> · {{ t('terminal.handshake') }} {{ latency }}ms</template>
           </span>
         </div>
       </div>
@@ -241,14 +244,14 @@ async function copyCommand() {
 
     <template #footer>
       <div class="term-foot">
-        <span class="tiny muted term-msg">{{ message || '快捷键：Ctrl+C 中断、Ctrl+D 退出' }}</span>
+        <span class="tiny muted term-msg">{{ message || t('terminal.shortcutHint') }}</span>
         <div class="term-actions">
-          <el-button size="small" @click="copyCommand">复制 SSH 命令</el-button>
+          <el-button size="small" @click="copyCommand">{{ t('terminal.copySsh') }}</el-button>
           <el-button size="small" :disabled="!host" @click="reconnect">
             <el-icon><RefreshRight /></el-icon>
-            <span>重连</span>
+            <span>{{ t('terminal.reconnect') }}</span>
           </el-button>
-          <el-button size="small" type="primary" @click="close">关闭</el-button>
+          <el-button size="small" type="primary" @click="close">{{ t('terminal.close') }}</el-button>
         </div>
       </div>
     </template>

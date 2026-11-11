@@ -2,10 +2,12 @@
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { OverviewResponse, Release } from '@/lib/types'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 
+const { t } = useI18n()
 const router = useRouter()
 
 const { data, isLoading, refetch, isFetching } = useQuery({
@@ -17,13 +19,13 @@ const { data, isLoading, refetch, isFetching } = useQuery({
 const sourceLabel = computed(() => {
   switch (data.value?.metricsSource) {
     case 'ssh':
-      return 'SSH 直连真实数据'
+      return t('dashboard.sourceSsh')
     case 'prometheus':
-      return 'Prometheus 数据'
+      return t('dashboard.sourcePrometheus')
     case 'mock':
-      return '模拟数据（非真实）'
+      return t('dashboard.sourceMock')
     default:
-      return '未知来源'
+      return t('dashboard.sourceUnknown')
   }
 })
 
@@ -50,50 +52,50 @@ const hostBar = computed(() => {
   <div class="page" v-loading="isLoading">
     <div class="page-head">
       <div>
-        <h1 class="page-title">运行总览</h1>
+        <h1 class="page-title">{{ t('dashboard.title') }}</h1>
         <p class="page-desc">
-          主机、发布、审批的实时概览
+          {{ t('dashboard.desc') }}
           <el-tag :type="sourceType" size="small" effect="light" class="src-tag">{{ sourceLabel }}</el-tag>
         </p>
       </div>
       <div class="page-actions">
         <el-button :loading="isFetching" @click="refetch()">
           <el-icon><Refresh /></el-icon>
-          <span>刷新</span>
+          <span>{{ t('dashboard.refresh') }}</span>
         </el-button>
       </div>
     </div>
 
     <div class="quick-grid">
-      <button class="quick primary" @click="router.push({ name: 'releases', query: { create: '1' } })">
+      <button class="quick" @click="router.push({ name: 'releases', query: { create: '1' } })">
         <span class="quick-icon"><el-icon><Promotion /></el-icon></span>
         <span class="quick-body">
-          <strong>服务发布</strong>
-          <small>发起发布单 · 对接 Jenkins / GitLab</small>
+          <strong>{{ t('dashboard.quickRelease') }}</strong>
+          <small>{{ t('dashboard.quickReleaseSub') }}</small>
         </span>
         <el-icon class="quick-arrow"><ArrowRight /></el-icon>
       </button>
       <button class="quick" @click="router.push('/monitor')">
         <span class="quick-icon"><el-icon><DataLine /></el-icon></span>
         <span class="quick-body">
-          <strong>监控大屏</strong>
-          <small>实时指标 · 自定义 Prometheus</small>
+          <strong>{{ t('dashboard.quickMonitor') }}</strong>
+          <small>{{ t('dashboard.quickMonitorSub') }}</small>
         </span>
         <el-icon class="quick-arrow"><ArrowRight /></el-icon>
       </button>
       <button class="quick" @click="router.push('/k8s')">
         <span class="quick-icon"><el-icon><Connection /></el-icon></span>
         <span class="quick-body">
-          <strong>K8s 集群</strong>
-          <small>节点 · 工作负载 · 扩缩容</small>
+          <strong>{{ t('dashboard.quickK8s') }}</strong>
+          <small>{{ t('dashboard.quickK8sSub') }}</small>
         </span>
         <el-icon class="quick-arrow"><ArrowRight /></el-icon>
       </button>
       <button class="quick" @click="router.push('/aiops')">
         <span class="quick-icon"><el-icon><MagicStick /></el-icon></span>
         <span class="quick-body">
-          <strong>AIOps 巡检</strong>
-          <small>规则引擎 · 可选 LLM 分析</small>
+          <strong>{{ t('dashboard.quickAiops') }}</strong>
+          <small>{{ t('dashboard.quickAiopsSub') }}</small>
         </span>
         <el-icon class="quick-arrow"><ArrowRight /></el-icon>
       </button>
@@ -101,21 +103,21 @@ const hostBar = computed(() => {
 
     <div class="stat-grid">
       <div class="stat">
-        <div class="stat-label"><el-icon><Monitor /></el-icon> 纳管主机</div>
+        <div class="stat-label"><el-icon><Monitor /></el-icon> {{ t('dashboard.managedHosts') }}</div>
         <div class="stat-value">{{ data?.hosts.total ?? 0 }}</div>
         <div class="stat-foot">
-          <span class="dot dot-ok"></span>在线 {{ data?.hosts.online ?? 0 }}
+          <span class="dot dot-ok"></span>{{ t('dashboard.online') }} {{ data?.hosts.online ?? 0 }}
           <span class="sep">·</span>
-          <span class="dot dot-bad"></span>离线 {{ data?.hosts.offline ?? 0 }}
+          <span class="dot dot-bad"></span>{{ t('dashboard.offline') }} {{ data?.hosts.offline ?? 0 }}
         </div>
         <el-progress :percentage="hostBar" :show-text="false" :stroke-width="4" class="bar" color="#2f6fed" />
       </div>
 
       <div class="stat">
-        <div class="stat-label"><el-icon><Promotion /></el-icon> 累计发布</div>
+        <div class="stat-label"><el-icon><Promotion /></el-icon> {{ t('dashboard.totalReleases') }}</div>
         <div class="stat-value">{{ data?.releases.total ?? 0 }}</div>
         <div class="stat-foot">
-          成功率
+          {{ t('dashboard.successRate') }}
           <strong :class="(data?.releases.successRate ?? 0) >= 90 ? 'ok' : 'warn'">
             {{ (data?.releases.successRate ?? 0).toFixed(1) }}%
           </strong>
@@ -123,16 +125,16 @@ const hostBar = computed(() => {
       </div>
 
       <div class="stat">
-        <div class="stat-label"><el-icon><Loading /></el-icon> 执行中</div>
+        <div class="stat-label"><el-icon><Loading /></el-icon> {{ t('dashboard.running') }}</div>
         <div class="stat-value">{{ data?.releases.running ?? 0 }}</div>
-        <div class="stat-foot">待审批 {{ data?.releases.pending ?? 0 }} 单</div>
+        <div class="stat-foot">{{ t('dashboard.pendingApprovals') }} {{ data?.releases.pending ?? 0 }} {{ t('dashboard.pendingUnit') }}</div>
       </div>
 
       <div class="stat">
-        <div class="stat-label"><el-icon><Stamp /></el-icon> 待我审批</div>
+        <div class="stat-label"><el-icon><Stamp /></el-icon> {{ t('dashboard.myApprovals') }}</div>
         <div class="stat-value">{{ data?.approvals.pending ?? 0 }}</div>
         <div class="stat-foot">
-          <el-link type="primary" :underline="false" @click="router.push('/approvals')">去处理 →</el-link>
+          <el-link type="primary" :underline="false" @click="router.push('/approvals')">{{ t('dashboard.goHandle') }}</el-link>
         </div>
       </div>
     </div>
@@ -140,55 +142,55 @@ const hostBar = computed(() => {
     <div class="grid-2">
       <div class="panel">
         <div class="panel-title">
-          <span>最近发布</span>
-          <el-link type="primary" :underline="false" class="tiny" @click="router.push('/releases')">全部记录</el-link>
+          <span>{{ t('dashboard.recentReleases') }}</span>
+          <el-link type="primary" :underline="false" class="tiny" @click="router.push('/releases')">{{ t('dashboard.allRecords') }}</el-link>
         </div>
         <el-table :data="data?.recentReleases ?? []" size="default" @row-click="openRelease" class="clickable">
-          <el-table-column label="服务" min-width="150">
+          <el-table-column :label="t('dashboard.colService')" min-width="150">
             <template #default="{ row }">
               <div class="cell-main">{{ row.serviceName }}</div>
               <div class="cell-sub mono">{{ row.serviceKey }}</div>
             </template>
           </el-table-column>
-          <el-table-column prop="env" label="环境" width="80">
+          <el-table-column prop="env" :label="t('dashboard.colEnv')" width="80">
             <template #default="{ row }">
               <el-tag size="small" effect="plain">{{ row.env }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column prop="version" label="版本" width="110">
+          <el-table-column prop="version" :label="t('dashboard.colVersion')" width="110">
             <template #default="{ row }"><span class="mono">{{ row.version }}</span></template>
           </el-table-column>
-          <el-table-column label="状态" width="110">
+          <el-table-column :label="t('dashboard.colStatus')" width="110">
             <template #default="{ row }"><ReleaseStatusTag :status="row.status" /></template>
           </el-table-column>
-          <el-table-column label="提交" width="150">
+          <el-table-column :label="t('dashboard.colSubmit')" width="150">
             <template #default="{ row }">
               <div class="cell-main">{{ row.requestedByName }}</div>
               <div class="cell-sub">{{ shortTime(row.createdAt) }}</div>
             </template>
           </el-table-column>
           <template #empty>
-            <div class="empty">暂无发布记录</div>
+            <div class="empty">{{ t('dashboard.emptyReleases') }}</div>
           </template>
         </el-table>
       </div>
 
       <div class="panel">
         <div class="panel-title">
-          <span>资源水位</span>
+          <span>{{ t('dashboard.resourceLevel') }}</span>
           <span class="tiny muted">{{ sourceLabel }}</span>
         </div>
         <div class="panel-pad">
           <div class="meter">
             <div class="meter-head">
-              <span>CPU 平均</span>
+              <span>{{ t('dashboard.cpuAvg') }}</span>
               <span class="mono">{{ (data?.hosts.cpuPct ?? 0).toFixed(1) }}%</span>
             </div>
             <el-progress :percentage="Math.min(100, data?.hosts.cpuPct ?? 0)" :stroke-width="8" :show-text="false" />
           </div>
           <div class="meter">
             <div class="meter-head">
-              <span>内存平均</span>
+              <span>{{ t('dashboard.memAvg') }}</span>
               <span class="mono">{{ (data?.hosts.memPct ?? 0).toFixed(1) }}%</span>
             </div>
             <el-progress
@@ -200,7 +202,7 @@ const hostBar = computed(() => {
           </div>
           <div class="meter">
             <div class="meter-head">
-              <span>磁盘平均</span>
+              <span>{{ t('dashboard.diskAvg') }}</span>
               <span class="mono">{{ (data?.hosts.diskPct ?? 0).toFixed(1) }}%</span>
             </div>
             <el-progress
@@ -216,8 +218,8 @@ const hostBar = computed(() => {
             type="warning"
             :closable="false"
             show-icon
-            title="当前展示的是模拟数据"
-            description="未配置 SSH 凭据或指标后端，数字仅供界面演示，不代表真实主机。"
+            :title="t('dashboard.mockTitle')"
+            :description="t('dashboard.mockDesc')"
             class="mock-alert"
           />
         </div>
@@ -315,12 +317,6 @@ const hostBar = computed(() => {
   box-shadow: 0 8px 20px rgba(15, 35, 70, 0.09);
 }
 
-.quick.primary {
-  background: linear-gradient(135deg, #2f6fed, #4b8bff);
-  border-color: transparent;
-  color: #fff;
-}
-
 .quick-icon {
   width: 34px;
   height: 34px;
@@ -332,11 +328,6 @@ const hostBar = computed(() => {
   background: var(--brand-soft);
   color: var(--brand);
   font-size: 17px;
-}
-
-.quick.primary .quick-icon {
-  background: rgba(255, 255, 255, 0.2);
-  color: #fff;
 }
 
 .quick-body {

@@ -3,9 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { BigScreen, MonitorPanel, MetricSeries } from '@/lib/types'
 
+const { t } = useI18n()
 const router = useRouter()
 const autoRefresh = ref(true)
 const fullscreen = ref(false)
@@ -37,19 +39,19 @@ async function toggleFullscreen() {
     if (document.fullscreenElement) await document.exitFullscreen()
     else await document.documentElement.requestFullscreen()
   } catch {
-    ElMessage.warning('当前浏览器不支持全屏或已拒绝')
+    ElMessage.warning(t('monitor.fullscreenUnsupported'))
   }
 }
 
 const kpis = computed(() => {
   const k = screen.value?.kpi
   return [
-    { label: '纳管主机', value: k?.hosts ?? 0, sub: `在线 ${k?.onlineHosts ?? 0}`, tone: 'blue' },
-    { label: '业务服务', value: k?.services ?? 0, sub: '服务目录', tone: 'cyan' },
-    { label: 'K8s 集群', value: k?.clusters ?? 0, sub: `数据源 ${k?.datasources ?? 0}`, tone: 'purple' },
-    { label: '发布中', value: k?.runningRelease ?? 0, sub: `待审批 ${k?.pendingApprove ?? 0}`, tone: 'green' },
-    { label: '失败发布', value: k?.failedRelease ?? 0, sub: '近期需关注', tone: 'orange' },
-    { label: '待处置发现', value: k?.openFindings ?? 0, sub: 'AIOps 巡检', tone: 'red' },
+    { label: t('monitor.kpiHosts'), value: k?.hosts ?? 0, sub: t('monitor.kpiHostsSub', { n: k?.onlineHosts ?? 0 }), tone: 'blue' },
+    { label: t('monitor.kpiServices'), value: k?.services ?? 0, sub: t('monitor.kpiServicesSub'), tone: 'cyan' },
+    { label: t('monitor.kpiClusters'), value: k?.clusters ?? 0, sub: t('monitor.kpiClustersSub', { n: k?.datasources ?? 0 }), tone: 'purple' },
+    { label: t('monitor.kpiReleasing'), value: k?.runningRelease ?? 0, sub: t('monitor.kpiReleasingSub', { n: k?.pendingApprove ?? 0 }), tone: 'green' },
+    { label: t('monitor.kpiFailed'), value: k?.failedRelease ?? 0, sub: t('monitor.kpiFailedSub'), tone: 'orange' },
+    { label: t('monitor.kpiFindings'), value: k?.openFindings ?? 0, sub: t('monitor.kpiFindingsSub'), tone: 'red' },
   ]
 })
 
@@ -106,10 +108,10 @@ function healthEmpty(h: { total: number }) {
 /** 健康度详情文案，如「健康 1 · 异常 0」。 */
 function healthDetail(h: { healthy: number; warning: number; critical: number; unknown: number }) {
   const parts: string[] = []
-  if (h.healthy) parts.push(`健康 ${h.healthy}`)
-  if (h.warning) parts.push(`警告 ${h.warning}`)
-  if (h.critical) parts.push(`异常 ${h.critical}`)
-  if (h.unknown) parts.push(`未知 ${h.unknown}`)
+  if (h.healthy) parts.push(`${t('monitor.healthy')} ${h.healthy}`)
+  if (h.warning) parts.push(`${t('monitor.warning')} ${h.warning}`)
+  if (h.critical) parts.push(`${t('monitor.critical')} ${h.critical}`)
+  if (h.unknown) parts.push(`${t('monitor.unknown')} ${h.unknown}`)
   return parts.join(' · ')
 }
 </script>
@@ -120,18 +122,18 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
       <div class="head-left">
         <div class="head-logo">DV</div>
         <div>
-          <h1>devops运维平台 · 监控大屏</h1>
-          <p>Prometheus 自定义面板 + 主机实时水位 + 发布健康度</p>
+          <h1>{{ t('monitor.title') }}</h1>
+          <p>{{ t('monitor.desc') }}</p>
         </div>
       </div>
       <div class="head-right">
         <span class="clock">{{ clock.toLocaleTimeString('zh-CN') }}</span>
         <span class="sep">|</span>
-        <span class="tiny">更新于 {{ updatedAt }}</span>
-        <el-switch v-model="autoRefresh" size="small" active-text="自动刷新" />
+        <span class="tiny">{{ t('monitor.updatedAt') }} {{ updatedAt }}</span>
+        <el-switch v-model="autoRefresh" size="small" :active-text="t('monitor.autoRefresh')" />
         <el-button size="small" :loading="isFetching" @click="refetch()"><el-icon><Refresh /></el-icon></el-button>
-        <el-button size="small" @click="toggleFullscreen"><el-icon><FullScreen /></el-icon>{{ fullscreen ? '退出' : '全屏' }}</el-button>
-        <el-button size="small" @click="router.push('/monitor-config')"><el-icon><Setting /></el-icon>配置</el-button>
+        <el-button size="small" @click="toggleFullscreen"><el-icon><FullScreen /></el-icon>{{ fullscreen ? t('monitor.exitFullscreen') : t('monitor.fullscreen') }}</el-button>
+        <el-button size="small" @click="router.push('/monitor-config')"><el-icon><Setting /></el-icon>{{ t('monitor.configure') }}</el-button>
       </div>
     </header>
 
@@ -145,8 +147,8 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
 
     <section class="health-section">
       <div class="section-title">
-        <span>组件健康度</span>
-        <span class="tiny">各组件健康 / 异常实时汇总</span>
+        <span>{{ t('monitor.health') }}</span>
+        <span class="tiny">{{ t('monitor.healthDesc') }}</span>
       </div>
       <div class="health-grid">
         <div v-for="h in healths" :key="h.key" class="health-card" :class="healthTone(h)">
@@ -163,7 +165,7 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
             ></div>
           </div>
           <div class="health-detail">
-            <template v-if="healthEmpty(h)">未配置</template>
+            <template v-if="healthEmpty(h)">{{ t('monitor.notConfigured') }}</template>
             <template v-else>{{ healthDetail(h) }}</template>
           </div>
         </div>
@@ -172,16 +174,16 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
 
     <section class="panel-section">
       <div class="section-title">
-        <span>自定义监控面板</span>
-        <span class="tiny">{{ screen?.panels.length ?? 0 }} 个面板 · 数据源 {{ screen?.datasources.length ?? 0 }} 个</span>
-        <el-link type="primary" :underline="false" class="tiny" @click="router.push('/monitor-config')">添加 / 编辑 →</el-link>
+        <span>{{ t('monitor.customPanels') }}</span>
+        <span class="tiny">{{ t('monitor.panelsCount', { n: screen?.panels.length ?? 0 }) }} · {{ t('monitor.datasourceCount', { n: screen?.datasources.length ?? 0 }) }}</span>
+        <el-link type="primary" :underline="false" class="tiny" @click="router.push('/monitor-config')">{{ t('monitor.addEdit') }}</el-link>
       </div>
 
       <div v-if="!screen?.panels.length" class="empty-state">
         <el-icon :size="34"><TrendCharts /></el-icon>
-        <p>还没有自定义面板</p>
-        <span>到「自定义监控」填入 Prometheus 地址并添加一条 PromQL，数据会自动出现在这里</span>
-        <el-button type="primary" size="small" @click="router.push('/monitor-config')">去配置</el-button>
+        <p>{{ t('monitor.emptyPanels') }}</p>
+        <span>{{ t('monitor.emptyPanelsHint') }}</span>
+        <el-button type="primary" size="small" @click="router.push('/monitor-config')">{{ t('monitor.goConfig') }}</el-button>
       </div>
 
       <div v-else class="panel-grid">
@@ -189,7 +191,7 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
           <div class="mcard-head">
             <span class="mcard-title">{{ p.title }}</span>
             <el-tag size="small" effect="dark" :type="levelClass(p) === 'critical' ? 'danger' : levelClass(p) === 'warning' ? 'warning' : levelClass(p) === 'unknown' ? 'info' : 'success'">
-              {{ levelClass(p) === 'unknown' ? '无数据' : levelClass(p) === 'critical' ? '严重' : levelClass(p) === 'warning' ? '警告' : '正常' }}
+              {{ levelClass(p) === 'unknown' ? t('monitor.noData') : levelClass(p) === 'critical' ? t('monitor.criticalLevel') : levelClass(p) === 'warning' ? t('monitor.warningLevel') : t('monitor.normalLevel') }}
             </el-tag>
           </div>
           <div class="mcard-value">
@@ -205,7 +207,7 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
             <path :d="sparkline(p.series) + ' L240,56 L0,56 Z'" :fill="'url(#g' + p.id + ')'" />
             <path :d="sparkline(p.series)" fill="none" stroke="#61a5ff" stroke-width="1.8" vector-effect="non-scaling-stroke" />
           </svg>
-          <div v-else class="mcard-empty">{{ p.error || '该表达式没有返回时间点' }}</div>
+          <div v-else class="mcard-empty">{{ p.error || t('monitor.noPoints') }}</div>
           <div class="mcard-foot">
             <span class="mono">{{ p.query }}</span>
             <span>{{ p.datasource }}</span>
@@ -216,8 +218,8 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
 
     <section class="bottom-grid">
       <div class="host-panel">
-        <div class="section-title"><span>主机水位</span><span class="tiny">SSH 直连 /proc 实时采集</span></div>
-        <div class="host-head"><span>主机</span><span>环境</span><span>CPU</span><span>内存</span><span>磁盘</span></div>
+        <div class="section-title"><span>{{ t('monitor.hostWatermark') }}</span><span class="tiny">{{ t('monitor.hostWatermarkSub') }}</span></div>
+        <div class="host-head"><span>{{ t('monitor.colHost') }}</span><span>{{ t('monitor.colEnv') }}</span><span>{{ t('monitor.colCpu') }}</span><span>{{ t('monitor.colMemory') }}</span><span>{{ t('monitor.colDisk') }}</span></div>
         <div class="host-scroll">
           <div v-for="h in screen?.hosts ?? []" :key="h.name" class="host-row">
             <span class="host-name">
@@ -228,20 +230,20 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
             <span v-if="h.hasData" :class="hostTone(h.cpuPct)">{{ h.cpuPct.toFixed(1) }}%</span>
             <span v-if="h.hasData" :class="hostTone(h.memPct)">{{ h.memPct.toFixed(1) }}%</span>
             <span v-if="h.hasData" :class="hostTone(h.diskPct)">{{ h.diskPct.toFixed(1) }}%</span>
-            <span v-if="!h.hasData" class="muted" style="grid-column: span 3">未采集（未配置 SSH 凭据）</span>
+            <span v-if="!h.hasData" class="muted" style="grid-column: span 3">{{ t('monitor.notCollected') }}</span>
           </div>
-          <div v-if="!screen?.hosts.length" class="empty tiny">暂无主机</div>
+          <div v-if="!screen?.hosts.length" class="empty tiny">{{ t('monitor.noHosts') }}</div>
         </div>
       </div>
 
       <div class="ds-panel">
-        <div class="section-title"><span>数据源状态</span></div>
+        <div class="section-title"><span>{{ t('monitor.datasourceStatus') }}</span></div>
         <div v-for="d in screen?.datasources ?? []" :key="d.id" class="ds-row">
           <span class="ds-dot" :class="d.lastStatus === 'ok' ? 'ok' : d.lastStatus === 'failed' ? 'bad' : 'idle'"></span>
           <span class="ds-name">{{ d.name }}<small class="mono">{{ d.baseUrl }}</small></span>
           <el-tag size="small" effect="plain" :type="d.lastStatus === 'ok' ? 'success' : d.lastStatus === 'failed' ? 'danger' : 'info'">{{ d.lastStatus }}</el-tag>
         </div>
-        <div v-if="!screen?.datasources.length" class="tiny muted">未配置 Prometheus 数据源，大屏仅展示平台自身指标</div>
+        <div v-if="!screen?.datasources.length" class="tiny muted">{{ t('monitor.noDatasource') }}</div>
       </div>
     </section>
   </div>

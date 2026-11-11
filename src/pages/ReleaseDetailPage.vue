@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { openStream, request } from '@/lib/api'
 import type { Approval, ApprovalList, Release } from '@/lib/types'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
@@ -10,6 +11,7 @@ import PipelineStages from '@/components/PipelineStages.vue'
 import PublishDialog from '@/components/PublishDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -195,10 +197,10 @@ watch(
 
 async function approve() {
   if (!pendingApproval.value) return
-  const { value } = await ElMessageBox.prompt('审批备注（可选）', '通过审批', {
-    confirmButtonText: '通过并发布',
-    cancelButtonText: '取消',
-    inputPlaceholder: '例如：已验证测试环境',
+  const { value } = await ElMessageBox.prompt(t('releaseDetail.approvePlaceholder'), t('releaseDetail.approveTitle'), {
+    confirmButtonText: t('releaseDetail.approveConfirm'),
+    cancelButtonText: t('common.cancel'),
+    inputPlaceholder: t('releaseDetail.approveExample'),
   }).catch(() => ({ value: null }) as { value: string | null })
 
   if (value === null) return
@@ -208,43 +210,43 @@ async function approve() {
       method: 'POST',
       body: { comment: value ?? '' },
     })
-    ElMessage.success('已通过，流水线开始执行')
+    ElMessage.success(t('releaseDetail.approveSuccess'))
     void refetch()
     void startStream()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '审批失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.approveFailed'))
   }
 }
 
 async function reject() {
   if (!pendingApproval.value) return
-  const { value } = await ElMessageBox.prompt('驳回原因（必填，至少 2 个字）', '驳回发布', {
-    confirmButtonText: '确认驳回',
-    cancelButtonText: '取消',
-    inputValidator: (val) => (val && val.trim().length >= 2 ? true : '请填写驳回原因'),
+  const { value } = await ElMessageBox.prompt(t('releaseDetail.rejectPrompt'), t('releaseDetail.rejectTitle'), {
+    confirmButtonText: t('releaseDetail.rejectConfirm'),
+    cancelButtonText: t('common.cancel'),
+    inputValidator: (val) => (val && val.trim().length >= 2 ? true : t('releaseDetail.rejectValidator')),
   }).catch(() => ({ value: null }) as { value: string | null })
 
   if (value === null) return
 
   try {
     await request(`/api/approvals/${pendingApproval.value.id}/reject`, { method: 'POST', body: { comment: value } })
-    ElMessage.success('已驳回')
+    ElMessage.success(t('releaseDetail.rejectSuccess'))
     void refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '驳回失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.rejectFailed'))
   }
 }
 
 async function retry() {
   try {
     await request(`/api/releases/${releaseId.value}/retry`, { method: 'POST' })
-    ElMessage.success('已重新排队')
+    ElMessage.success(t('releaseDetail.retryQueued'))
     logs.value = []
     lastEventId.value = 0
     void refetch()
     void startStream()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '重试失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.retryFailed'))
   }
 }
 
@@ -263,10 +265,10 @@ function onQuickDeployed(created: Release) {
 
 async function cancel() {
   try {
-    await ElMessageBox.confirm('取消后该发布单会停止推进，可在结束后重试。', '确认取消', {
+    await ElMessageBox.confirm(t('releaseDetail.cancelConfirm'), t('releaseDetail.cancelTitle'), {
       type: 'warning',
-      confirmButtonText: '取消发布',
-      cancelButtonText: '再想想',
+      confirmButtonText: t('releaseDetail.cancelPublish'),
+      cancelButtonText: t('releaseDetail.cancelThink'),
     })
   } catch {
     return
@@ -274,10 +276,10 @@ async function cancel() {
 
   try {
     await request(`/api/releases/${releaseId.value}/cancel`, { method: 'POST' })
-    ElMessage.success('已请求取消')
+    ElMessage.success(t('releaseDetail.cancelRequested'))
     void refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '取消失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.cancelFailed'))
   }
 }
 
@@ -312,7 +314,7 @@ async function rollback() {
     rollbackVersions.value = versions
     if (versions.length) rollbackToVersion.value = versions[0].version
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '加载历史版本失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.loadVersionsFailed'))
     rollbackVisible.value = false
   } finally {
     rollbackLoading.value = false
@@ -328,12 +330,12 @@ async function confirmRollback() {
       method: 'POST',
       body: { toVersion: rollbackToVersion.value },
     })
-    ElMessage.success('已发起回滚')
+    ElMessage.success(t('releaseDetail.rollbackStarted'))
     rollbackVisible.value = false
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
     void queryClient.invalidateQueries({ queryKey: ['release', releaseId.value] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '回滚失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.rollbackFailed'))
   } finally {
     rollbackSubmitting.value = false
   }
@@ -351,7 +353,7 @@ function fmt(value: string | null) {
     <div class="page-head">
       <div>
         <div class="crumb">
-          <el-link :underline="false" @click="router.push('/releases')">发布</el-link>
+          <el-link :underline="false" @click="router.push('/releases')">{{ t('releaseDetail.crumb') }}</el-link>
           <el-icon><ArrowRight /></el-icon>
           <span class="mono">{{ release?.version ?? '' }}</span>
         </div>
@@ -365,18 +367,18 @@ function fmt(value: string | null) {
         </p>
         <div v-if="release" class="target-bar">
           <el-tag size="small" :type="release.targetType === 'k8s' ? 'success' : 'warning'" effect="light">
-            {{ release.targetType === 'k8s' ? 'K8s 集群' : '虚拟机' }}
+            {{ release.targetType === 'k8s' ? t('releaseDetail.k8sCluster') : t('releaseDetail.vm') }}
           </el-tag>
           <el-tag size="small" :type="release.dryRun ? 'info' : 'danger'" effect="plain">
-            {{ release.dryRun ? '预演 · 不触碰目标' : '真实执行' }}
+            {{ release.dryRun ? t('releaseDetail.dryRunTag') : t('releaseDetail.realRunTag') }}
           </el-tag>
-          <el-tag v-if="release.skipBuild" size="small" type="warning" effect="plain">跳过构建 · 复用镜像</el-tag>
-          <el-tag v-if="release.redeployFrom" size="small" type="success" effect="plain">一键重新发布</el-tag>
+          <el-tag v-if="release.skipBuild" size="small" type="warning" effect="plain">{{ t('releaseDetail.skipBuildTag') }}</el-tag>
+          <el-tag v-if="release.redeployFrom" size="small" type="success" effect="plain">{{ t('releaseDetail.redeployTag') }}</el-tag>
           <el-tag v-if="release.rollbackFrom" size="small" type="warning" effect="plain">
-            回滚至 {{ release.rollbackToVersion || release.version }}
+            {{ t('releaseDetail.rollbackTo', { version: release.rollbackToVersion || release.version }) }}
           </el-tag>
           <el-tag v-if="release.grayWeights?.length" size="small" type="warning" effect="light">
-            灰度 {{ release.grayWeights.join('% → ') }}%
+            {{ t('releaseDetail.gray', { weights: release.grayWeights.join('% → ') }) }}
           </el-tag>
           <el-tag
             v-if="release.approvalChain?.length && (release.approvalTotal ?? 1) > 1"
@@ -384,14 +386,14 @@ function fmt(value: string | null) {
             type="info"
             effect="light"
           >
-            会签 {{ release.approvalSeq }}/{{ release.approvalTotal }} {{ release.approvalLevel }}
+            {{ t('releaseDetail.countersign', { seq: release.approvalSeq, total: release.approvalTotal, level: release.approvalLevel }) }}
           </el-tag>
           <span class="mono target-text">
             <template v-if="release.targetType === 'k8s'">
               {{ release.target.clusterId }} / {{ release.target.namespace }} / {{ release.target.deployment }}
             </template>
             <template v-else>
-              {{ release.target.hostIds?.length ? release.target.hostIds.length + ' 台主机' : (release.target.ansibleGroup || '未指定主机') }}
+              {{ release.target.hostIds?.length ? t('releaseDetail.hostsCount', { n: release.target.hostIds.length }) : (release.target.ansibleGroup || t('releaseDetail.noHost')) }}
             </template>
           </span>
           <span class="mono target-text">{{ release.image }}</span>
@@ -404,36 +406,36 @@ function fmt(value: string | null) {
           type="success"
           plain
           @click="quickDeploy"
-        >立即发布</el-button>
+        >{{ t('releaseDetail.quickDeploy') }}</el-button>
         <el-button
           v-if="auth.canWrite && release?.status === 'success' && !release?.rollbackFrom"
           type="warning"
           plain
           @click="rollback"
-        >指定版本回滚</el-button>
+        >{{ t('releaseDetail.rollbackVersion') }}</el-button>
         <el-button v-if="auth.canApprove && release?.status === 'pending_approval'" type="danger" plain @click="reject">
-          驳回
+          {{ t('releaseDetail.reject') }}
         </el-button>
         <el-button v-if="auth.canApprove && release?.status === 'pending_approval'" type="primary" @click="approve">
-          通过审批
+          {{ t('releaseDetail.approve') }}
         </el-button>
         <el-button
           v-if="auth.canWrite && ['failed', 'cancelled'].includes(release?.status ?? '')"
           type="primary"
           @click="retry"
-        >重试</el-button>
+        >{{ t('releaseDetail.retry') }}</el-button>
         <el-button
           v-if="auth.canWrite && ['pending_approval', 'approved', 'deploying'].includes(release?.status ?? '')"
           @click="cancel"
-        >取消</el-button>
+        >{{ t('releaseDetail.cancel') }}</el-button>
       </div>
     </div>
 
     <div class="layout">
       <div class="panel">
         <div class="panel-title">
-          <span>流水线</span>
-          <span class="tiny muted">{{ release?.steps.filter((s) => s.status === 'success').length ?? 0 }}/5 完成</span>
+          <span>{{ t('releaseDetail.pipeline') }}</span>
+          <span class="tiny muted">{{ t('releaseDetail.doneCount', { n: release?.steps.filter((s) => s.status === 'success').length ?? 0 }) }}</span>
         </div>
         <div class="panel-pad">
           <PipelineStages :steps="stageSteps" :now="tick" />
@@ -451,7 +453,7 @@ function fmt(value: string | null) {
             type="warning"
             show-icon
             :closable="false"
-            :title="'驳回原因：' + release.rejectReason"
+            :title="t('releaseDetail.rejectReason') + release.rejectReason"
             class="fail-alert"
           />
         </div>
@@ -461,27 +463,27 @@ function fmt(value: string | null) {
         <div class="panel meta">
           <div class="panel-pad meta-grid">
             <div class="meta-item">
-              <div class="meta-label">提交人</div>
+              <div class="meta-label">{{ t('releaseDetail.metaSubmitter') }}</div>
               <div class="meta-value">{{ release?.requestedByName }}</div>
             </div>
             <div class="meta-item">
-              <div class="meta-label">审批人</div>
-              <div class="meta-value">{{ release?.approvedByName ?? '待审批' }}</div>
+              <div class="meta-label">{{ t('releaseDetail.metaApprover') }}</div>
+              <div class="meta-value">{{ release?.approvedByName ?? t('releaseDetail.metaPending') }}</div>
             </div>
             <div class="meta-item">
-              <div class="meta-label">Jenkins 构建</div>
+              <div class="meta-label">{{ t('releaseDetail.metaJenkins') }}</div>
               <div class="meta-value mono">{{ release?.jenkinsBuildNo ? '#' + release.jenkinsBuildNo : '—' }}</div>
             </div>
             <div class="meta-item">
-              <div class="meta-label">开始时间</div>
+              <div class="meta-label">{{ t('releaseDetail.metaStartedAt') }}</div>
               <div class="meta-value tiny">{{ fmt(release?.startedAt ?? null) }}</div>
             </div>
             <div class="meta-item">
-              <div class="meta-label">结束时间</div>
+              <div class="meta-label">{{ t('releaseDetail.metaFinishedAt') }}</div>
               <div class="meta-value tiny">{{ fmt(release?.finishedAt ?? null) }}</div>
             </div>
             <div class="meta-item">
-              <div class="meta-label">总耗时</div>
+              <div class="meta-label">{{ t('releaseDetail.metaDuration') }}</div>
               <div class="meta-value">{{ duration(release?.startedAt ?? null, release?.finishedAt ?? null) || '—' }}</div>
             </div>
           </div>
@@ -489,15 +491,15 @@ function fmt(value: string | null) {
 
         <div class="panel">
           <div class="panel-title">
-            <span>实时日志</span>
+            <span>{{ t('releaseDetail.liveLogs') }}</span>
             <span class="tiny muted">
               <span class="dot" :class="streaming ? 'dot-ok' : 'dot-idle'"></span>
-              {{ streaming ? '接收中' : '已结束' }}
-              <template v-if="lastEventId"> · 事件 #{{ lastEventId }}</template>
+              {{ streaming ? t('releaseDetail.receiving') : t('releaseDetail.ended') }}
+              <template v-if="lastEventId"> · {{ t('releaseDetail.eventNo', { n: lastEventId }) }}</template>
             </span>
           </div>
           <div class="panel-pad">
-            <div v-if="logs.length === 0" class="empty">暂无日志</div>
+            <div v-if="logs.length === 0" class="empty">{{ t('releaseDetail.noLogs') }}</div>
             <div v-else ref="logBox" class="log-view">
               <span v-for="(item, index) in logs" :key="index" class="log-line" :class="item.kind">{{ item.line }}</span>
             </div>
@@ -513,16 +515,16 @@ function fmt(value: string | null) {
     />
 
     <!-- 指定版本回滚 -->
-    <el-dialog v-model="rollbackVisible" title="指定版本回滚" width="520px" destroy-on-close>
+    <el-dialog v-model="rollbackVisible" :title="t('releaseDetail.rollbackTitle')" width="520px" destroy-on-close>
       <div v-loading="rollbackLoading">
         <p class="rollback-tip">
-          将回滚「<b>{{ release?.serviceName }}</b>」（{{ release?.env }}）到选中的历史版本，回滚立即执行。
+          {{ t('releaseDetail.rollbackTip', { name: release?.serviceName, env: release?.env }) }}
         </p>
         <el-form label-position="top">
-          <el-form-item label="回滚目标版本">
+          <el-form-item :label="t('releaseDetail.rollbackTargetVersion')">
             <el-select
               v-model="rollbackToVersion"
-              placeholder="请选择历史版本"
+              :placeholder="t('releaseDetail.selectVersion')"
               style="width: 100%"
               :loading="rollbackLoading"
             >
@@ -545,18 +547,18 @@ function fmt(value: string | null) {
           type="info"
           :closable="false"
           show-icon
-          title="没有可回滚的历史版本"
-          description="只有部署成功过的版本才会出现在这里。"
+          :title="t('releaseDetail.noRollbackVersion')"
+          :description="t('releaseDetail.noRollbackVersionDesc')"
         />
       </div>
       <template #footer>
-        <el-button @click="rollbackVisible = false">取消</el-button>
+        <el-button @click="rollbackVisible = false">{{ t('common.cancel') }}</el-button>
         <el-button
           type="primary"
           :loading="rollbackSubmitting"
           :disabled="!rollbackToVersion || rollbackVersions.length === 0"
           @click="confirmRollback"
-        >确认回滚</el-button>
+        >{{ t('releaseDetail.confirmRollback') }}</el-button>
       </template>
     </el-dialog>
   </div>

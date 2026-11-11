@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { keepPreviousData, useQuery } from '@tanstack/vue-query'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { AuditEntry } from '@/lib/types'
+
+const { t } = useI18n()
 
 const action = ref('')
 const page = ref(1)
@@ -23,22 +26,22 @@ const { data, isLoading, isFetching, refetch } = useQuery({
 const items = computed(() => data.value?.items ?? [])
 const total = computed(() => data.value?.total ?? 0)
 
-const actions = [
-  { label: '发布创建', value: 'release.create' },
-  { label: '发布审批通过', value: 'release.approve' },
-  { label: '发布驳回', value: 'release.reject' },
-  { label: '发布重试', value: 'release.retry' },
-  { label: '发布取消', value: 'release.cancel' },
-  { label: '配置创建', value: 'config.create' },
-  { label: '配置更新', value: 'config.update' },
-  { label: '配置下发', value: 'config.deploy' },
-  { label: '主机新增', value: 'host.create' },
-  { label: '主机修改', value: 'host.update' },
-  { label: '主机删除', value: 'host.delete' },
-  { label: '终端登录', value: 'host.terminal.open' },
-]
+const actions = computed(() => [
+  { label: t('audit.actionReleaseCreate'), value: 'release.create' },
+  { label: t('audit.actionReleaseApprove'), value: 'release.approve' },
+  { label: t('audit.actionReleaseReject'), value: 'release.reject' },
+  { label: t('audit.actionReleaseRetry'), value: 'release.retry' },
+  { label: t('audit.actionReleaseCancel'), value: 'release.cancel' },
+  { label: t('audit.actionConfigCreate'), value: 'config.create' },
+  { label: t('audit.actionConfigUpdate'), value: 'config.update' },
+  { label: t('audit.actionConfigDeploy'), value: 'config.deploy' },
+  { label: t('audit.actionHostCreate'), value: 'host.create' },
+  { label: t('audit.actionHostUpdate'), value: 'host.update' },
+  { label: t('audit.actionHostDelete'), value: 'host.delete' },
+  { label: t('audit.actionTerminalOpen'), value: 'host.terminal.open' },
+])
 
-const actionLabel = (value: string) => actions.find((item) => item.value === value)?.label ?? value
+const actionLabel = (value: string) => actions.value.find((item) => item.value === value)?.label ?? value
 
 function fmt(value: string) {
   return new Date(value).toLocaleString('zh-CN', { hour12: false })
@@ -49,11 +52,11 @@ function fmt(value: string) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">审计</h1>
-        <p class="page-desc">所有变更与敏感操作留痕，只读不可修改</p>
+        <h1 class="page-title">{{ t('audit.title') }}</h1>
+        <p class="page-desc">{{ t('audit.desc') }}</p>
       </div>
       <div class="page-actions">
-        <el-select v-model="action" placeholder="全部动作" clearable style="width: 170px" @change="page = 1">
+        <el-select v-model="action" :placeholder="t('audit.allActions')" clearable style="width: 170px" @change="page = 1">
           <el-option v-for="item in actions" :key="item.value" :label="item.label" :value="item.value" />
         </el-select>
         <el-button :loading="isFetching" @click="refetch()">
@@ -64,32 +67,32 @@ function fmt(value: string) {
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="items" row-key="id">
-        <el-table-column label="时间" width="170">
+        <el-table-column :label="t('audit.colTime')" width="170">
           <template #default="{ row }"><span class="tiny mono">{{ fmt(row.createdAt) }}</span></template>
         </el-table-column>
 
-        <el-table-column label="操作人" width="130">
+        <el-table-column :label="t('audit.colActor')" width="130">
           <template #default="{ row }">{{ row.actorName }}</template>
         </el-table-column>
 
-        <el-table-column label="动作" width="150">
+        <el-table-column :label="t('audit.colAction')" width="150">
           <template #default="{ row }">
             <el-tag size="small" effect="plain">{{ actionLabel(row.action) }}</el-tag>
           </template>
         </el-table-column>
 
-        <el-table-column label="对象" width="180">
+        <el-table-column :label="t('audit.colObject')" width="180">
           <template #default="{ row }">
             <span class="tiny muted">{{ row.targetType }}</span>
             <span class="mono tiny id">{{ row.targetId.slice(0, 8) }}</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="详情" min-width="260">
+        <el-table-column :label="t('audit.colDetail')" min-width="260">
           <template #default="{ row }"><span class="tiny">{{ row.detail }}</span></template>
         </el-table-column>
 
-        <template #empty><div class="empty">暂无审计记录</div></template>
+        <template #empty><div class="empty">{{ t('audit.empty') }}</div></template>
       </el-table>
 
       <div class="pager">

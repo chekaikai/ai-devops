@@ -3,12 +3,14 @@ import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Release } from '@/lib/types'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 import PublishDialog from '@/components/PublishDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
@@ -79,10 +81,10 @@ watch(
 async function retry(release: Release) {
   try {
     await request(`/api/releases/${release.id}/retry`, { method: 'POST' })
-    ElMessage.success('已重新排队执行')
+    ElMessage.success(t('releases.retryQueued'))
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '重试失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releases.retryFailed'))
   }
 }
 
@@ -118,7 +120,7 @@ async function rollback(release: Release) {
     rollbackVersions.value = versions
     if (versions.length) rollbackToVersion.value = versions[0].version
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '加载历史版本失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releases.loadVersionsFailed'))
     rollbackVisible.value = false
   } finally {
     rollbackLoading.value = false
@@ -134,11 +136,11 @@ async function confirmRollback() {
       method: 'POST',
       body: { toVersion: rollbackToVersion.value },
     })
-    ElMessage.success('已发起回滚')
+    ElMessage.success(t('releases.rollbackStarted'))
     rollbackVisible.value = false
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '回滚失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releases.rollbackFailed'))
   } finally {
     rollbackSubmitting.value = false
   }
@@ -147,9 +149,9 @@ async function confirmRollback() {
 async function cancel(release: Release) {
   try {
     await ElMessageBox.confirm(
-      release.status === 'pending_approval' ? '撤回后该发布单将关闭，需要重新提交。' : '执行中的发布会在下一个检查点停止。',
-      '确认取消发布',
-      { type: 'warning', confirmButtonText: '取消发布', cancelButtonText: '再想想' },
+      release.status === 'pending_approval' ? t('releases.cancelConfirmPending') : t('releases.cancelConfirmRunning'),
+      t('releases.cancelTitle'),
+      { type: 'warning', confirmButtonText: t('releases.cancelConfirm'), cancelButtonText: t('releases.cancelThink') },
     )
   } catch {
     return
@@ -157,10 +159,10 @@ async function cancel(release: Release) {
 
   try {
     await request(`/api/releases/${release.id}/cancel`, { method: 'POST' })
-    ElMessage.success('已请求取消')
+    ElMessage.success(t('releases.cancelRequested'))
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '取消失败')
+    ElMessage.error(e instanceof Error ? e.message : t('releases.cancelFailed'))
   }
 }
 
@@ -179,7 +181,7 @@ function targetText(release: Release) {
     return `${release.target.namespace ?? ''}/${release.target.deployment ?? ''}`.replace(/^\//, '') || '—'
   }
   const count = release.target.hostIds?.length ?? 0
-  return count ? `${count} 台主机` : (release.target.ansibleGroup || '—')
+  return count ? t('releases.hostsCount', { n: count }) : (release.target.ansibleGroup || '—')
 }
 
 const canCancel = (release: Release) =>
@@ -195,22 +197,22 @@ const canRollback = (release: Release) =>
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">服务发布</h1>
-        <p class="page-desc">每条发布都是一条五阶段流水线；K8s 只需选命名空间 + 服务名称，虚拟机只需选版本</p>
+        <h1 class="page-title">{{ t('releases.title') }}</h1>
+        <p class="page-desc">{{ t('releases.desc') }}</p>
       </div>
       <div class="page-actions">
-        <el-input v-model="keyword" placeholder="搜索服务 / 版本" clearable style="width: 200px">
+        <el-input v-model="keyword" :placeholder="t('releases.searchPlaceholder')" clearable style="width: 200px">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
-        <el-select v-model="statusFilter" placeholder="全部状态" clearable style="width: 140px">
-          <el-option label="待审批" value="pending_approval" />
-          <el-option label="发布中" value="deploying" />
-          <el-option label="成功" value="success" />
-          <el-option label="失败" value="failed" />
-          <el-option label="已取消" value="cancelled" />
-          <el-option label="已驳回" value="rejected" />
+        <el-select v-model="statusFilter" :placeholder="t('releases.allStatus')" clearable style="width: 140px">
+          <el-option :label="t('releases.statusPending')" value="pending_approval" />
+          <el-option :label="t('releases.statusDeploying')" value="deploying" />
+          <el-option :label="t('releases.statusSuccess')" value="success" />
+          <el-option :label="t('releases.statusFailed')" value="failed" />
+          <el-option :label="t('releases.statusCancelled')" value="cancelled" />
+          <el-option :label="t('releases.statusRejected')" value="rejected" />
         </el-select>
-        <el-select v-model="envFilter" placeholder="全部环境" clearable style="width: 120px">
+        <el-select v-model="envFilter" :placeholder="t('releases.allEnv')" clearable style="width: 120px">
           <el-option label="prod" value="prod" />
           <el-option label="staging" value="staging" />
           <el-option label="test" value="test" />
@@ -220,29 +222,29 @@ const canRollback = (release: Release) =>
         </el-button>
         <el-button @click="router.push('/integrations')">
           <el-icon><Link /></el-icon>
-          <span>CI 对接</span>
+          <span>{{ t('releases.ciLink') }}</span>
         </el-button>
         <el-button @click="router.push('/registries')">
           <el-icon><Box /></el-icon>
-          <span>镜像仓库</span>
+          <span>{{ t('releases.registry') }}</span>
         </el-button>
         <el-button v-if="auth.canWrite" type="primary" @click="openCreate()">
           <el-icon><Promotion /></el-icon>
-          <span>新建发布</span>
+          <span>{{ t('releases.newRelease') }}</span>
         </el-button>
       </div>
     </div>
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="data?.items ?? []" row-key="id" class="clickable" @row-click="goDetail">
-        <el-table-column label="服务" min-width="170">
+        <el-table-column :label="t('releases.colService')" min-width="170">
           <template #default="{ row }">
             <div class="cell-main">{{ row.serviceName }}</div>
             <div class="cell-sub mono">{{ row.serviceKey }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="版本 / 目标" min-width="190">
+        <el-table-column :label="t('releases.colVersionTarget')" min-width="190">
           <template #default="{ row }">
             <span class="mono">{{ row.version }}</span>
             <div class="cell-sub">
@@ -254,51 +256,51 @@ const canRollback = (release: Release) =>
           </template>
         </el-table-column>
 
-        <el-table-column prop="env" label="环境" width="90">
+        <el-table-column prop="env" :label="t('releases.colEnv')" width="90">
           <template #default="{ row }"><el-tag size="small" effect="plain">{{ row.env }}</el-tag></template>
         </el-table-column>
 
-        <el-table-column label="状态" width="110">
+        <el-table-column :label="t('releases.colStatus')" width="110">
           <template #default="{ row }"><ReleaseStatusTag :status="row.status" /></template>
         </el-table-column>
 
-        <el-table-column label="提交 / 审批" width="170">
+        <el-table-column :label="t('releases.colSubmitApprove')" width="170">
           <template #default="{ row }">
             <div class="cell-main">{{ row.requestedByName }}</div>
             <div class="cell-sub">
-              {{ row.approvedByName ? `${row.approvedByName} 已批准` : '待审批' }}
+              {{ row.approvedByName ? `${row.approvedByName} ${t('releases.approvedBy')}` : t('releases.pendingApproval') }}
             </div>
           </template>
         </el-table-column>
 
-        <el-table-column label="耗时" width="130">
+        <el-table-column :label="t('releases.colDuration')" width="130">
           <template #default="{ row }">
             <span class="tiny muted">{{ fmt(row.startedAt) }}</span>
             <div class="tiny muted">{{ row.finishedAt ? '→ ' + fmt(row.finishedAt) : '' }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="提交时间" width="110">
+        <el-table-column :label="t('releases.colCreatedAt')" width="110">
           <template #default="{ row }"><span class="tiny muted">{{ fmt(row.createdAt) }}</span></template>
         </el-table-column>
 
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column :label="t('releases.colActions')" width="200" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" text type="primary" @click.stop="goDetail(row)">详情</el-button>
+            <el-button size="small" text type="primary" @click.stop="goDetail(row)">{{ t('releases.detail') }}</el-button>
             <el-button
               v-if="canQuickDeploy(row)"
               size="small"
               text
               type="success"
               @click.stop="quickDeploy(row)"
-            >立即发布</el-button>
-            <el-button v-if="canRollback(row)" size="small" text type="warning" @click.stop="rollback(row)">回滚</el-button>
-            <el-button v-if="canRetry(row)" size="small" text type="primary" @click.stop="retry(row)">重试</el-button>
-            <el-button v-if="canCancel(row)" size="small" text type="danger" @click.stop="cancel(row)">取消</el-button>
+            >{{ t('releases.quickDeploy') }}</el-button>
+            <el-button v-if="canRollback(row)" size="small" text type="warning" @click.stop="rollback(row)">{{ t('releases.rollback') }}</el-button>
+            <el-button v-if="canRetry(row)" size="small" text type="primary" @click.stop="retry(row)">{{ t('releases.retry') }}</el-button>
+            <el-button v-if="canCancel(row)" size="small" text type="danger" @click.stop="cancel(row)">{{ t('releases.cancel') }}</el-button>
           </template>
         </el-table-column>
 
-        <template #empty><div class="empty">暂无发布单</div></template>
+        <template #empty><div class="empty">{{ t('releases.empty') }}</div></template>
       </el-table>
     </div>
 
@@ -310,16 +312,16 @@ const canRollback = (release: Release) =>
     />
 
     <!-- 指定版本回滚 -->
-    <el-dialog v-model="rollbackVisible" title="指定版本回滚" width="520px" destroy-on-close>
+    <el-dialog v-model="rollbackVisible" :title="t('releases.rollbackTitle')" width="520px" destroy-on-close>
       <div v-loading="rollbackLoading">
         <p class="rollback-tip">
-          将回滚「<b>{{ rollbackTarget?.serviceName }}</b>」（{{ rollbackTarget?.env }}）到选中的历史版本，回滚立即执行。
+          {{ t('releases.rollbackTip', { name: rollbackTarget?.serviceName, env: rollbackTarget?.env }) }}
         </p>
         <el-form label-position="top">
-          <el-form-item label="回滚目标版本">
+          <el-form-item :label="t('releases.rollbackTargetVersion')">
             <el-select
               v-model="rollbackToVersion"
-              placeholder="请选择历史版本"
+              :placeholder="t('releases.selectVersion')"
               style="width: 100%"
               :loading="rollbackLoading"
             >
@@ -342,18 +344,18 @@ const canRollback = (release: Release) =>
           type="info"
           :closable="false"
           show-icon
-          title="没有可回滚的历史版本"
-          description="只有部署成功过的版本才会出现在这里。"
+          :title="t('releases.noRollbackVersion')"
+          :description="t('releases.noRollbackVersionDesc')"
         />
       </div>
       <template #footer>
-        <el-button @click="rollbackVisible = false">取消</el-button>
+        <el-button @click="rollbackVisible = false">{{ t('common.cancel') }}</el-button>
         <el-button
           type="primary"
           :loading="rollbackSubmitting"
           :disabled="!rollbackToVersion || rollbackVersions.length === 0"
           @click="confirmRollback"
-        >确认回滚</el-button>
+        >{{ t('releases.confirmRollback') }}</el-button>
       </template>
     </el-dialog>
   </div>

@@ -2,10 +2,12 @@
 import { computed, nextTick, reactive, ref } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { openStream, request } from '@/lib/api'
 import type { ConfigDetail, ConfigItem, Service } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const queryClient = useQueryClient()
 
@@ -47,7 +49,7 @@ async function openEditor(item: ConfigItem) {
     detail.value = result.config
     content.value = result.config.content
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '读取配置失败')
+    ElMessage.error(e instanceof Error ? e.message : t('configs.readFailed'))
   } finally {
     loadingDetail.value = false
   }
@@ -62,10 +64,10 @@ async function save() {
       body: { content: content.value },
     })
     detail.value = result.config
-    ElMessage.success(`已保存，版本 v${result.config.version}`)
+    ElMessage.success(t('configs.saved', { n: result.config.version }))
     void queryClient.invalidateQueries({ queryKey: ['configs'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+    ElMessage.error(e instanceof Error ? e.message : t('configs.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -91,17 +93,17 @@ const availableEnvs = computed(() => selectedService.value?.targets.map((t) => t
 
 async function create() {
   if (!form.name.trim()) {
-    ElMessage.warning('配置名不能为空')
+    ElMessage.warning(t('configs.nameRequired'))
     return
   }
   creating.value = true
   try {
     await request<{ config: ConfigDetail }>('/api/configs', { method: 'POST', body: { ...form } })
-    ElMessage.success('配置已创建')
+    ElMessage.success(t('configs.created'))
     createVisible.value = false
     void queryClient.invalidateQueries({ queryKey: ['configs'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '创建失败')
+    ElMessage.error(e instanceof Error ? e.message : t('configs.createFailed'))
   } finally {
     creating.value = false
   }
@@ -141,7 +143,7 @@ async function deploy(item: ConfigItem) {
     })
   } catch (e) {
     deployStatus.value = 'failed'
-    deployLines.value.push(e instanceof Error ? e.message : '下发失败')
+    deployLines.value.push(e instanceof Error ? e.message : t('configs.deployFailedMsg'))
   }
 }
 
@@ -158,11 +160,11 @@ function statusType(status?: string) {
 }
 
 function statusText(status?: string) {
-  if (!status) return '未下发'
-  if (status === 'success') return '成功'
-  if (status === 'failed') return '失败'
-  if (status === 'running') return '下发中'
-  if (status === 'queued') return '排队中'
+  if (!status) return t('configs.statusUndeployed')
+  if (status === 'success') return t('configs.statusSuccess')
+  if (status === 'failed') return t('configs.statusFailed')
+  if (status === 'running') return t('configs.statusDeploying')
+  if (status === 'queued') return t('configs.statusQueued')
   return status
 }
 </script>
@@ -171,17 +173,17 @@ function statusText(status?: string) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">配置</h1>
+        <h1 class="page-title">{{ t('configs.title') }}</h1>
         <p class="page-desc">
-          按服务 + 环境管理配置项，保存即生成新版本，下发通过 Ansible 推送到目标组
-          <el-tag v-if="isMock" type="warning" size="small" effect="light" class="src-tag">模拟下发（非真实）</el-tag>
+          {{ t('configs.desc') }}
+          <el-tag v-if="isMock" type="warning" size="small" effect="light" class="src-tag">{{ t('configs.mockTag') }}</el-tag>
         </p>
       </div>
       <div class="page-actions">
-        <el-input v-model="keyword" placeholder="搜索配置名 / 服务" clearable style="width: 200px">
+        <el-input v-model="keyword" :placeholder="t('configs.searchPlaceholder')" clearable style="width: 200px">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
-        <el-select v-model="envFilter" placeholder="全部环境" clearable style="width: 120px">
+        <el-select v-model="envFilter" :placeholder="t('configs.allEnv')" clearable style="width: 120px">
           <el-option label="prod" value="prod" />
           <el-option label="staging" value="staging" />
           <el-option label="test" value="test" />
@@ -191,7 +193,7 @@ function statusText(status?: string) {
         </el-button>
         <el-button v-if="auth.canWrite" type="primary" @click="openCreate">
           <el-icon><Plus /></el-icon>
-          <span>新建配置</span>
+          <span>{{ t('configs.newConfig') }}</span>
         </el-button>
       </div>
     </div>
@@ -201,43 +203,43 @@ function statusText(status?: string) {
       type="warning"
       :closable="false"
       show-icon
-      title="当前为模拟下发模式"
+      :title="t('configs.mockTitle')"
       class="mock-alert"
-      description="下发展示的日志与「成功」结果均为模拟数据，不会真正推送到目标主机。上线生产前请在服务端将 ADAPTER_MODE 切为 real 并配置 Ansible。"
+      :description="t('configs.mockDesc')"
     />
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="data?.items ?? []" row-key="id">
-        <el-table-column label="配置" min-width="190">
+        <el-table-column :label="t('configs.colConfig')" min-width="190">
           <template #default="{ row }">
             <div class="cell-main mono">{{ row.name }}</div>
             <div class="cell-sub">{{ row.serviceName }} · {{ row.serviceKey }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column prop="env" label="环境" width="90">
+        <el-table-column prop="env" :label="t('configs.colEnv')" width="90">
           <template #default="{ row }"><el-tag size="small" effect="plain">{{ row.env }}</el-tag></template>
         </el-table-column>
 
-        <el-table-column prop="format" label="格式" width="80">
+        <el-table-column prop="format" :label="t('configs.colFormat')" width="80">
           <template #default="{ row }"><span class="tiny mono">{{ row.format }}</span></template>
         </el-table-column>
 
-        <el-table-column label="版本" width="110">
+        <el-table-column :label="t('configs.colVersion')" width="110">
           <template #default="{ row }">
             <span class="mono">v{{ row.version }}</span>
-            <div class="cell-sub">{{ row.lineCount }} 行</div>
+            <div class="cell-sub">{{ t('configs.lines', { n: row.lineCount }) }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="敏感字段" width="110">
+        <el-table-column :label="t('configs.colSecrets')" width="110">
           <template #default="{ row }">
-            <el-tag v-if="row.hasSecrets" size="small" type="warning" effect="plain">含敏感项</el-tag>
+            <el-tag v-if="row.hasSecrets" size="small" type="warning" effect="plain">{{ t('configs.hasSecrets') }}</el-tag>
             <span v-else class="tiny muted">—</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="最近下发" width="150">
+        <el-table-column :label="t('configs.colLastDeploy')" width="150">
           <template #default="{ row }">
             <template v-if="row.lastDeployment">
               <el-tag :type="statusType(row.lastDeployment.status)" size="small" effect="light">
@@ -245,37 +247,37 @@ function statusText(status?: string) {
               </el-tag>
               <div class="cell-sub">{{ row.lastDeployment.operatorName }}</div>
             </template>
-            <span v-else class="tiny muted">未下发</span>
+            <span v-else class="tiny muted">{{ t('configs.notDeployed') }}</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="更新时间" width="150">
+        <el-table-column :label="t('configs.colUpdatedAt')" width="150">
           <template #default="{ row }">
             <div class="tiny muted">{{ fmt(row.updatedAt) }}</div>
             <div class="cell-sub">{{ row.updatedBy }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="170" fixed="right">
+        <el-table-column :label="t('configs.colActions')" width="170" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" text type="primary" @click="openEditor(row)">查看 / 编辑</el-button>
-            <el-button v-if="auth.canWrite" size="small" text type="primary" @click="deploy(row)">下发</el-button>
+            <el-button size="small" text type="primary" @click="openEditor(row)">{{ t('configs.viewEdit') }}</el-button>
+            <el-button v-if="auth.canWrite" size="small" text type="primary" @click="deploy(row)">{{ t('configs.deploy') }}</el-button>
           </template>
         </el-table-column>
 
-        <template #empty><div class="empty">暂无配置项</div></template>
+        <template #empty><div class="empty">{{ t('configs.empty') }}</div></template>
       </el-table>
     </div>
 
     <!-- 编辑器 -->
-    <el-drawer v-model="drawer" size="600px" :title="detail ? `${detail.name} · v${detail.version}` : '配置详情'">
+    <el-drawer v-model="drawer" size="600px" :title="detail ? `${detail.name} · v${detail.version}` : t('configs.configDetail')">
       <div v-loading="loadingDetail" class="editor">
         <div v-if="detail" class="editor-meta">
           <el-tag size="small" effect="plain">{{ detail.serviceName }}</el-tag>
           <el-tag size="small" effect="plain">{{ detail.env }}</el-tag>
           <el-tag size="small" effect="plain">{{ detail.format }}</el-tag>
-          <el-tag v-if="detail.hasSecrets" size="small" type="warning" effect="plain">含敏感字段</el-tag>
-          <span class="tiny muted">最近修改 {{ fmt(detail.updatedAt) }} · {{ detail.updatedBy }}</span>
+          <el-tag v-if="detail.hasSecrets" size="small" type="warning" effect="plain">{{ t('configs.hasSecretField') }}</el-tag>
+          <span class="tiny muted">{{ t('configs.lastModified') }} {{ fmt(detail.updatedAt) }} · {{ detail.updatedBy }}</span>
         </div>
 
         <el-input
@@ -285,16 +287,16 @@ function statusText(status?: string) {
           class="code"
           spellcheck="false"
           :disabled="!auth.canWrite"
-          placeholder="# 在这里编辑配置内容"
+          :placeholder="t('configs.editorPlaceholder')"
         />
 
         <div class="editor-foot">
-          <span class="tiny muted">保存后版本自动 +1，下发时可选择目标环境</span>
-          <el-button v-if="auth.canWrite" type="primary" :loading="saving" @click="save">保存为新版本</el-button>
+          <span class="tiny muted">{{ t('configs.editorHint') }}</span>
+          <el-button v-if="auth.canWrite" type="primary" :loading="saving" @click="save">{{ t('configs.saveAsVersion') }}</el-button>
         </div>
 
-        <el-divider content-position="left"><span class="tiny">下发历史</span></el-divider>
-        <div v-if="detail?.deployments.length === 0" class="empty">还没有下发记录</div>
+        <el-divider content-position="left"><span class="tiny">{{ t('configs.deployHistory') }}</span></el-divider>
+        <div v-if="detail?.deployments.length === 0" class="empty">{{ t('configs.noDeployHistory') }}</div>
         <div v-for="item in detail?.deployments ?? []" :key="item.id" class="history-item">
           <el-tag :type="statusType(item.status)" size="small" effect="light">{{ statusText(item.status) }}</el-tag>
           <span class="tiny muted">{{ item.operatorName }} · {{ fmt(item.createdAt) }}</span>
@@ -303,21 +305,21 @@ function statusText(status?: string) {
     </el-drawer>
 
     <!-- 新建 -->
-    <el-dialog v-model="createVisible" title="新建配置项" width="560px" destroy-on-close>
+    <el-dialog v-model="createVisible" :title="t('configs.newConfigTitle')" width="560px" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="服务">
+        <el-form-item :label="t('configs.service')">
           <el-select v-model="form.serviceId" filterable style="width: 100%">
             <el-option v-for="svc in services?.items ?? []" :key="svc.id" :label="`${svc.name}（${svc.key}）`" :value="svc.id" />
           </el-select>
         </el-form-item>
 
         <div class="form-grid">
-          <el-form-item label="环境">
+          <el-form-item :label="t('configs.env')">
             <el-select v-model="form.env" style="width: 100%">
               <el-option v-for="env in availableEnvs" :key="env" :label="env" :value="env" />
             </el-select>
           </el-form-item>
-          <el-form-item label="格式">
+          <el-form-item :label="t('configs.format')">
             <el-select v-model="form.format" style="width: 100%">
               <el-option label="yaml" value="yaml" />
               <el-option label="env" value="env" />
@@ -327,43 +329,43 @@ function statusText(status?: string) {
           </el-form-item>
         </div>
 
-        <el-form-item label="配置名">
+        <el-form-item :label="t('configs.name')">
           <el-input v-model="form.name" placeholder="application.yaml" class="mono" />
         </el-form-item>
 
-        <el-form-item label="内容">
+        <el-form-item :label="t('configs.content')">
           <el-input v-model="form.content" type="textarea" :rows="8" class="code" spellcheck="false" />
         </el-form-item>
       </el-form>
 
       <template #footer>
-        <el-button @click="createVisible = false">取消</el-button>
-        <el-button type="primary" :loading="creating" @click="create">创建</el-button>
+        <el-button @click="createVisible = false">{{ t('configs.cancel') }}</el-button>
+        <el-button type="primary" :loading="creating" @click="create">{{ t('configs.create') }}</el-button>
       </template>
     </el-dialog>
 
     <!-- 下发日志 -->
-    <el-dialog v-model="deployVisible" width="760px" :title="`配置下发 · ${deployConfigName}`" destroy-on-close>
+    <el-dialog v-model="deployVisible" width="760px" :title="t('configs.deployTitle', { name: deployConfigName })" destroy-on-close>
       <el-alert
         v-if="isMock"
         type="warning"
         :closable="false"
         show-icon
-        title="模拟下发"
+        :title="t('configs.mockDeployTitle')"
         class="deploy-alert"
-        description="以下日志为模拟输出，未真正连接任何主机，也不会修改目标服务配置。"
+        :description="t('configs.mockDeployDesc')"
       />
       <div class="deploy-head">
         <el-tag :type="statusType(deployStatus)" effect="light">
-          {{ deployStatus === 'running' ? '下发中…' : deployStatus === 'success' ? '下发成功' : '下发失败' }}
+          {{ deployStatus === 'running' ? t('configs.deployingStatus') : deployStatus === 'success' ? t('configs.deploySuccess') : t('configs.deployFailed') }}
         </el-tag>
-        <span class="tiny muted">{{ deployLines.length }} 行输出</span>
+        <span class="tiny muted">{{ t('configs.outputLines', { n: deployLines.length }) }}</span>
       </div>
       <div ref="deployBox" class="log-view">
         <span v-for="(line, index) in deployLines" :key="index" class="log-line">{{ line }}</span>
       </div>
       <template #footer>
-        <el-button @click="deployVisible = false">关闭</el-button>
+        <el-button @click="deployVisible = false">{{ t('configs.close') }}</el-button>
       </template>
     </el-dialog>
   </div>

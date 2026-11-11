@@ -2,10 +2,12 @@
 import { computed, ref } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { AiopsMcpAgent, AiopsModel, AiopsRun, Finding } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const qc = useQueryClient()
 const statusFilter = ref('unresolved')
@@ -61,11 +63,11 @@ const saveModel = useMutation({
     return request('/api/aiops/models', { method: 'POST', body })
   },
   onSuccess: () => {
-    ElMessage.success('模型已保存')
+    ElMessage.success(t('aiops.modelSaved'))
     modelDialog.value = false
     refetchModels()
   },
-  onError: (e) => ElMessage.error(e instanceof Error ? e.message : '保存失败'),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('aiops.saveFailed')),
 })
 
 const saveAgent = useMutation({
@@ -77,52 +79,52 @@ const saveAgent = useMutation({
     return request('/api/aiops/mcp', { method: 'POST', body })
   },
   onSuccess: () => {
-    ElMessage.success('MCP agent 已保存')
+    ElMessage.success(t('aiops.agentSaved'))
     agentDialog.value = false
     refetchAgents()
   },
-  onError: (e) => ElMessage.error(e instanceof Error ? e.message : '保存失败'),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('aiops.saveFailed')),
 })
 
 async function removeModel(item: AiopsModel) {
-  await ElMessageBox.confirm(`确定删除模型「${item.name}」？`, '删除确认', { type: 'warning' })
+  await ElMessageBox.confirm(t('aiops.deleteModelConfirm', { name: item.name }), t('aiops.deleteConfirm'), { type: 'warning' })
   try {
     await request(`/api/aiops/models/${item.id}`, { method: 'DELETE' })
-    ElMessage.success('已删除')
+    ElMessage.success(t('aiops.deleted'))
     refetchModels()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '删除失败')
+    ElMessage.error(e instanceof Error ? e.message : t('aiops.deleteFailed'))
   }
 }
 
 async function removeAgent(item: AiopsMcpAgent) {
-  await ElMessageBox.confirm(`确定删除 MCP agent「${item.name}」？`, '删除确认', { type: 'warning' })
+  await ElMessageBox.confirm(t('aiops.deleteAgentConfirm', { name: item.name }), t('aiops.deleteConfirm'), { type: 'warning' })
   try {
     await request(`/api/aiops/mcp/${item.id}`, { method: 'DELETE' })
-    ElMessage.success('已删除')
+    ElMessage.success(t('aiops.deleted'))
     refetchAgents()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '删除失败')
+    ElMessage.error(e instanceof Error ? e.message : t('aiops.deleteFailed'))
   }
 }
 
 async function testModel(item: AiopsModel) {
   try {
     const res = await request<{ message: string }>(`/api/aiops/models/${item.id}/test`, { method: 'POST' })
-    ElMessageBox.alert(res.message, '连接成功', { type: 'success', confirmButtonText: '知道了' })
+    ElMessageBox.alert(res.message, t('aiops.connectSuccess'), { type: 'success', confirmButtonText: t('aiops.gotIt') })
   } catch (e) {
-    const msg = e instanceof Error ? e.message : '连接失败'
-    ElMessageBox.alert(msg, '连接失败', { type: 'error', confirmButtonText: '知道了' })
+    const msg = e instanceof Error ? e.message : t('aiops.connectFailed')
+    ElMessageBox.alert(msg, t('aiops.connectFailed'), { type: 'error', confirmButtonText: t('aiops.gotIt') })
   }
 }
 
 async function testAgent(item: AiopsMcpAgent) {
   try {
     const res = await request<{ message: string }>(`/api/aiops/mcp/${item.id}/test`, { method: 'POST' })
-    ElMessageBox.alert(res.message, '连接成功', { type: 'success', confirmButtonText: '知道了' })
+    ElMessageBox.alert(res.message, t('aiops.connectSuccess'), { type: 'success', confirmButtonText: t('aiops.gotIt') })
   } catch (e) {
-    const msg = e instanceof Error ? e.message : '连接失败'
-    ElMessageBox.alert(msg, '连接失败', { type: 'error', confirmButtonText: '知道了' })
+    const msg = e instanceof Error ? e.message : t('aiops.connectFailed')
+    ElMessageBox.alert(msg, t('aiops.connectFailed'), { type: 'error', confirmButtonText: t('aiops.gotIt') })
   }
 }
 
@@ -154,39 +156,48 @@ const { data: findings, isLoading, refetch } = useQuery({
 const runMutation = useMutation({
   mutationFn: () => request<{ run: AiopsRun }>(`/api/aiops/run?llm=${useLLM.value}`, { method: 'POST' }),
   onSuccess: (res) => {
-    ElMessage.success(`巡检完成：本轮命中 ${res.run.scanned} 项，新增 ${res.run.newCount} 项，自动收敛 ${res.run.resolved} 项`)
+    ElMessage.success(t('aiops.runDone', { scanned: res.run.scanned, newCount: res.run.newCount, resolved: res.run.resolved }))
     qc.invalidateQueries({ queryKey: ['aiops-findings'] })
     qc.invalidateQueries({ queryKey: ['aiops-stats'] })
     qc.invalidateQueries({ queryKey: ['aiops-last-run'] })
     refetch()
   },
-  onError: (e) => ElMessage.error(e instanceof Error ? e.message : '巡检失败'),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('aiops.runFailed')),
 })
 
 const statusMutation = useMutation({
   mutationFn: ({ id, status }: { id: string; status: string }) =>
     request(`/api/aiops/findings/${id}/status`, { method: 'PATCH', body: { status } }),
   onSuccess: () => {
-    ElMessage.success('状态已更新')
+    ElMessage.success(t('aiops.statusUpdated'))
     qc.invalidateQueries({ queryKey: ['aiops-findings'] })
     qc.invalidateQueries({ queryKey: ['aiops-stats'] })
     refetch()
   },
-  onError: (e) => ElMessage.error(e instanceof Error ? e.message : '更新失败'),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('aiops.updateFailed')),
 })
 
 const analyzeMutation = useMutation({
   mutationFn: (id: string) => request(`/api/aiops/findings/${id}/analyze`, { method: 'POST' }),
   onSuccess: () => {
-    ElMessage.success('已完成 LLM 分析')
+    ElMessage.success(t('aiops.analyzeDone'))
     refetch()
   },
-  onError: (e) => ElMessage.error(e instanceof Error ? e.message : '分析失败'),
+  onError: (e) => ElMessage.error(e instanceof Error ? e.message : t('aiops.analyzeFailed')),
 })
 
-const severityLabel: Record<string, string> = { critical: '严重', warning: '警告', info: '提示' }
-const categoryLabel: Record<string, string> = { host: '主机', release: '发布', k8s: 'K8s', monitoring: '监控' }
-const engineLabel = computed(() => lastRun.value?.run?.engine ?? '尚未巡检')
+const severityLabel = computed<Record<string, string>>(() => ({
+  critical: t('aiops.severityCritical'),
+  warning: t('aiops.severityWarning'),
+  info: t('aiops.severityInfo'),
+}))
+const categoryLabel = computed<Record<string, string>>(() => ({
+  host: t('aiops.categoryHost'),
+  release: t('aiops.categoryRelease'),
+  k8s: 'K8s',
+  monitoring: t('aiops.categoryMonitoring'),
+}))
+const engineLabel = computed(() => lastRun.value?.run?.engine ?? t('aiops.notYetRun'))
 // 是否已有可用的 LLM：要么已配置启用模型，要么上次巡检确实用了 LLM。
 const hasModel = computed(() => (models.value?.items ?? []).some((m) => m.enabled))
 const llmEnabled = computed(() => hasModel.value || (lastRun.value?.run?.llmEnabled ?? false))
@@ -208,37 +219,37 @@ function fmt(v: string) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">AIOps 智能运维</h1>
-        <p class="page-desc">规则引擎汇总主机水位、发布失败、K8s 异常与数据源可用性；可选用 LLM 补充根因分析</p>
+        <h1 class="page-title">{{ t('aiops.title') }}</h1>
+        <p class="page-desc">{{ t('aiops.desc') }}</p>
       </div>
       <div class="page-actions">
         <el-button v-if="auth.canWrite" :type="activeTab === 'agents' ? 'primary' : 'default'" @click="activeTab = 'agents'">
-          <el-icon><Setting /></el-icon>智能体配置
+          <el-icon><Setting /></el-icon>{{ t('aiops.agentConfig') }}
         </el-button>
-        <el-checkbox v-if="activeTab === 'inspect'" v-model="useLLM" :disabled="!llmEnabled && !lastRun?.run" border size="small">LLM 增强</el-checkbox>
+        <el-checkbox v-if="activeTab === 'inspect'" v-model="useLLM" :disabled="!llmEnabled && !lastRun?.run" border size="small">{{ t('aiops.llmEnhance') }}</el-checkbox>
         <el-button v-if="activeTab === 'inspect' && auth.canWrite" type="primary" :loading="runMutation.isPending.value" @click="runMutation.mutate()">
-          <el-icon><MagicStick /></el-icon>立即巡检
+          <el-icon><MagicStick /></el-icon>{{ t('aiops.runNow') }}
         </el-button>
       </div>
     </div>
 
     <el-tabs v-model="activeTab" class="aiops-tabs">
-      <el-tab-pane label="巡检" name="inspect">
+      <el-tab-pane :label="t('aiops.tabInspect')" name="inspect">
         <el-alert :type="llmEnabled ? 'success' : 'info'" :closable="false" show-icon class="engine-tip">
-          <template #title>当前分析引擎：{{ engineLabel }}</template>
+          <template #title>{{ t('aiops.engineLabel') }}{{ engineLabel }}</template>
           <template #default>
-            <span v-if="hasModel">已配置自定义模型（{{ activeModelLabel }}），巡检时勾选「LLM 增强」即可为高优先级告警补充大模型根因推断；基础判定仍由阈值规则给出。</span>
-            <span v-else>当前为纯规则引擎，所有结论都基于可解释的阈值。可在「智能体配置」中添加自定义模型，为告警补充大模型根因推断。</span>
+            <span v-if="hasModel">{{ t('aiops.modelConfigured', { model: activeModelLabel }) }}</span>
+            <span v-else>{{ t('aiops.pureRuleEngine') }}</span>
           </template>
         </el-alert>
 
     <div class="stat-row">
-      <div class="stat"><span>待处置</span><strong>{{ stats?.stats.open ?? 0 }}</strong></div>
-      <div class="stat crit"><span>严重</span><strong>{{ stats?.stats.critical ?? 0 }}</strong></div>
-      <div class="stat warn"><span>警告</span><strong>{{ stats?.stats.warning ?? 0 }}</strong></div>
-      <div class="stat"><span>已解决</span><strong>{{ stats?.stats.resolved ?? 0 }}</strong></div>
-      <div class="stat"><span>上次巡检</span><strong class="small">{{ lastRun?.run?.lastRunAt ? fmt(lastRun.run.lastRunAt) : '—' }}</strong></div>
-      <div class="stat"><span>耗时</span><strong class="small">{{ lastRun?.run ? lastRun.run.durationMs + ' ms' : '—' }}</strong></div>
+      <div class="stat"><span>{{ t('aiops.statOpen') }}</span><strong>{{ stats?.stats.open ?? 0 }}</strong></div>
+      <div class="stat crit"><span>{{ t('aiops.statCritical') }}</span><strong>{{ stats?.stats.critical ?? 0 }}</strong></div>
+      <div class="stat warn"><span>{{ t('aiops.statWarning') }}</span><strong>{{ stats?.stats.warning ?? 0 }}</strong></div>
+      <div class="stat"><span>{{ t('aiops.statResolved') }}</span><strong>{{ stats?.stats.resolved ?? 0 }}</strong></div>
+      <div class="stat"><span>{{ t('aiops.statLastRun') }}</span><strong class="small">{{ lastRun?.run?.lastRunAt ? fmt(lastRun.run.lastRunAt) : '—' }}</strong></div>
+      <div class="stat"><span>{{ t('aiops.statDuration') }}</span><strong class="small">{{ lastRun?.run ? lastRun.run.durationMs + ' ms' : '—' }}</strong></div>
     </div>
 
     <div v-if="lastRun?.run?.warnings.length" class="warn-strip">
@@ -249,13 +260,13 @@ function fmt(v: string) {
     <div class="grid-2">
       <div class="panel" v-loading="isLoading">
         <div class="panel-title">
-          <span>发现项（{{ findings?.total ?? 0 }}）</span>
+          <span>{{ t('aiops.findings', { n: findings?.total ?? 0 }) }}</span>
           <div class="filters">
-            <el-select v-model="statusFilter" clearable placeholder="全部状态" size="small" style="width: 120px">
-              <el-option label="未解决" value="unresolved" /><el-option label="待处置" value="open" /><el-option label="已确认" value="acknowledged" /><el-option label="已解决" value="resolved" />
+            <el-select v-model="statusFilter" clearable :placeholder="t('aiops.allStatus')" size="small" style="width: 120px">
+              <el-option :label="t('aiops.statusUnresolved')" value="unresolved" /><el-option :label="t('aiops.statusOpen')" value="open" /><el-option :label="t('aiops.statusAcknowledged')" value="acknowledged" /><el-option :label="t('aiops.statusResolved')" value="resolved" />
             </el-select>
-            <el-select v-model="severityFilter" clearable placeholder="全部级别" size="small" style="width: 110px">
-              <el-option label="严重" value="critical" /><el-option label="警告" value="warning" /><el-option label="提示" value="info" />
+            <el-select v-model="severityFilter" clearable :placeholder="t('aiops.allSeverity')" size="small" style="width: 110px">
+              <el-option :label="t('aiops.severityCritical')" value="critical" /><el-option :label="t('aiops.severityWarning')" value="warning" /><el-option :label="t('aiops.severityInfo')" value="info" />
             </el-select>
           </div>
         </div>
@@ -267,73 +278,73 @@ function fmt(v: string) {
             </el-tag>
             <span class="finding-title">{{ f.title }}</span>
             <el-tag size="small" effect="plain">{{ categoryLabel[f.category] ?? f.category }}</el-tag>
-            <el-tag v-if="f.status !== 'open'" size="small" type="success" effect="plain">{{ f.status === 'acknowledged' ? '已确认' : '已解决' }}</el-tag>
+            <el-tag v-if="f.status !== 'open'" size="small" type="success" effect="plain">{{ f.status === 'acknowledged' ? t('aiops.acknowledged') : t('aiops.resolved') }}</el-tag>
             <span class="finding-time tiny">{{ fmt(f.detectedAt) }}</span>
           </div>
           <div class="finding-meta tiny muted">{{ f.target }} · {{ f.evidence }}</div>
 
           <div v-if="expanded === f.id" class="finding-detail" @click.stop>
-            <div class="detail-block"><label>判定依据</label><p>{{ f.evidence }}</p></div>
-            <div class="detail-block"><label>分析结论</label><p>{{ f.analysis || '—' }}</p></div>
-            <div class="detail-block"><label>处置建议</label><p>{{ f.suggestion || '—' }}</p></div>
+            <div class="detail-block"><label>{{ t('aiops.evidence') }}</label><p>{{ f.evidence }}</p></div>
+            <div class="detail-block"><label>{{ t('aiops.analysis') }}</label><p>{{ f.analysis || '—' }}</p></div>
+            <div class="detail-block"><label>{{ t('aiops.suggestion') }}</label><p>{{ f.suggestion || '—' }}</p></div>
             <div class="detail-ops">
-              <span class="tiny muted">数值 {{ f.value.toFixed(1) }} / 阈值 {{ f.threshold.toFixed(1) }}</span>
-              <el-button v-if="auth.canWrite && llmEnabled" size="small" text type="primary" :loading="analyzeMutation.isPending.value" @click="analyzeMutation.mutate(f.id)">重新用 LLM 分析</el-button>
-              <el-button v-if="auth.canWrite && f.status === 'open'" size="small" text @click="statusMutation.mutate({ id: f.id, status: 'acknowledged' })">确认</el-button>
-              <el-button v-if="auth.canWrite && f.status !== 'resolved'" size="small" text type="success" @click="statusMutation.mutate({ id: f.id, status: 'resolved' })">标记解决</el-button>
+              <span class="tiny muted">{{ t('aiops.valueThreshold', { value: f.value.toFixed(1), threshold: f.threshold.toFixed(1) }) }}</span>
+              <el-button v-if="auth.canWrite && llmEnabled" size="small" text type="primary" :loading="analyzeMutation.isPending.value" @click="analyzeMutation.mutate(f.id)">{{ t('aiops.reanalyze') }}</el-button>
+              <el-button v-if="auth.canWrite && f.status === 'open'" size="small" text @click="statusMutation.mutate({ id: f.id, status: 'acknowledged' })">{{ t('aiops.acknowledge') }}</el-button>
+              <el-button v-if="auth.canWrite && f.status !== 'resolved'" size="small" text type="success" @click="statusMutation.mutate({ id: f.id, status: 'resolved' })">{{ t('aiops.markResolved') }}</el-button>
             </div>
           </div>
         </div>
-        <div v-if="!findings?.items.length && !isLoading" class="empty">暂无发现项，点击「立即巡检」开始扫描</div>
+        <div v-if="!findings?.items.length && !isLoading" class="empty">{{ t('aiops.emptyFindings') }}</div>
       </div>
 
       <div class="panel rules-panel">
-        <div class="panel-title">巡检规则与阈值</div>
-        <p class="tiny muted">规则引擎只用下面这些可解释的阈值判定，界面展示的每条发现项都会带上当时的实际数值。</p>
+        <div class="panel-title">{{ t('aiops.rulesTitle') }}</div>
+        <p class="tiny muted">{{ t('aiops.rulesDesc') }}</p>
         <el-table :data="Object.entries(rules?.rules ?? {})" size="small">
-          <el-table-column label="规则" min-width="170"><template #default="{ row }">{{ row[0] }}</template></el-table-column>
-          <el-table-column label="阈值" width="90"><template #default="{ row }">{{ row[1] }}</template></el-table-column>
+          <el-table-column :label="t('aiops.colRule')" min-width="170"><template #default="{ row }">{{ row[0] }}</template></el-table-column>
+          <el-table-column :label="t('aiops.colThreshold')" width="90"><template #default="{ row }">{{ row[1] }}</template></el-table-column>
         </el-table>
         <div class="rule-note">
-          <div class="section-sub">覆盖范围</div>
+          <div class="section-sub">{{ t('aiops.coverage') }}</div>
           <ul>
-            <li>主机 CPU / 内存 / 磁盘水位与离线状态</li>
-            <li>近 24 小时发布失败率、审批积压</li>
-            <li>Prometheus 数据源与 K8s 集群连通性</li>
-            <li>K8s 节点未就绪、副本不足、Pod 异常重启</li>
+            <li>{{ t('aiops.coverageHost') }}</li>
+            <li>{{ t('aiops.coverageRelease') }}</li>
+            <li>{{ t('aiops.coverageProm') }}</li>
+            <li>{{ t('aiops.coverageK8s') }}</li>
           </ul>
-          <div class="section-sub">幂等与收敛</div>
-          <p class="tiny muted">同一问题用指纹去重，重复巡检只更新数值；问题消失后自动标记为已解决，不会刷屏。</p>
+          <div class="section-sub">{{ t('aiops.idempotency') }}</div>
+          <p class="tiny muted">{{ t('aiops.idempotencyDesc') }}</p>
         </div>
       </div>
     </div>
       </el-tab-pane>
 
-      <el-tab-pane label="智能体配置" name="agents">
+      <el-tab-pane :label="t('aiops.tabAgents')" name="agents">
         <div class="panel agents-panel">
           <div class="panel-title">
-            <span>模型与工具</span>
-            <span class="tiny muted">API Key / Token 加密落库，替代 .env 写死；支持连通性测试</span>
+            <span>{{ t('aiops.modelsAndTools') }}</span>
+            <span class="tiny muted">{{ t('aiops.modelsAndToolsHint') }}</span>
           </div>
 
           <div class="agent-section">
             <div class="agent-section-head">
-              <span class="section-sub">自定义模型（OpenAI 兼容）</span>
-              <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="openModelDialog()">＋ 新增模型</el-button>
+              <span class="section-sub">{{ t('aiops.customModels') }}</span>
+              <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="openModelDialog()">{{ t('aiops.addModel') }}</el-button>
             </div>
-            <el-table :data="models?.items ?? []" size="small" empty-text="尚未配置模型，点击右上角「新增模型」添加">
-              <el-table-column label="名称" min-width="120">
-                <template #default="{ row }">{{ row.name }} <el-tag v-if="row.isDefault" size="small" type="success" effect="plain">默认</el-tag></template>
+            <el-table :data="models?.items ?? []" size="small" :empty-text="t('aiops.emptyModels')">
+              <el-table-column :label="t('aiops.colName')" min-width="120">
+                <template #default="{ row }">{{ row.name }} <el-tag v-if="row.isDefault" size="small" type="success" effect="plain">{{ t('aiops.default') }}</el-tag></template>
               </el-table-column>
-              <el-table-column label="接口地址" min-width="180"><template #default="{ row }">{{ row.baseUrl }}</template></el-table-column>
-              <el-table-column label="模型" width="140"><template #default="{ row }">{{ row.model }}</template></el-table-column>
-              <el-table-column label="密钥" width="90"><template #default="{ row }">{{ row.hasApiKey ? '已配置' : '未配置' }}</template></el-table-column>
-              <el-table-column label="状态" width="80"><template #default="{ row }"><el-tag size="small" :type="row.enabled ? 'success' : 'info'" effect="plain">{{ row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
-              <el-table-column v-if="auth.canWrite" label="操作" width="200" align="right">
+              <el-table-column :label="t('aiops.colBaseUrl')" min-width="180"><template #default="{ row }">{{ row.baseUrl }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colModel')" width="140"><template #default="{ row }">{{ row.model }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colApiKey')" width="90"><template #default="{ row }">{{ row.hasApiKey ? t('aiops.keyConfigured') : t('aiops.keyNotConfigured') }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colStatus')" width="80"><template #default="{ row }"><el-tag size="small" :type="row.enabled ? 'success' : 'info'" effect="plain">{{ row.enabled ? t('aiops.enabled') : t('aiops.disabled') }}</el-tag></template></el-table-column>
+              <el-table-column v-if="auth.canWrite" :label="t('aiops.colActions')" width="200" align="right">
                 <template #default="{ row }">
-                  <el-button size="small" text @click="testModel(row)">测试</el-button>
-                  <el-button size="small" text type="primary" @click="openModelDialog(row)">编辑</el-button>
-                  <el-button size="small" text type="danger" @click="removeModel(row)">删除</el-button>
+                  <el-button size="small" text @click="testModel(row)">{{ t('aiops.test') }}</el-button>
+                  <el-button size="small" text type="primary" @click="openModelDialog(row)">{{ t('aiops.edit') }}</el-button>
+                  <el-button size="small" text type="danger" @click="removeModel(row)">{{ t('aiops.delete') }}</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -341,20 +352,20 @@ function fmt(v: string) {
 
           <div class="agent-section">
             <div class="agent-section-head">
-              <span class="section-sub">自定义 MCP agent</span>
-              <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="openAgentDialog()">＋ 新增 Agent</el-button>
+              <span class="section-sub">{{ t('aiops.customAgents') }}</span>
+              <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="openAgentDialog()">{{ t('aiops.addAgent') }}</el-button>
             </div>
-            <el-table :data="agents?.items ?? []" size="small" empty-text="尚未配置 MCP agent，点击右上角「新增 Agent」添加">
-              <el-table-column label="名称" min-width="120"><template #default="{ row }">{{ row.name }}</template></el-table-column>
-              <el-table-column label="传输" width="90"><template #default="{ row }">{{ row.transport === 'sse' ? 'SSE' : 'HTTP' }}</template></el-table-column>
-              <el-table-column label="地址" min-width="180"><template #default="{ row }">{{ row.url }}</template></el-table-column>
-              <el-table-column label="描述" min-width="160"><template #default="{ row }">{{ row.description || '—' }}</template></el-table-column>
-              <el-table-column label="状态" width="80"><template #default="{ row }"><el-tag size="small" :type="row.enabled ? 'success' : 'info'" effect="plain">{{ row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
-              <el-table-column v-if="auth.canWrite" label="操作" width="200" align="right">
+            <el-table :data="agents?.items ?? []" size="small" :empty-text="t('aiops.emptyAgents')">
+              <el-table-column :label="t('aiops.colName')" min-width="120"><template #default="{ row }">{{ row.name }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colTransport')" width="90"><template #default="{ row }">{{ row.transport === 'sse' ? 'SSE' : 'HTTP' }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colUrl')" min-width="180"><template #default="{ row }">{{ row.url }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colDescription')" min-width="160"><template #default="{ row }">{{ row.description || '—' }}</template></el-table-column>
+              <el-table-column :label="t('aiops.colStatus')" width="80"><template #default="{ row }"><el-tag size="small" :type="row.enabled ? 'success' : 'info'" effect="plain">{{ row.enabled ? t('aiops.enabled') : t('aiops.disabled') }}</el-tag></template></el-table-column>
+              <el-table-column v-if="auth.canWrite" :label="t('aiops.colActions')" width="200" align="right">
                 <template #default="{ row }">
-                  <el-button size="small" text @click="testAgent(row)">测试</el-button>
-                  <el-button size="small" text type="primary" @click="openAgentDialog(row)">编辑</el-button>
-                  <el-button size="small" text type="danger" @click="removeAgent(row)">删除</el-button>
+                  <el-button size="small" text @click="testAgent(row)">{{ t('aiops.test') }}</el-button>
+                  <el-button size="small" text type="primary" @click="openAgentDialog(row)">{{ t('aiops.edit') }}</el-button>
+                  <el-button size="small" text type="danger" @click="removeAgent(row)">{{ t('aiops.delete') }}</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -363,53 +374,53 @@ function fmt(v: string) {
       </el-tab-pane>
     </el-tabs>
 
-    <el-dialog v-model="modelDialog" :title="editingModel ? '编辑模型' : '新增模型'" width="560px">
+    <el-dialog v-model="modelDialog" :title="editingModel ? t('aiops.editModel') : t('aiops.addModelTitle')" width="560px">
       <el-form label-width="90px">
-        <el-form-item label="名称"><el-input v-model="modelForm.name" placeholder="例如：DeepSeek、公司 GPT 网关" /></el-form-item>
-        <el-form-item label="接口地址">
-          <el-input v-model="modelForm.baseUrl" placeholder="https://api.deepseek.com" />
-          <div class="form-hint">OpenAI 兼容地址，会自动拼上 <code>/chat/completions</code>；DeepSeek 填 <code>https://api.deepseek.com</code>（带不带 /v1 均可）。</div>
+        <el-form-item :label="t('aiops.modelName')"><el-input v-model="modelForm.name" :placeholder="t('aiops.modelNamePlaceholder')" /></el-form-item>
+        <el-form-item :label="t('aiops.baseUrl')">
+          <el-input v-model="modelForm.baseUrl" :placeholder="t('aiops.baseUrlPlaceholder')" />
+          <div class="form-hint">{{ t('aiops.baseUrlHint') }}</div>
         </el-form-item>
-        <el-form-item label="模型名">
-          <el-input v-model="modelForm.model" placeholder="例如：deepseek-v4-flash" />
+        <el-form-item :label="t('aiops.modelField')">
+          <el-input v-model="modelForm.model" :placeholder="t('aiops.modelPlaceholder')" />
           <div class="form-hint">
-            必须与提供商官方模型名一致。常见：DeepSeek → <code>deepseek-v4-flash</code> / <code>deepseek-v4-pro</code>；OpenAI → <code>gpt-4o-mini</code>；通义 → <code>qwen-plus</code>。填错会提示「模型不存在」。
+            {{ t('aiops.modelHint') }}
           </div>
         </el-form-item>
-        <el-form-item label="API Key">
-          <el-input v-model="modelForm.apiKey" type="password" show-password :placeholder="editingModel?.hasApiKey ? '留空表示不修改已存密钥' : '输入 API Key'" />
+        <el-form-item :label="t('aiops.apiKey')">
+          <el-input v-model="modelForm.apiKey" type="password" show-password :placeholder="editingModel?.hasApiKey ? t('aiops.apiKeyLeaveEmpty') : t('aiops.apiKeyInput')" />
         </el-form-item>
-        <el-form-item label="超时(ms)"><el-input-number v-model="modelForm.timeoutMs" :min="1" :max="300000" :step="1000" /></el-form-item>
-        <el-form-item label="选项">
-          <el-checkbox v-model="modelForm.isDefault">设为默认模型</el-checkbox>
-          <el-checkbox v-model="modelForm.enabled">启用</el-checkbox>
+        <el-form-item :label="t('aiops.timeout')"><el-input-number v-model="modelForm.timeoutMs" :min="1" :max="300000" :step="1000" /></el-form-item>
+        <el-form-item :label="t('aiops.options')">
+          <el-checkbox v-model="modelForm.isDefault">{{ t('aiops.setDefaultModel') }}</el-checkbox>
+          <el-checkbox v-model="modelForm.enabled">{{ t('aiops.enable') }}</el-checkbox>
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="modelDialog = false">取消</el-button>
-        <el-button type="primary" :loading="saveModel.isPending.value" @click="saveModel.mutate()">保存</el-button>
+        <el-button @click="modelDialog = false">{{ t('aiops.cancel') }}</el-button>
+        <el-button type="primary" :loading="saveModel.isPending.value" @click="saveModel.mutate()">{{ t('aiops.save') }}</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="agentDialog" :title="editingAgent ? '编辑 MCP agent' : '新增 MCP agent'" width="520px">
+    <el-dialog v-model="agentDialog" :title="editingAgent ? t('aiops.editAgent') : t('aiops.addAgentTitle')" width="520px">
       <el-form label-width="90px">
-        <el-form-item label="名称"><el-input v-model="agentForm.name" placeholder="例如：日志检索 Agent" /></el-form-item>
-        <el-form-item label="传输方式">
+        <el-form-item :label="t('aiops.modelName')"><el-input v-model="agentForm.name" :placeholder="t('aiops.agentNamePlaceholder')" /></el-form-item>
+        <el-form-item :label="t('aiops.transport')">
           <el-select v-model="agentForm.transport" style="width: 100%">
-            <el-option label="SSE 事件流" value="sse" />
-            <el-option label="HTTP JSON-RPC" value="http" />
+            <el-option :label="t('aiops.transportSse')" value="sse" />
+            <el-option :label="t('aiops.transportHttp')" value="http" />
           </el-select>
         </el-form-item>
-        <el-form-item label="地址"><el-input v-model="agentForm.url" placeholder="https://mcp.example.com/mcp" /></el-form-item>
-        <el-form-item label="Token">
-          <el-input v-model="agentForm.token" type="password" show-password :placeholder="editingAgent?.hasToken ? '留空表示不修改已存 Token' : '输入鉴权 Token（可选）'" />
+        <el-form-item :label="t('aiops.address')"><el-input v-model="agentForm.url" placeholder="https://mcp.example.com/mcp" /></el-form-item>
+        <el-form-item :label="t('aiops.token')">
+          <el-input v-model="agentForm.token" type="password" show-password :placeholder="editingAgent?.hasToken ? t('aiops.tokenLeaveEmpty') : t('aiops.tokenInput')" />
         </el-form-item>
-        <el-form-item label="描述"><el-input v-model="agentForm.description" type="textarea" :rows="2" placeholder="这个 agent 能做什么（可选）" /></el-form-item>
-        <el-form-item label="选项"><el-checkbox v-model="agentForm.enabled">启用</el-checkbox></el-form-item>
+        <el-form-item :label="t('aiops.description')"><el-input v-model="agentForm.description" type="textarea" :rows="2" :placeholder="t('aiops.descriptionPlaceholder')" /></el-form-item>
+        <el-form-item :label="t('aiops.options')"><el-checkbox v-model="agentForm.enabled">{{ t('aiops.enable') }}</el-checkbox></el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="agentDialog = false">取消</el-button>
-        <el-button type="primary" :loading="saveAgent.isPending.value" @click="saveAgent.mutate()">保存</el-button>
+        <el-button @click="agentDialog = false">{{ t('aiops.cancel') }}</el-button>
+        <el-button type="primary" :loading="saveAgent.isPending.value" @click="saveAgent.mutate()">{{ t('aiops.save') }}</el-button>
       </template>
     </el-dialog>
   </div>

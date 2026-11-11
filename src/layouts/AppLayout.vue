@@ -80,8 +80,8 @@ async function submitPassword() {
       <div class="brand" :class="{ compact: collapsed }">
         <div class="logo">OP</div>
         <div v-if="!collapsed" class="brand-text">
-          <div class="brand-name">devops运维平台</div>
-          <div class="brand-sub">发布 · 监控 · K8s · AIOps</div>
+          <div class="brand-name">{{ t('layout.brandName') }}</div>
+          <div class="brand-sub">{{ t('layout.brandSub') }}</div>
         </div>
       </div>
 

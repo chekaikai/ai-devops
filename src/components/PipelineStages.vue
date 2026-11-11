@@ -9,6 +9,8 @@
  * 弹窗里的「本次将执行的阶段」预览和详情页的实跑进度共用这个组件，
  * 保证用户点发布前看到的阶段名和跑起来的阶段名完全一致。
  */
+import { useI18n } from 'vue-i18n'
+
 export interface StageItem {
   name: string
   status: string
@@ -24,15 +26,11 @@ const props = withDefaults(defineProps<{
   now?: number
 }>(), { compact: false, now: 0 })
 
-const STATUS_TEXT: Record<string, string> = {
-  pending: '等待',
-  running: '执行中',
-  success: '成功',
-  failed: '失败',
-  skipped: '跳过',
-}
+const { t } = useI18n()
 
-const statusText = (status: string) => STATUS_TEXT[status] ?? status
+const STATUS_KEYS = ['pending', 'running', 'success', 'failed', 'skipped'] as const
+const statusText = (status: string) =>
+  (STATUS_KEYS as readonly string[]).includes(status) ? t(`pipelineStages.${status}`) : status
 
 function duration(start?: string | null, end?: string | null) {
   if (!start) return ''

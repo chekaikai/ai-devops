@@ -12,8 +12,11 @@
  */
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Service } from '@/lib/types'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   modelValue: boolean
@@ -64,11 +67,11 @@ async function save() {
       `/api/services/${props.service.id}/build-config`,
       { method: 'PATCH', body },
     )
-    ElMessage.success('构建配置已保存')
+    ElMessage.success(t('serviceBuild.saved'))
     emit('saved', service)
     visible.value = false
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '保存失败')
+    ElMessage.error(err instanceof Error ? err.message : t('serviceBuild.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -82,11 +85,11 @@ async function clearCredential() {
       `/api/services/${props.service.id}/build-config`,
       { method: 'PATCH', body: { dockerfilePath: form.dockerfilePath.trim(), buildArgs: form.buildArgs.trim(), gitCredential: '*' } },
     )
-    ElMessage.success('已清除 git 访问凭据')
+    ElMessage.success(t('serviceBuild.credCleared'))
     form.gitCredential = ''
     emit('saved', service)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '清除失败')
+    ElMessage.error(err instanceof Error ? err.message : t('serviceBuild.clearFailed'))
   } finally {
     saving.value = false
   }
@@ -94,7 +97,7 @@ async function clearCredential() {
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="服务构建配置" :width="600" destroy-on-close>
+  <el-dialog v-model="visible" :title="t('serviceBuild.title')" :width="600" destroy-on-close>
     <div v-if="service" class="build-dialog">
       <div class="svc-head">
         <span class="svc-name">{{ service.name }}</span>
@@ -106,39 +109,39 @@ async function clearCredential() {
         :closable="false"
         show-icon
         class="hint"
-        title="仅在「未绑定 Jenkins 且开启平台内构建」的发布中生效"
-        description="K8s 目标走 Kaniko 构建 Pod，虚拟机目标走本机 docker build；绑定了外部 Jenkins 的服务不受影响。"
+        :title="t('serviceBuild.hintTitle')"
+        :description="t('serviceBuild.hintDesc')"
       />
 
       <el-form label-position="top">
-        <el-form-item label="Dockerfile 路径">
+        <el-form-item :label="t('serviceBuild.dockerfilePath')">
           <el-input
             v-model="form.dockerfilePath"
-            placeholder="仓库内相对路径，留空表示根目录 Dockerfile"
+            :placeholder="t('serviceBuild.dockerfilePlaceholder')"
             clearable
           />
-          <div class="tiny muted">例如 deploy/Dockerfile 或留空使用根目录 Dockerfile</div>
+          <div class="tiny muted">{{ t('serviceBuild.dockerfileHint') }}</div>
         </el-form-item>
 
-        <el-form-item label="构建参数（build-arg）">
+        <el-form-item :label="t('serviceBuild.buildArgs')">
           <el-input
             v-model="form.buildArgs"
             type="textarea"
             :rows="3"
             placeholder='每行一个 "键=值"，例如：&#10;APP_ENV=prod&#10;VERSION=1.0.0'
           />
-          <div class="tiny muted">可选，将作为 docker build --build-arg 传入</div>
+          <div class="tiny muted">{{ t('serviceBuild.buildArgsHint') }}</div>
         </el-form-item>
 
-        <el-form-item :label="service.hasGitCred ? 'Git 访问凭据（已配置）' : 'Git 访问凭据（未配置）'">
+        <el-form-item :label="service.hasGitCred ? t('serviceBuild.gitCredConfigured') : t('serviceBuild.gitCredNotConfigured')">
           <el-input
             v-model="form.gitCredential"
             type="password"
             show-password
-            placeholder="私有仓库访问凭据（user:token 或 token），留空不修改"
+            :placeholder="t('serviceBuild.gitCredPlaceholder')"
           />
           <div class="tiny muted">
-            凭据加密存储、不回读；仅构建时用于 git clone 私有仓库
+            {{ t('serviceBuild.gitCredHint') }}
           </div>
         </el-form-item>
       </el-form>
@@ -147,11 +150,11 @@ async function clearCredential() {
     <template #footer>
       <div class="foot">
         <el-button v-if="service?.hasGitCred" text type="danger" :loading="saving" @click="clearCredential">
-          清除凭据
+          {{ t('serviceBuild.clearCredential') }}
         </el-button>
         <span class="spacer" />
-        <el-button @click="visible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button @click="visible = false">{{ t('serviceBuild.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="save">{{ t('serviceBuild.save') }}</el-button>
       </div>
     </template>
   </el-dialog>

@@ -1,21 +1,28 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import type { ReleaseStatus } from '@/lib/types'
+
+const { t } = useI18n()
 
 const props = defineProps<{ status: ReleaseStatus | string }>()
 
-const map: Record<string, { label: string; type: 'success' | 'warning' | 'danger' | 'info' | 'primary' }> = {
-  pending_approval: { label: '待审批', type: 'warning' },
-  approved: { label: '已批准', type: 'primary' },
-  deploying: { label: '发布中', type: 'primary' },
-  rolling_back: { label: '回滚中', type: 'danger' },
-  success: { label: '成功', type: 'success' },
-  failed: { label: '失败', type: 'danger' },
-  rejected: { label: '已驳回', type: 'info' },
-  cancelled: { label: '已取消', type: 'info' },
+const map: Record<string, { type: 'success' | 'warning' | 'danger' | 'info' | 'primary' }> = {
+  pending_approval: { type: 'warning' },
+  approved: { type: 'primary' },
+  deploying: { type: 'primary' },
+  rolling_back: { type: 'danger' },
+  success: { type: 'success' },
+  failed: { type: 'danger' },
+  rejected: { type: 'info' },
+  cancelled: { type: 'info' },
 }
 
-const view = computed(() => map[props.status] ?? { label: props.status, type: 'info' as const })
+const view = computed(() => {
+  const label = t(`releaseStatus.${props.status}`, props.status as string)
+  const entry = map[props.status]
+  return { label, type: entry?.type ?? ('info' as const) }
+})
 </script>
 
 <template>

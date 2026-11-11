@@ -2,12 +2,14 @@
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Release, Service } from '@/lib/types'
 import PublishDialog from '@/components/PublishDialog.vue'
 import ServiceBuildDialog from '@/components/ServiceBuildDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 const queryClient = useQueryClient()
@@ -48,9 +50,13 @@ function onBuildSaved() {
   void queryClient.invalidateQueries({ queryKey: ['services'] })
 }
 
-const ARTIFACT_LABEL: Record<string, string> = { image: '镜像', jar: 'JAR 包', war: 'WAR 包' }
-function artifactLabel(t: string) {
-  return ARTIFACT_LABEL[t] ?? t
+function artifactLabel(type: string) {
+  switch (type) {
+    case 'image': return t('services.artifactImage')
+    case 'jar': return t('services.artifactJar')
+    case 'war': return t('services.artifactWar')
+    default: return type
+  }
 }
 </script>
 
@@ -58,8 +64,8 @@ function artifactLabel(t: string) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">服务目录</h1>
-        <p class="page-desc">平台里可发布的服务及其在各环境的 Ansible 目标组；已发布过的服务支持一键复用配置</p>
+        <h1 class="page-title">{{ t('services.title') }}</h1>
+        <p class="page-desc">{{ t('services.desc') }}</p>
       </div>
       <div class="page-actions">
         <el-button :loading="isFetching" @click="refetch()">
@@ -84,13 +90,13 @@ function artifactLabel(t: string) {
         </div>
 
         <div class="card-meta">
-          <div class="meta-row"><span class="meta-label">负责人</span><span>{{ svc.owner }}</span></div>
-          <div class="meta-row"><span class="meta-label">Jenkins</span><span class="mono tiny">{{ svc.jenkinsJob }}</span></div>
-          <div class="meta-row"><span class="meta-label">部署方式</span><span>{{ svc.deployMode }}</span></div>
+          <div class="meta-row"><span class="meta-label">{{ t('services.owner') }}</span><span>{{ svc.owner }}</span></div>
+          <div class="meta-row"><span class="meta-label">{{ t('services.jenkins') }}</span><span class="mono tiny">{{ svc.jenkinsJob }}</span></div>
+          <div class="meta-row"><span class="meta-label">{{ t('services.deployMode') }}</span><span>{{ svc.deployMode }}</span></div>
         </div>
 
         <div class="targets">
-          <div class="targets-title tiny muted">环境目标</div>
+          <div class="targets-title tiny muted">{{ t('services.envTargets') }}</div>
           <div v-for="target in svc.targets" :key="target.env" class="target">
             <el-tag size="small" :type="target.env === 'prod' ? 'danger' : target.env === 'staging' ? 'warning' : 'info'" effect="light">
               {{ target.env }}
@@ -98,7 +104,7 @@ function artifactLabel(t: string) {
             <span class="mono tiny">{{ target.ansibleGroup }}-{{ target.env }}</span>
             <span class="tiny muted">:{{ target.port }} × {{ target.replicas }}</span>
           </div>
-          <div v-if="!svc.targets.length" class="tiny muted">未配置环境目标</div>
+          <div v-if="!svc.targets.length" class="tiny muted">{{ t('services.noTargets') }}</div>
         </div>
 
         <div class="card-foot">
@@ -108,22 +114,22 @@ function artifactLabel(t: string) {
             type="success"
             plain
             @click="openQuick(svc)"
-          >发布</el-button>
+          >{{ t('services.publish') }}</el-button>
           <div class="foot-right">
             <el-button
               v-if="auth.canWrite"
               size="small"
               text
               @click="openBuild(svc)"
-            >构建配置</el-button>
+            >{{ t('services.buildConfig') }}</el-button>
             <el-link type="primary" :underline="false" @click="$router.push({ path: '/releases', query: { serviceId: svc.id } })">
-              查看发布记录 →
+              {{ t('services.viewReleases') }}
             </el-link>
           </div>
         </div>
       </div>
 
-      <div v-if="!isLoading && !(data?.items ?? []).length" class="empty panel">暂无服务</div>
+      <div v-if="!isLoading && !(data?.items ?? []).length" class="empty panel">{{ t('services.empty') }}</div>
     </div>
 
     <PublishDialog

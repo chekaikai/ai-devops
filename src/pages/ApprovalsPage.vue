@@ -2,11 +2,13 @@
 import { computed, ref } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Approval, ApprovalList } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const queryClient = useQueryClient()
 const tab = ref<'pending' | 'approved' | 'rejected'>('pending')
@@ -26,9 +28,9 @@ async function approve(item: Approval) {
   let comment = ''
   try {
     const result = await ElMessageBox.prompt(
-      `${item.serviceName} ${item.version} → ${item.env}，通过后立即开始执行流水线。`,
-      '通过审批',
-      { confirmButtonText: '通过并发布', cancelButtonText: '取消', inputPlaceholder: '审批备注（可选）' },
+      t('approvals.approvePrompt', { name: item.serviceName, version: item.version, env: item.env }),
+      t('approvals.approveTitle'),
+      { confirmButtonText: t('approvals.approveConfirm'), cancelButtonText: t('common.cancel'), inputPlaceholder: t('approvals.approvePlaceholder') },
     )
     comment = result.value ?? ''
   } catch {
@@ -37,21 +39,21 @@ async function approve(item: Approval) {
 
   try {
     await request(`/api/approvals/${item.id}/approve`, { method: 'POST', body: { comment } })
-    ElMessage.success('已通过，流水线开始执行')
+    ElMessage.success(t('approvals.approveSuccess'))
     void queryClient.invalidateQueries({ queryKey: ['approvals'] })
     void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '审批失败')
+    ElMessage.error(e instanceof Error ? e.message : t('approvals.approveFailed'))
   }
 }
 
 async function reject(item: Approval) {
   let comment = ''
   try {
-    const result = await ElMessageBox.prompt('请填写驳回原因（至少 2 个字），提交人能看到这段说明。', '驳回发布', {
-      confirmButtonText: '确认驳回',
-      cancelButtonText: '取消',
-      inputValidator: (value) => (value && value.trim().length >= 2 ? true : '请填写驳回原因'),
+    const result = await ElMessageBox.prompt(t('approvals.rejectPrompt'), t('approvals.rejectTitle'), {
+      confirmButtonText: t('approvals.rejectConfirm'),
+      cancelButtonText: t('common.cancel'),
+      inputValidator: (value) => (value && value.trim().length >= 2 ? true : t('approvals.rejectValidator')),
     })
     comment = result.value ?? ''
   } catch {
@@ -60,10 +62,10 @@ async function reject(item: Approval) {
 
   try {
     await request(`/api/approvals/${item.id}/reject`, { method: 'POST', body: { comment } })
-    ElMessage.success('已驳回')
+    ElMessage.success(t('approvals.rejectSuccess'))
     void queryClient.invalidateQueries({ queryKey: ['approvals'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '驳回失败')
+    ElMessage.error(e instanceof Error ? e.message : t('approvals.rejectFailed'))
   }
 }
 
@@ -77,11 +79,11 @@ function fmt(value: string | null) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">审批</h1>
+        <h1 class="page-title">{{ t('approvals.title') }}</h1>
         <p class="page-desc">
-          审批人不能审批自己提交的单；管理员可自审，自审操作会标注在审计日志里
+          {{ t('approvals.desc') }}
           <el-tag v-if="data && data.pendingCount > 0" type="danger" size="small" effect="light" class="badge">
-            {{ data.pendingCount }} 条待处理
+            {{ t('approvals.pendingBadge', { n: data.pendingCount }) }}
           </el-tag>
         </p>
       </div>
@@ -94,53 +96,53 @@ function fmt(value: string | null) {
 
     <div class="panel" v-loading="isLoading">
       <el-tabs v-model="tab" class="tabs">
-        <el-tab-pane label="待审批" name="pending" />
-        <el-tab-pane label="已通过" name="approved" />
-        <el-tab-pane label="已驳回" name="rejected" />
+        <el-tab-pane :label="t('approvals.tabPending')" name="pending" />
+        <el-tab-pane :label="t('approvals.tabApproved')" name="approved" />
+        <el-tab-pane :label="t('approvals.tabRejected')" name="rejected" />
       </el-tabs>
 
       <el-table :data="items" row-key="id">
-        <el-table-column label="服务" min-width="170">
+        <el-table-column :label="t('approvals.colService')" min-width="170">
           <template #default="{ row }">
             <div class="cell-main">{{ row.serviceName }}</div>
             <div class="cell-sub mono">{{ row.serviceKey }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="版本 / 环境" width="160">
+        <el-table-column :label="t('approvals.colVersionEnv')" width="160">
           <template #default="{ row }">
             <span class="mono">{{ row.version }}</span>
             <el-tag size="small" effect="plain" class="env">{{ row.env }}</el-tag>
           </template>
         </el-table-column>
 
-        <el-table-column v-if="hasMultiLevel" label="会签进度" width="150">
+        <el-table-column v-if="hasMultiLevel" :label="t('approvals.colProgress')" width="150">
           <template #default="{ row }">
             <template v-if="row.total && row.total > 1">
-              <div class="cell-main">{{ row.levelName || '第 ' + row.seq + ' 级' }}</div>
-              <div class="cell-sub">{{ row.seq }}/{{ row.total }} 级</div>
+              <div class="cell-main">{{ row.levelName || t('approvals.level', { n: row.seq }) }}</div>
+              <div class="cell-sub">{{ t('approvals.levelOf', { seq: row.seq, total: row.total }) }}</div>
             </template>
             <template v-else>
-              <span class="tiny muted">单级</span>
+              <span class="tiny muted">{{ t('approvals.singleLevel') }}</span>
             </template>
           </template>
         </el-table-column>
 
-        <el-table-column label="发布单状态" width="120">
+        <el-table-column :label="t('approvals.colReleaseStatus')" width="120">
           <template #default="{ row }"><ReleaseStatusTag :status="row.releaseStatus" /></template>
         </el-table-column>
 
-        <el-table-column label="提交" width="160">
+        <el-table-column :label="t('approvals.colSubmit')" width="160">
           <template #default="{ row }">
             <div class="cell-main">{{ row.requestedByName }}</div>
             <div class="cell-sub">{{ fmt(row.createdAt) }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="决策" min-width="200">
+        <el-table-column :label="t('approvals.colDecision')" min-width="200">
           <template #default="{ row }">
             <template v-if="row.status === 'pending'">
-              <span class="tiny muted">等待处理</span>
+              <span class="tiny muted">{{ t('approvals.waiting') }}</span>
             </template>
             <template v-else>
               <div class="cell-main">{{ row.decidedByName }}</div>
@@ -149,20 +151,20 @@ function fmt(value: string | null) {
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="180" fixed="right">
+        <el-table-column :label="t('approvals.colActions')" width="180" fixed="right">
           <template #default="{ row }">
             <template v-if="row.status === 'pending' && auth.canApprove">
-              <el-button size="small" type="primary" @click="approve(row)">通过</el-button>
-              <el-button size="small" type="danger" plain @click="reject(row)">驳回</el-button>
+              <el-button size="small" type="primary" @click="approve(row)">{{ t('approvals.approve') }}</el-button>
+              <el-button size="small" type="danger" plain @click="reject(row)">{{ t('approvals.reject') }}</el-button>
             </template>
             <el-button size="small" text type="primary" @click="$router.push(`/releases/${row.releaseId}`)">
-              查看发布
+              {{ t('approvals.viewRelease') }}
             </el-button>
           </template>
         </el-table-column>
 
         <template #empty>
-          <div class="empty">{{ tab === 'pending' ? '没有待审批的发布单' : '暂无记录' }}</div>
+          <div class="empty">{{ tab === 'pending' ? t('approvals.emptyPending') : t('approvals.emptyRecords') }}</div>
         </template>
       </el-table>
     </div>

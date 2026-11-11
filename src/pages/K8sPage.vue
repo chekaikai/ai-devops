@@ -2,10 +2,12 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { K8sCluster, K8sSummary } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const qc = useQueryClient()
 const dialogVisible = ref(false)
@@ -60,23 +62,23 @@ function openEdit(row: K8sCluster) {
 }
 
 async function save() {
-  if (!form.name.trim()) { ElMessage.warning('请填写集群名称'); return }
+  if (!form.name.trim()) { ElMessage.warning(t('k8s.nameRequired')); return }
   if (form.authType === 'token' && (!form.apiServer.trim() || (!editingId.value && !form.token.trim()))) {
-    ElMessage.warning('Token 认证需要 API Server 地址与 Token'); return
+    ElMessage.warning(t('k8s.tokenRequired')); return
   }
   if (form.authType === 'kubeconfig' && !editingId.value && !form.kubeconfig.trim()) {
-    ElMessage.warning('请粘贴 kubeconfig 内容'); return
+    ElMessage.warning(t('k8s.kubeconfigRequired')); return
   }
   saving.value = true
   try {
     await request(editingId.value ? `/api/k8s/${editingId.value}` : '/api/k8s', {
       method: editingId.value ? 'PATCH' : 'POST', body: { ...form },
     })
-    ElMessage.success('集群配置已保存')
+    ElMessage.success(t('k8s.saved'))
     dialogVisible.value = false
     qc.invalidateQueries({ queryKey: ['k8s-clusters'] })
     refetch()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '保存失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.saveFailed')) }
   finally { saving.value = false }
 }
 
@@ -86,31 +88,31 @@ async function test(row: K8sCluster) {
     const res = await request<{ result: { ok: boolean; message: string; version: string; latencyMs: number } }>(`/api/k8s/${row.id}/test`, { method: 'POST' })
     res.result.ok ? ElMessage.success(`${res.result.message} · ${res.result.version}`) : ElMessage.warning(res.result.message)
     refetch()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '测试失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.testFailed')) }
   finally { testingId.value = '' }
 }
 
 async function remove(row: K8sCluster) {
-  try { await ElMessageBox.confirm(`确认删除集群「${row.name}」？`, '删除集群', { type: 'warning' }) } catch { return }
+  try { await ElMessageBox.confirm(t('k8s.deleteConfirm', { name: row.name }), t('k8s.deleteTitle'), { type: 'warning' }) } catch { return }
   try {
     await request(`/api/k8s/${row.id}`, { method: 'DELETE' })
     if (activeId.value === row.id) activeId.value = ''
-    ElMessage.success('已删除')
+    ElMessage.success(t('k8s.deleted'))
     refetch()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '删除失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.deleteFailed')) }
 }
 
 async function scale(row: { name: string; namespace: string; replicas: number }) {
   try {
-    const { value } = await ElMessageBox.prompt(`调整 ${row.namespace}/${row.name} 的副本数`, '扩缩容', {
-      inputValue: String(row.replicas), inputPattern: /^\d{1,3}$/, inputErrorMessage: '请输入 0-200 的整数',
+    const { value } = await ElMessageBox.prompt(t('k8s.scalePrompt', { ns: row.namespace, name: row.name }), t('k8s.scaleTitle'), {
+      inputValue: String(row.replicas), inputPattern: /^\d{1,3}$/, inputErrorMessage: t('k8s.scaleInputError'),
     })
     const replicas = Number(value)
-    if (replicas > 200) { ElMessage.warning('副本数不能超过 200'); return }
+    if (replicas > 200) { ElMessage.warning(t('k8s.scaleTooMany')); return }
     await request(`/api/k8s/${activeId.value}/deployments/${encodeURIComponent(row.name)}/scale`, {
       method: 'POST', body: { namespace: row.namespace, replicas },
     })
-    ElMessage.success(`已调整为 ${replicas} 副本`)
+    ElMessage.success(t('k8s.scaleDone', { n: replicas }))
     refetchSummary()
   } catch (e) {
     if (e instanceof Error && e.message) ElMessage.error(e.message)
@@ -119,15 +121,15 @@ async function scale(row: { name: string; namespace: string; replicas: number })
 
 async function restart(row: { name: string; namespace: string }) {
   try {
-    await ElMessageBox.confirm(`将触发 ${row.namespace}/${row.name} 的滚动重启（更新 template annotation）。`, '滚动重启', { type: 'warning' })
+    await ElMessageBox.confirm(t('k8s.restartConfirm', { ns: row.namespace, name: row.name }), t('k8s.restartTitle'), { type: 'warning' })
   } catch { return }
   try {
     await request(`/api/k8s/${activeId.value}/deployments/${encodeURIComponent(row.name)}/restart`, {
       method: 'POST', body: { namespace: row.namespace },
     })
-    ElMessage.success('已触发滚动重启')
+    ElMessage.success(t('k8s.restartDone'))
     refetchSummary()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '操作失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.opFailed')) }
 }
 
 function phaseType(phase: string) {
@@ -141,18 +143,18 @@ function phaseType(phase: string) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">K8s 集群管理</h1>
-        <p class="page-desc">纳管多集群，查看节点 / 工作负载 / Pod / 事件，受控执行扩缩容与滚动重启</p>
+        <h1 class="page-title">{{ t('k8s.title') }}</h1>
+        <p class="page-desc">{{ t('k8s.desc') }}</p>
       </div>
       <div class="page-actions">
         <el-button :loading="isFetching" @click="refetchSummary()"><el-icon><Refresh /></el-icon></el-button>
-        <el-button v-if="auth.canWrite" type="primary" @click="openCreate"><el-icon><Plus /></el-icon>添加集群</el-button>
+        <el-button v-if="auth.canWrite" type="primary" @click="openCreate"><el-icon><Plus /></el-icon>{{ t('k8s.addCluster') }}</el-button>
       </div>
     </div>
 
     <div class="grid-layout">
       <div class="panel cluster-list" v-loading="isLoading">
-        <div class="panel-title">集群列表</div>
+        <div class="panel-title">{{ t('k8s.clusterList') }}</div>
         <div
           v-for="c in data?.items ?? []"
           :key="c.id"
@@ -164,139 +166,139 @@ function phaseType(phase: string) {
             <span class="dot" :class="c.lastStatus === 'ok' ? 'ok' : c.lastStatus === 'failed' ? 'bad' : 'idle'"></span>
             {{ c.name }}
           </div>
-          <div class="cluster-sub mono">{{ c.apiServer || 'kubeconfig 内置地址' }}</div>
+          <div class="cluster-sub mono">{{ c.apiServer || t('k8s.kubeconfigAddr') }}</div>
           <div class="cluster-tags">
             <el-tag size="small" effect="plain">{{ c.authType }}</el-tag>
-            <el-tag size="small" :type="c.enabled ? 'success' : 'info'" effect="plain">{{ c.enabled ? '启用' : '停用' }}</el-tag>
+            <el-tag size="small" :type="c.enabled ? 'success' : 'info'" effect="plain">{{ c.enabled ? t('k8s.enabled') : t('k8s.disabled') }}</el-tag>
           </div>
           <div v-if="c.lastError" class="cluster-err" :title="c.lastError">{{ c.lastError }}</div>
           <div v-if="auth.canWrite" class="cluster-ops" @click.stop>
-            <el-button size="small" text type="primary" :loading="testingId === c.id" @click="test(c)">测试</el-button>
-            <el-button size="small" text @click="openEdit(c)">编辑</el-button>
-            <el-button size="small" text type="danger" @click="remove(c)">删除</el-button>
+            <el-button size="small" text type="primary" :loading="testingId === c.id" @click="test(c)">{{ t('k8s.test') }}</el-button>
+            <el-button size="small" text @click="openEdit(c)">{{ t('k8s.edit') }}</el-button>
+            <el-button size="small" text type="danger" @click="remove(c)">{{ t('k8s.delete') }}</el-button>
           </div>
         </div>
-        <div v-if="!data?.items.length" class="empty">还没有集群，点击「添加集群」粘贴 Token 或 kubeconfig</div>
+        <div v-if="!data?.items.length" class="empty">{{ t('k8s.emptyClusters') }}</div>
       </div>
 
       <div class="panel detail" v-loading="isFetching">
         <template v-if="activeCluster">
           <div class="panel-title">
-            <span>{{ activeCluster.name }} · 集群概览</span>
-            <el-select v-model="namespace" clearable filterable placeholder="全部命名空间" size="small" style="width: 190px">
+            <span>{{ activeCluster.name }} · {{ t('k8s.overview') }}</span>
+            <el-select v-model="namespace" clearable filterable :placeholder="t('k8s.allNamespaces')" size="small" style="width: 190px">
               <el-option v-for="ns in namespaces" :key="ns" :label="ns" :value="ns" />
             </el-select>
           </div>
 
           <el-alert v-if="summary?.summary.warnings.length" type="warning" :closable="false" show-icon class="warn-box">
-            <template #title>部分资源读取受限（{{ summary.summary.warnings.length }} 项）</template>
+            <template #title>{{ t('k8s.warnLimited') }}（{{ summary.summary.warnings.length }} 项）</template>
             <template #default>
               <div v-for="(w, i) in summary.summary.warnings.slice(0, 3)" :key="i" class="tiny">{{ w }}</div>
             </template>
           </el-alert>
 
           <div class="mini-stats">
-            <div><span>节点</span><strong>{{ summary?.summary.nodes.length ?? 0 }}</strong></div>
-            <div><span>命名空间</span><strong>{{ namespaces.length }}</strong></div>
+            <div><span>{{ t('k8s.nodes') }}</span><strong>{{ summary?.summary.nodes.length ?? 0 }}</strong></div>
+            <div><span>{{ t('k8s.namespaces') }}</span><strong>{{ namespaces.length }}</strong></div>
             <div><span>Deployment</span><strong>{{ summary?.summary.deployments.length ?? 0 }}</strong></div>
             <div><span>Pod</span><strong>{{ summary?.summary.pods.length ?? 0 }}</strong></div>
           </div>
 
           <el-tabs v-model="activeTab">
-            <el-tab-pane label="工作负载" name="deployments">
+            <el-tab-pane :label="t('k8s.workload')" name="deployments">
               <el-table :data="summary?.summary.deployments ?? []" size="small" max-height="380">
-                <el-table-column prop="name" label="名称" min-width="150" />
-                <el-table-column prop="namespace" label="命名空间" width="130" />
-                <el-table-column label="副本" width="110">
+                <el-table-column prop="name" :label="t('k8s.colName')" min-width="150" />
+                <el-table-column prop="namespace" :label="t('k8s.colNamespace')" width="130" />
+                <el-table-column :label="t('k8s.colReplicas')" width="110">
                   <template #default="{ row }">
                     <span :class="row.readyReplicas < row.replicas ? 'crit' : 'ok'">{{ row.readyReplicas }}/{{ row.replicas }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="镜像" min-width="200"><template #default="{ row }"><span class="mono tiny">{{ row.image }}</span></template></el-table-column>
-                <el-table-column label="状态" width="120">
+                <el-table-column :label="t('k8s.colImage')" min-width="200"><template #default="{ row }"><span class="mono tiny">{{ row.image }}</span></template></el-table-column>
+                <el-table-column :label="t('k8s.colStatus')" width="120">
                   <template #default="{ row }"><el-tag size="small" :type="row.status === 'Available' ? 'success' : 'warning'" effect="plain">{{ row.status }}</el-tag></template>
                 </el-table-column>
-                <el-table-column v-if="auth.canWrite" label="操作" width="160" fixed="right">
+                <el-table-column v-if="auth.canWrite" :label="t('k8s.colActions')" width="160" fixed="right">
                   <template #default="{ row }">
-                    <el-button size="small" text type="primary" @click="scale(row)">扩缩容</el-button>
-                    <el-button size="small" text @click="restart(row)">重启</el-button>
+                    <el-button size="small" text type="primary" @click="scale(row)">{{ t('k8s.scale') }}</el-button>
+                    <el-button size="small" text @click="restart(row)">{{ t('k8s.restart') }}</el-button>
                   </template>
                 </el-table-column>
-                <template #empty><div class="empty tiny">无工作负载或权限不足</div></template>
+                <template #empty><div class="empty tiny">{{ t('k8s.emptyWorkload') }}</div></template>
               </el-table>
             </el-tab-pane>
 
-            <el-tab-pane label="Pod" name="pods">
+            <el-tab-pane :label="t('k8s.pods')" name="pods">
               <el-table :data="summary?.summary.pods ?? []" size="small" max-height="380">
-                <el-table-column prop="name" label="名称" min-width="210"><template #default="{ row }"><span class="mono">{{ row.name }}</span></template></el-table-column>
-                <el-table-column prop="namespace" label="命名空间" width="120" />
-                <el-table-column prop="node" label="节点" width="150" />
-                <el-table-column label="状态" width="110"><template #default="{ row }"><el-tag size="small" :type="phaseType(row.phase)" effect="plain">{{ row.phase }}</el-tag></template></el-table-column>
-                <el-table-column prop="ready" label="就绪" width="80" />
-                <el-table-column prop="restarts" label="重启" width="80" />
-                <template #empty><div class="empty tiny">无 Pod</div></template>
+                <el-table-column prop="name" :label="t('k8s.colName')" min-width="210"><template #default="{ row }"><span class="mono">{{ row.name }}</span></template></el-table-column>
+                <el-table-column prop="namespace" :label="t('k8s.colNamespace')" width="120" />
+                <el-table-column prop="node" :label="t('k8s.colNode')" width="150" />
+                <el-table-column :label="t('k8s.colStatus')" width="110"><template #default="{ row }"><el-tag size="small" :type="phaseType(row.phase)" effect="plain">{{ row.phase }}</el-tag></template></el-table-column>
+                <el-table-column prop="ready" :label="t('k8s.colReady')" width="80" />
+                <el-table-column prop="restarts" :label="t('k8s.colRestarts')" width="80" />
+                <template #empty><div class="empty tiny">{{ t('k8s.emptyPods') }}</div></template>
               </el-table>
             </el-tab-pane>
 
-            <el-tab-pane label="节点" name="nodes">
+            <el-tab-pane :label="t('k8s.nodes')" name="nodes">
               <el-table :data="summary?.summary.nodes ?? []" size="small" max-height="380">
-                <el-table-column prop="name" label="节点" min-width="180" />
-                <el-table-column label="状态" width="100"><template #default="{ row }"><el-tag size="small" :type="row.status === 'Ready' ? 'success' : 'danger'" effect="plain">{{ row.status }}</el-tag></template></el-table-column>
-                <el-table-column label="角色" width="140"><template #default="{ row }">{{ row.roles.join(', ') }}</template></el-table-column>
-                <el-table-column prop="internalIp" label="内网 IP" width="140" />
-                <el-table-column prop="cpu" label="CPU" width="80" />
-                <el-table-column prop="memory" label="内存" width="110" />
-                <el-table-column prop="version" label="版本" min-width="130" />
-                <template #empty><div class="empty tiny">无节点数据（通常需要 cluster 级 RBAC）</div></template>
+                <el-table-column prop="name" :label="t('k8s.colNode')" min-width="180" />
+                <el-table-column :label="t('k8s.colStatus')" width="100"><template #default="{ row }"><el-tag size="small" :type="row.status === 'Ready' ? 'success' : 'danger'" effect="plain">{{ row.status }}</el-tag></template></el-table-column>
+                <el-table-column :label="t('k8s.colRole')" width="140"><template #default="{ row }">{{ row.roles.join(', ') }}</template></el-table-column>
+                <el-table-column prop="internalIp" :label="t('k8s.colInternalIp')" width="140" />
+                <el-table-column prop="cpu" :label="t('k8s.colCpu')" width="80" />
+                <el-table-column prop="memory" :label="t('k8s.colMemory')" width="110" />
+                <el-table-column prop="version" :label="t('k8s.colVersion')" min-width="130" />
+                <template #empty><div class="empty tiny">{{ t('k8s.emptyNodes') }}</div></template>
               </el-table>
             </el-tab-pane>
 
-            <el-tab-pane label="事件" name="events">
+            <el-tab-pane :label="t('k8s.events')" name="events">
               <el-table :data="summary?.summary.events ?? []" size="small" max-height="380">
-                <el-table-column label="类型" width="90"><template #default="{ row }"><el-tag size="small" :type="row.type === 'Warning' ? 'warning' : 'info'" effect="plain">{{ row.type }}</el-tag></template></el-table-column>
-                <el-table-column prop="reason" label="原因" width="140" />
-                <el-table-column prop="name" label="对象" min-width="160" />
-                <el-table-column prop="message" label="消息" min-width="260" show-overflow-tooltip />
-                <el-table-column prop="lastSeen" label="时间" width="170" />
-                <template #empty><div class="empty tiny">近期无事件</div></template>
+                <el-table-column :label="t('k8s.colType')" width="90"><template #default="{ row }"><el-tag size="small" :type="row.type === 'Warning' ? 'warning' : 'info'" effect="plain">{{ row.type }}</el-tag></template></el-table-column>
+                <el-table-column prop="reason" :label="t('k8s.colReason')" width="140" />
+                <el-table-column prop="name" :label="t('k8s.colObject')" min-width="160" />
+                <el-table-column prop="message" :label="t('k8s.colMessage')" min-width="260" show-overflow-tooltip />
+                <el-table-column prop="lastSeen" :label="t('k8s.colTime')" width="170" />
+                <template #empty><div class="empty tiny">{{ t('k8s.emptyEvents') }}</div></template>
               </el-table>
             </el-tab-pane>
           </el-tabs>
         </template>
-        <div v-else class="empty">从左侧选择一个集群查看详情</div>
+        <div v-else class="empty">{{ t('k8s.selectClusterHint') }}</div>
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑集群' : '添加 K8s 集群'" width="600px" destroy-on-close>
+    <el-dialog v-model="dialogVisible" :title="editingId ? t('k8s.editCluster') : t('k8s.addClusterTitle')" width="600px" destroy-on-close>
       <el-form label-position="top">
         <div class="form-grid">
-          <el-form-item label="集群名称"><el-input v-model="form.name" placeholder="prod-shanghai" /></el-form-item>
-          <el-form-item label="认证方式">
+          <el-form-item :label="t('k8s.clusterName')"><el-input v-model="form.name" placeholder="prod-shanghai" /></el-form-item>
+          <el-form-item :label="t('k8s.authType')">
             <el-select v-model="form.authType" style="width: 100%">
-              <el-option label="ServiceAccount Token" value="token" />
-              <el-option label="粘贴 kubeconfig" value="kubeconfig" />
+              <el-option :label="t('k8s.tokenAuth')" value="token" />
+              <el-option :label="t('k8s.kubeconfigAuth')" value="kubeconfig" />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item v-if="form.authType === 'token'" label="API Server 地址">
+        <el-form-item v-if="form.authType === 'token'" :label="t('k8s.apiServer')">
           <el-input v-model="form.apiServer" placeholder="https://10.0.0.1:6443" />
         </el-form-item>
-        <el-form-item v-if="form.authType === 'token'" label="ServiceAccount Token">
-          <el-input v-model="form.token" type="textarea" :rows="3" :placeholder="editingId ? '留空表示不修改' : '需要能读取 nodes / pods / deployments 的 RBAC 权限'" />
+        <el-form-item v-if="form.authType === 'token'" :label="t('k8s.serviceAccountToken')">
+          <el-input v-model="form.token" type="textarea" :rows="3" :placeholder="editingId ? t('k8s.leaveEmpty') : t('k8s.tokenRbacHint')" />
         </el-form-item>
-        <el-form-item v-else label="kubeconfig 内容">
-          <el-input v-model="form.kubeconfig" type="textarea" :rows="7" class="mono" :placeholder="editingId ? '留空表示不修改' : 'apiVersion: v1\nclusters: ...\nusers: ...'" />
-          <div class="tiny muted">仅支持 token 型 kubeconfig；客户端证书认证请改用 ServiceAccount Token。</div>
+        <el-form-item v-else :label="t('k8s.kubeconfigContent')">
+          <el-input v-model="form.kubeconfig" type="textarea" :rows="7" class="mono" :placeholder="editingId ? t('k8s.leaveEmpty') : 'apiVersion: v1\nclusters: ...\nusers: ...'" />
+          <div class="tiny muted">{{ t('k8s.kubeconfigOnlyToken') }}</div>
         </el-form-item>
         <div class="form-grid">
-          <el-form-item label="默认命名空间"><el-input v-model="form.defaultNamespace" placeholder="default" /></el-form-item>
-          <el-form-item label="跳过 TLS 校验（内网自签）"><el-switch v-model="form.skipTlsVerify" /></el-form-item>
+          <el-form-item :label="t('k8s.defaultNamespace')"><el-input v-model="form.defaultNamespace" placeholder="default" /></el-form-item>
+          <el-form-item :label="t('k8s.skipTls')"><el-switch v-model="form.skipTlsVerify" /></el-form-item>
         </div>
-        <el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item>
+        <el-form-item :label="t('k8s.enable')"><el-switch v-model="form.enabled" /></el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button @click="dialogVisible = false">{{ t('k8s.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="save">{{ t('k8s.save') }}</el-button>
       </template>
     </el-dialog>
   </div>

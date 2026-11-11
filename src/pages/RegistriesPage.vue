@@ -3,10 +3,12 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { ImageRegistry, RegistryImage, RegistryTag } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const router = useRouter()
 const queryClient = useQueryClient()
@@ -48,11 +50,11 @@ function openEdit(row: ImageRegistry) {
 
 async function submit() {
   if (!form.name.trim() || !form.url.trim()) {
-    ElMessage.warning('请填写仓库名称与地址')
+    ElMessage.warning(t('registries.nameUrlRequired'))
     return
   }
   if (!/^https?:\/\//i.test(form.url.trim()) && !/^[\w.-]+(:\d+)?(\/|$)/.test(form.url.trim())) {
-    ElMessage.warning('仓库地址请填 https://host 或 host:5000')
+    ElMessage.warning(t('registries.urlFormatInvalid'))
     return
   }
   saving.value = true
@@ -64,16 +66,16 @@ async function submit() {
     }
     if (editing.value) {
       await request(`/api/registries/${editing.value.id}`, { method: 'PATCH', body: payload })
-      ElMessage.success('镜像仓库已更新')
+      ElMessage.success(t('registries.updated'))
     } else {
       await request('/api/registries', { method: 'POST', body: payload })
-      ElMessage.success('镜像仓库已添加，建议先测试连接')
+      ElMessage.success(t('registries.added'))
     }
     dialogVisible.value = false
     await queryClient.invalidateQueries({ queryKey: ['registries'] })
     await queryClient.invalidateQueries({ queryKey: ['registry-options'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+    ElMessage.error(e instanceof Error ? e.message : t('registries.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -85,41 +87,41 @@ async function testConnection(row: ImageRegistry) {
       `/api/registries/${row.id}/test`, { method: 'POST' },
     )
     if (result.ok) ElMessage.success(`${result.message}（${result.latencyMs}ms）`)
-    else ElMessage.warning(`连接失败：${result.message}`)
+    else ElMessage.warning(t('registries.connectFailed', { msg: result.message }))
     void refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '测试失败')
+    ElMessage.error(e instanceof Error ? e.message : t('registries.testFailed'))
   }
 }
 
 async function makeDefault(row: ImageRegistry) {
   try {
     await request(`/api/registries/${row.id}/default`, { method: 'POST' })
-    ElMessage.success(`已将「${row.name}」设为默认镜像来源`)
+    ElMessage.success(t('registries.setDefaultDone', { name: row.name }))
     await queryClient.invalidateQueries({ queryKey: ['registries'] })
     await queryClient.invalidateQueries({ queryKey: ['registry-options'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '设置失败')
+    ElMessage.error(e instanceof Error ? e.message : t('registries.setDefaultFailed'))
   }
 }
 
 async function remove(row: ImageRegistry) {
   try {
     await ElMessageBox.confirm(
-      `删除后发布表单将不再能选用「${row.name}」，已发布的历史记录不受影响。`,
-      '确认删除镜像仓库',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+      t('registries.deleteConfirm', { name: row.name }),
+      t('registries.deleteTitle'),
+      { type: 'warning', confirmButtonText: t('common.delete'), cancelButtonText: t('common.cancel') },
     )
   } catch {
     return
   }
   try {
     await request(`/api/registries/${row.id}`, { method: 'DELETE' })
-    ElMessage.success('已删除')
+    ElMessage.success(t('registries.deleted'))
     await queryClient.invalidateQueries({ queryKey: ['registries'] })
     await queryClient.invalidateQueries({ queryKey: ['registry-options'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '删除失败')
+    ElMessage.error(e instanceof Error ? e.message : t('registries.deleteFailed'))
   }
 }
 
@@ -184,7 +186,7 @@ function publishWithTag(tag: RegistryTag) {
   if (/^v?\d+\.\d+\.\d+([-+][\w.]+)?$/.test(tag.name)) {
     query.version = tag.name
   } else {
-    ElMessage.info(`「${tag.name}」不是语义化版本，已打开发布表单，请手动填写版本号`)
+    ElMessage.info(t('registries.notSemver', { name: tag.name }))
   }
   browseVisible.value = false
   void router.push({ path: '/releases', query })
@@ -206,8 +208,8 @@ function fmt(value: string | null) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">镜像仓库</h1>
-        <p class="page-desc">纳管 Docker Registry V2 / Harbor，浏览镜像与 tag；发布时可直接选用已有制品，跳过重复构建</p>
+        <h1 class="page-title">{{ t('registries.title') }}</h1>
+        <p class="page-desc">{{ t('registries.desc') }}</p>
       </div>
       <div class="page-actions">
         <el-button :loading="isFetching" @click="refetch()">
@@ -215,7 +217,7 @@ function fmt(value: string | null) {
         </el-button>
         <el-button v-if="auth.canWrite" type="primary" @click="openCreate">
           <el-icon><Plus /></el-icon>
-          <span>添加仓库</span>
+          <span>{{ t('registries.addRegistry') }}</span>
         </el-button>
       </div>
     </div>
@@ -225,63 +227,63 @@ function fmt(value: string | null) {
       :closable="false"
       show-icon
       class="tip"
-      title="凭据加密保存，接口只返回「是否已配置」"
-      description="标记为「演示」的仓库不连接外部系统，镜像与 tag 均为示例数据；录入真实仓库后会自动成为默认来源。"
+      :title="t('registries.credTipTitle')"
+      :description="t('registries.credTipDesc')"
     />
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="items" row-key="id">
-        <el-table-column label="仓库" min-width="190">
+        <el-table-column :label="t('registries.colRegistry')" min-width="190">
           <template #default="{ row }">
             <div class="cell-main">
               {{ row.name }}
-              <el-tag v-if="row.demo" size="small" type="info" effect="plain" class="ml">演示</el-tag>
-              <el-tag v-if="row.isDefault" size="small" type="success" effect="light" class="ml">默认</el-tag>
+              <el-tag v-if="row.demo" size="small" type="info" effect="plain" class="ml">{{ t('registries.demo') }}</el-tag>
+              <el-tag v-if="row.isDefault" size="small" type="success" effect="light" class="ml">{{ t('registries.default') }}</el-tag>
             </div>
             <div class="cell-sub mono">{{ row.url }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="类型" width="130">
+        <el-table-column :label="t('registries.colType')" width="130">
           <template #default="{ row }">
             <el-tag size="small" effect="plain">{{ row.kind === 'harbor' ? 'Harbor' : 'Registry V2' }}</el-tag>
           </template>
         </el-table-column>
 
-        <el-table-column label="项目 / 镜像前缀" min-width="180">
+        <el-table-column :label="t('registries.colPrefix')" min-width="180">
           <template #default="{ row }"><span class="mono tiny">{{ row.imagePrefix }}</span></template>
         </el-table-column>
 
-        <el-table-column label="凭据" width="100">
+        <el-table-column :label="t('registries.colCredential')" width="100">
           <template #default="{ row }">
             <el-tag size="small" :type="row.hasCredential ? 'success' : 'info'" effect="plain">
-              {{ row.hasCredential ? '已配置' : '匿名' }}
+              {{ row.hasCredential ? t('registries.configured') : t('registries.anonymous') }}
             </el-tag>
           </template>
         </el-table-column>
 
-        <el-table-column label="连接状态" width="150">
+        <el-table-column :label="t('registries.colStatus')" width="150">
           <template #default="{ row }">
             <el-tag size="small" :type="statusType(row.lastStatus)" effect="light">
-              {{ row.lastStatus === 'ok' ? '连接正常' : row.lastStatus === 'failed' ? '连接失败' : '未测试' }}
+              {{ row.lastStatus === 'ok' ? t('registries.ok') : row.lastStatus === 'failed' ? t('registries.failed') : t('registries.untested') }}
             </el-tag>
             <div class="cell-sub">{{ fmt(row.lastCheckedAt) }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column :label="t('registries.colActions')" width="300" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" text type="primary" @click="openBrowse(row)">浏览镜像</el-button>
-            <el-button size="small" text type="primary" @click="testConnection(row)">测试连接</el-button>
+            <el-button size="small" text type="primary" @click="openBrowse(row)">{{ t('registries.browse') }}</el-button>
+            <el-button size="small" text type="primary" @click="testConnection(row)">{{ t('registries.test') }}</el-button>
             <template v-if="auth.canWrite">
-              <el-button v-if="!row.isDefault" size="small" text @click="makeDefault(row)">设为默认</el-button>
-              <el-button size="small" text @click="openEdit(row)">编辑</el-button>
-              <el-button size="small" text type="danger" @click="remove(row)">删除</el-button>
+              <el-button v-if="!row.isDefault" size="small" text @click="makeDefault(row)">{{ t('registries.setDefault') }}</el-button>
+              <el-button size="small" text @click="openEdit(row)">{{ t('registries.edit') }}</el-button>
+              <el-button size="small" text type="danger" @click="remove(row)">{{ t('registries.delete') }}</el-button>
             </template>
           </template>
         </el-table-column>
 
-        <template #empty><div class="empty">还没有镜像仓库，点击右上角添加</div></template>
+        <template #empty><div class="empty">{{ t('registries.empty') }}</div></template>
       </el-table>
       <div v-if="items.some((i) => i.lastError)" class="error-line">
         <span v-for="i in items.filter((x) => x.lastError)" :key="i.id" class="tiny">
@@ -293,47 +295,47 @@ function fmt(value: string | null) {
     <!-- 新增 / 编辑 -->
     <el-dialog
       v-model="dialogVisible"
-      :title="editing ? '编辑镜像仓库' : '添加镜像仓库'"
+      :title="editing ? t('registries.editRegistry') : t('registries.addRegistryTitle')"
       width="560px"
       destroy-on-close
     >
       <el-form label-position="top">
         <div class="form-grid">
-          <el-form-item label="名称">
-            <el-input v-model="form.name" placeholder="例如：生产 Harbor" />
+          <el-form-item :label="t('registries.name')">
+            <el-input v-model="form.name" :placeholder="t('registries.namePlaceholder')" />
           </el-form-item>
-          <el-form-item label="类型">
+          <el-form-item :label="t('registries.type')">
             <el-select v-model="form.kind" style="width: 100%">
               <el-option label="Docker Registry V2" value="docker" />
               <el-option label="Harbor" value="harbor" />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="仓库地址">
+        <el-form-item :label="t('registries.address')">
           <el-input v-model="form.url" placeholder="https://harbor.example.com 或 10.0.0.8:5000" class="mono" />
-          <div class="hint">不带协议时默认按 http:// 访问；HTTPS 自签证书请勾选跳过 TLS 校验。</div>
+          <div class="hint">{{ t('registries.addressHint') }}</div>
         </el-form-item>
         <div class="form-grid">
-          <el-form-item label="用户名">
-            <el-input v-model="form.username" autocomplete="off" placeholder="匿名仓库可留空" />
+          <el-form-item :label="t('registries.username')">
+            <el-input v-model="form.username" autocomplete="off" :placeholder="t('registries.usernamePlaceholder')" />
           </el-form-item>
-          <el-form-item label="密码 / Token">
+          <el-form-item :label="t('registries.password')">
             <el-input
               v-model="form.password"
               type="password"
               show-password
               autocomplete="new-password"
-              :placeholder="editing ? '留空表示不修改' : '匿名仓库可留空'"
+              :placeholder="editing ? t('registries.leaveEmpty') : t('registries.usernamePlaceholder')"
             />
           </el-form-item>
         </div>
-        <el-form-item label="默认项目 / 命名空间（可选）">
-          <el-input v-model="form.project" placeholder="例如 library；Harbor 留空则读取全部项目" />
-          <div class="hint">发布表单会用它拼出「仓库域名/项目/服务名」镜像地址。</div>
+        <el-form-item :label="t('registries.project')">
+          <el-input v-model="form.project" :placeholder="t('registries.projectPlaceholder')" />
+          <div class="hint">{{ t('registries.projectHint') }}</div>
         </el-form-item>
         <div class="switch-row">
-          <el-switch v-model="form.insecureTls" active-text="跳过 TLS 校验" />
-          <el-switch v-model="form.enabled" active-text="启用" />
+          <el-switch v-model="form.insecureTls" :active-text="t('registries.skipTls')" />
+          <el-switch v-model="form.enabled" :active-text="t('registries.enable')" />
         </div>
         <el-alert
           v-if="form.insecureTls"
@@ -341,36 +343,36 @@ function fmt(value: string | null) {
           :closable="false"
           show-icon
           class="mt"
-          title="已关闭证书校验"
-          description="仅建议用于内网自签证书环境，凭据可能在不安全的链路上传输。"
+          :title="t('registries.tlsOffTitle')"
+          :description="t('registries.tlsOffDesc')"
         />
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="submit">保存</el-button>
+        <el-button @click="dialogVisible = false">{{ t('registries.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="submit">{{ t('registries.save') }}</el-button>
       </template>
     </el-dialog>
 
     <!-- 镜像与 tag 浏览 -->
-    <el-drawer v-model="browseVisible" :title="`镜像浏览 · ${browseRegistry?.name ?? ''}`" size="760px">
+    <el-drawer v-model="browseVisible" :title="t('registries.browseTitle', { name: browseRegistry?.name ?? '' })" size="760px">
       <el-alert
         v-if="browseRegistry?.demo"
         type="info"
         :closable="false"
         show-icon
         class="mb"
-        title="演示数据"
-        description="下面是示例镜像与 tag，未连接任何外部仓库；添加真实仓库后这里会展示实际制品。"
+        :title="t('registries.demoTitle')"
+        :description="t('registries.demoDesc')"
       />
       <div class="browse-layout">
         <div class="browse-col">
           <div class="browse-head">
-            <span>镜像</span>
+            <span>{{ t('registries.images') }}</span>
             <el-button size="small" text :loading="imagesLoading" @click="refetchImages()">
               <el-icon><Refresh /></el-icon>
             </el-button>
           </div>
-          <el-input v-model="imageKeyword" placeholder="搜索镜像名" clearable size="small" class="mb" />
+          <el-input v-model="imageKeyword" :placeholder="t('registries.searchImage')" clearable size="small" class="mb" />
           <div v-loading="imagesLoading" class="browse-list">
             <div
               v-for="img in filteredImages"
@@ -380,16 +382,16 @@ function fmt(value: string | null) {
               @click="selectedImage = img.name"
             >
               <div class="mono browse-name">{{ img.name }}</div>
-              <div class="tiny muted">{{ img.artifactCount ? img.artifactCount + ' 个制品' : '—' }} · {{ fmt(img.updatedAt) }}</div>
+              <div class="tiny muted">{{ img.artifactCount ? t('registries.artifacts', { n: img.artifactCount }) : '—' }} · {{ fmt(img.updatedAt) }}</div>
             </div>
-            <div v-if="!imagesLoading && !filteredImages.length" class="empty">没有镜像</div>
+            <div v-if="!imagesLoading && !filteredImages.length" class="empty">{{ t('registries.noImages') }}</div>
           </div>
         </div>
 
         <div class="browse-col">
           <div class="browse-head">
-            <span>Tag{{ selectedImage ? ` · ${selectedImage}` : '' }}</span>
-            <el-tag v-if="tagData?.items?.[0]?.demo" size="small" type="info" effect="plain">演示</el-tag>
+            <span>{{ t('registries.tags') }}{{ selectedImage ? ` · ${selectedImage}` : '' }}</span>
+            <el-tag v-if="tagData?.items?.[0]?.demo" size="small" type="info" effect="plain">{{ t('registries.demo') }}</el-tag>
           </div>
           <div v-loading="tagsLoading" class="browse-list">
             <div v-for="tag in tagData?.items ?? []" :key="tag.name" class="browse-item tag-item">
@@ -398,11 +400,11 @@ function fmt(value: string | null) {
                 <div class="tiny muted">{{ tag.digest || '—' }} · {{ fmt(tag.pushedAt) }}</div>
               </div>
               <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="publishWithTag(tag)">
-                用此 tag 发布
+                {{ t('registries.publishWithTag') }}
               </el-button>
             </div>
-            <div v-if="!selectedImage" class="empty">先在左侧选择一个镜像</div>
-            <div v-else-if="!tagsLoading && !(tagData?.items ?? []).length" class="empty">该镜像暂无 tag</div>
+            <div v-if="!selectedImage" class="empty">{{ t('registries.selectImageFirst') }}</div>
+            <div v-else-if="!tagsLoading && !(tagData?.items ?? []).length" class="empty">{{ t('registries.noTags') }}</div>
           </div>
         </div>
       </div>

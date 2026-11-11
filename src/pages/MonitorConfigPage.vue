@@ -3,10 +3,12 @@ import { computed, reactive, ref } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Datasource, MonitorPanel, MetricSeries } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const router = useRouter()
 const qc = useQueryClient()
@@ -47,9 +49,9 @@ async function runQuery() {
     if (tryDsId.value) params.set('datasourceId', tryDsId.value)
     const res = await request<{ items: MetricSeries[] }>(`/api/monitoring/query?${params}`)
     tryResult.value = res.items
-    ElMessage.success(`查询成功，返回 ${res.items.length} 条时间序列`)
+    ElMessage.success(t('monitorConfig.querySuccess', { n: res.items.length }))
   } catch (e) {
-    tryError.value = e instanceof Error ? e.message : '查询失败'
+    tryError.value = e instanceof Error ? e.message : t('monitorConfig.queryFailed')
   } finally {
     trying.value = false
   }
@@ -65,7 +67,7 @@ function openDs(row?: Datasource) {
 
 async function saveDs() {
   if (!dsForm.name.trim() || !dsForm.baseUrl.trim()) {
-    ElMessage.warning('请填写名称与 Prometheus 地址')
+    ElMessage.warning(t('monitorConfig.dsRequired'))
     return
   }
   saving.value = true
@@ -73,12 +75,12 @@ async function saveDs() {
     await request(editingDs.value ? `/api/monitoring/datasources/${editingDs.value}` : '/api/monitoring/datasources', {
       method: editingDs.value ? 'PATCH' : 'POST', body: { ...dsForm },
     })
-    ElMessage.success('数据源已保存')
+    ElMessage.success(t('monitorConfig.dsSaved'))
     dsVisible.value = false
     qc.invalidateQueries({ queryKey: ['prom-datasources'] })
     refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+    ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -91,7 +93,7 @@ async function testDs(row: Datasource) {
     res.result.ok ? ElMessage.success(res.result.message) : ElMessage.warning(res.result.message)
     refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '测试失败')
+    ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.testFailed'))
   } finally {
     testingId.value = ''
   }
@@ -99,15 +101,15 @@ async function testDs(row: Datasource) {
 
 async function removeDs(row: Datasource) {
   try {
-    await ElMessageBox.confirm(`删除「${row.name}」会同时删除它下面的 ${row.panelCount} 个面板。`, '删除数据源', { type: 'warning' })
+    await ElMessageBox.confirm(t('monitorConfig.deleteConfirm', { name: row.name, count: row.panelCount }), t('monitorConfig.deleteTitle'), { type: 'warning' })
   } catch { return }
   try {
     await request(`/api/monitoring/datasources/${row.id}`, { method: 'DELETE' })
-    ElMessage.success('已删除')
+    ElMessage.success(t('monitorConfig.deleted'))
     qc.invalidateQueries({ queryKey: ['prom-datasources'] })
     qc.invalidateQueries({ queryKey: ['monitor-panels'] })
     refetch()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '删除失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.deleteFailed')) }
 }
 
 function openPanel(row?: MonitorPanel) {
@@ -123,7 +125,7 @@ function openPanel(row?: MonitorPanel) {
 
 async function savePanel() {
   if (!panelForm.datasourceId || !panelForm.title.trim() || !panelForm.query.trim()) {
-    ElMessage.warning('请填写数据源、标题与 PromQL 表达式')
+    ElMessage.warning(t('monitorConfig.panelRequired'))
     return
   }
   saving.value = true
@@ -136,19 +138,19 @@ async function savePanel() {
     await request(editingPanel.value ? `/api/monitoring/panels/${editingPanel.value}` : '/api/monitoring/panels', {
       method: editingPanel.value ? 'PATCH' : 'POST', body,
     })
-    ElMessage.success('面板已保存')
+    ElMessage.success(t('monitorConfig.panelSaved'))
     panelVisible.value = false
     qc.invalidateQueries({ queryKey: ['monitor-panels'] })
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '保存失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.saveFailed')) }
   finally { saving.value = false }
 }
 
 async function removePanel(row: MonitorPanel) {
   try {
     await request(`/api/monitoring/panels/${row.id}`, { method: 'DELETE' })
-    ElMessage.success('已删除')
+    ElMessage.success(t('monitorConfig.deleted'))
     qc.invalidateQueries({ queryKey: ['monitor-panels'] })
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '删除失败') }
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.deleteFailed')) }
 }
 
 const dsName = (id: string) => dsData.value?.items.find((d) => d.id === id)?.name ?? '—'
@@ -159,148 +161,148 @@ const previewPoints = computed(() => tryResult.value?.[0]?.points ?? [])
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">自定义监控</h1>
-        <p class="page-desc">填入 Prometheus 地址即可查询数据、编排面板，并自动出现在监控大屏上</p>
+        <h1 class="page-title">{{ t('monitorConfig.title') }}</h1>
+        <p class="page-desc">{{ t('monitorConfig.desc') }}</p>
       </div>
       <div class="page-actions">
-        <el-button @click="router.push('/monitor')"><el-icon><DataLine /></el-icon>查看大屏</el-button>
-        <el-button v-if="auth.canWrite" type="primary" @click="openDs()"><el-icon><Plus /></el-icon>新增数据源</el-button>
+        <el-button @click="router.push('/monitor')"><el-icon><DataLine /></el-icon>{{ t('monitorConfig.viewScreen') }}</el-button>
+        <el-button v-if="auth.canWrite" type="primary" @click="openDs()"><el-icon><Plus /></el-icon>{{ t('monitorConfig.addDatasource') }}</el-button>
       </div>
     </div>
 
     <div class="grid-2">
       <div class="panel" v-loading="isLoading">
-        <div class="panel-title">Prometheus 数据源</div>
+        <div class="panel-title">{{ t('monitorConfig.promDatasource') }}</div>
         <el-table :data="dsData?.items ?? []" row-key="id" size="small">
-          <el-table-column label="名称 / 地址" min-width="190">
+          <el-table-column :label="t('monitorConfig.colNameAddr')" min-width="190">
             <template #default="{ row }">
-              <div class="cell-main">{{ row.name }} <el-tag v-if="row.isDefault" size="small" type="primary" effect="plain">默认</el-tag></div>
+              <div class="cell-main">{{ row.name }} <el-tag v-if="row.isDefault" size="small" type="primary" effect="plain">{{ t('monitorConfig.defaultTag') }}</el-tag></div>
               <div class="cell-sub mono">{{ row.baseUrl }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="100">
+          <el-table-column :label="t('monitorConfig.colStatus')" width="100">
             <template #default="{ row }">
               <el-tag size="small" :type="row.lastStatus === 'ok' ? 'success' : row.lastStatus === 'failed' ? 'danger' : 'info'" effect="light">{{ row.lastStatus }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="面板" width="60"><template #default="{ row }">{{ row.panelCount }}</template></el-table-column>
-          <el-table-column label="操作" width="180" fixed="right">
+          <el-table-column :label="t('monitorConfig.colPanels')" width="60"><template #default="{ row }">{{ row.panelCount }}</template></el-table-column>
+          <el-table-column :label="t('monitorConfig.colActions')" width="180" fixed="right">
             <template #default="{ row }">
-              <el-button size="small" text type="primary" :loading="testingId === row.id" @click="testDs(row)">测试</el-button>
-              <el-button v-if="auth.canWrite" size="small" text @click="openDs(row)">编辑</el-button>
-              <el-button v-if="auth.canWrite" size="small" text type="danger" @click="removeDs(row)">删除</el-button>
+              <el-button size="small" text type="primary" :loading="testingId === row.id" @click="testDs(row)">{{ t('monitorConfig.test') }}</el-button>
+              <el-button v-if="auth.canWrite" size="small" text @click="openDs(row)">{{ t('monitorConfig.edit') }}</el-button>
+              <el-button v-if="auth.canWrite" size="small" text type="danger" @click="removeDs(row)">{{ t('monitorConfig.delete') }}</el-button>
             </template>
           </el-table-column>
-          <template #empty><div class="empty">还没有数据源，先填一个 Prometheus 地址</div></template>
+          <template #empty><div class="empty">{{ t('monitorConfig.emptyDatasource') }}</div></template>
         </el-table>
       </div>
 
       <div class="panel">
         <div class="panel-title">
-          <span>PromQL 试跑</span>
-          <span class="tiny muted">验证表达式有数据后再存成面板</span>
+          <span>{{ t('monitorConfig.promqlTry') }}</span>
+          <span class="tiny muted">{{ t('monitorConfig.promqlTryHint') }}</span>
         </div>
         <div class="try-row">
-          <el-select v-model="tryDsId" clearable placeholder="默认数据源" style="width: 160px">
+          <el-select v-model="tryDsId" clearable :placeholder="t('monitorConfig.defaultDatasource')" style="width: 160px">
             <el-option v-for="d in dsData?.items ?? []" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
           <el-input v-model="tryExpr" placeholder="up{job='node'}" class="mono" @keyup.enter="runQuery" />
-          <el-button type="primary" :loading="trying" @click="runQuery">执行</el-button>
+          <el-button type="primary" :loading="trying" @click="runQuery">{{ t('monitorConfig.run') }}</el-button>
         </div>
         <el-alert v-if="tryError" type="error" :title="tryError" :closable="false" show-icon class="try-alert" />
         <div v-else-if="tryResult" class="try-result">
-          <div class="tiny muted">返回 {{ tryResult.length }} 条序列 · 首个序列 {{ previewPoints.length }} 个点</div>
+          <div class="tiny muted">{{ t('monitorConfig.seriesCount', { n: tryResult.length }) }} · {{ t('monitorConfig.firstSeries', { n: previewPoints.length }) }}</div>
           <div v-for="(s, idx) in tryResult.slice(0, 4)" :key="idx" class="series-line">
             <span class="mono">{{ Object.entries(s.labels).map(([k, v]) => k + '=' + v).join(', ') || '(scalar)' }}</span>
             <strong>{{ s.value.toFixed(2) }}</strong>
           </div>
-          <div v-if="!tryResult.length" class="empty">表达式执行成功，但没有返回数据</div>
+          <div v-if="!tryResult.length" class="empty">{{ t('monitorConfig.emptyResult') }}</div>
         </div>
-        <div v-else class="empty">输入表达式并点击执行</div>
+        <div v-else class="empty">{{ t('monitorConfig.enterExpr') }}</div>
       </div>
     </div>
 
     <div class="panel">
       <div class="panel-title">
-        <span>监控面板（大屏按此顺序渲染）</span>
-        <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="openPanel()"><el-icon><Plus /></el-icon>新增面板</el-button>
+        <span>{{ t('monitorConfig.panelsTitle') }}</span>
+        <el-button v-if="auth.canWrite" size="small" type="primary" plain @click="openPanel()"><el-icon><Plus /></el-icon>{{ t('monitorConfig.addPanel') }}</el-button>
       </div>
       <el-table :data="panelData?.items ?? []" row-key="id" size="small">
-        <el-table-column prop="sort" label="排序" width="70" />
-        <el-table-column prop="title" label="标题" min-width="140" />
-        <el-table-column label="数据源" min-width="130"><template #default="{ row }">{{ dsName(row.datasourceId) }}</template></el-table-column>
-        <el-table-column label="PromQL" min-width="240"><template #default="{ row }"><span class="mono tiny">{{ row.query }}</span></template></el-table-column>
-        <el-table-column label="告警阈值" width="150">
-          <template #default="{ row }"><span class="tiny muted">警告 {{ row.warn || '—' }} / 严重 {{ row.crit || '—' }}</span></template>
+        <el-table-column prop="sort" :label="t('monitorConfig.colSort')" width="70" />
+        <el-table-column prop="title" :label="t('monitorConfig.colTitle')" min-width="140" />
+        <el-table-column :label="t('monitorConfig.colDatasource')" min-width="130"><template #default="{ row }">{{ dsName(row.datasourceId) }}</template></el-table-column>
+        <el-table-column :label="t('monitorConfig.colPromql')" min-width="240"><template #default="{ row }"><span class="mono tiny">{{ row.query }}</span></template></el-table-column>
+        <el-table-column :label="t('monitorConfig.colThreshold')" width="150">
+          <template #default="{ row }"><span class="tiny muted">{{ t('monitorConfig.warning') }} {{ row.warn || '—' }} / {{ t('monitorConfig.critical') }} {{ row.crit || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="130" fixed="right">
+        <el-table-column :label="t('monitorConfig.colActions')" width="130" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="auth.canWrite" size="small" text @click="openPanel(row)">编辑</el-button>
-            <el-button v-if="auth.canWrite" size="small" text type="danger" @click="removePanel(row)">删除</el-button>
+            <el-button v-if="auth.canWrite" size="small" text @click="openPanel(row)">{{ t('monitorConfig.edit') }}</el-button>
+            <el-button v-if="auth.canWrite" size="small" text type="danger" @click="removePanel(row)">{{ t('monitorConfig.delete') }}</el-button>
           </template>
         </el-table-column>
-        <template #empty><div class="empty">还没有面板，添加一个后即可在监控大屏看到实时曲线</div></template>
+        <template #empty><div class="empty">{{ t('monitorConfig.emptyPanels') }}</div></template>
       </el-table>
     </div>
 
-    <el-dialog v-model="dsVisible" :title="editingDs ? '编辑数据源' : '新增 Prometheus 数据源'" width="520px" destroy-on-close>
+    <el-dialog v-model="dsVisible" :title="editingDs ? t('monitorConfig.editDatasource') : t('monitorConfig.addDatasourceTitle')" width="520px" destroy-on-close>
       <el-form label-position="top">
         <div class="form-grid">
-          <el-form-item label="名称"><el-input v-model="dsForm.name" placeholder="prod-prometheus" /></el-form-item>
-          <el-form-item label="认证方式">
+          <el-form-item :label="t('monitorConfig.name')"><el-input v-model="dsForm.name" placeholder="prod-prometheus" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.authType')">
             <el-select v-model="dsForm.authType" style="width: 100%">
-              <el-option label="无认证" value="none" />
-              <el-option label="Basic" value="basic" />
-              <el-option label="Bearer Token" value="bearer" />
+              <el-option :label="t('monitorConfig.authNone')" value="none" />
+              <el-option :label="t('monitorConfig.authBasic')" value="basic" />
+              <el-option :label="t('monitorConfig.authBearer')" value="bearer" />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="Prometheus 地址">
-          <el-input v-model="dsForm.baseUrl" placeholder="http://10.0.0.9:9090（不带协议会自动补 http://）" />
+        <el-form-item :label="t('monitorConfig.promAddr')">
+          <el-input v-model="dsForm.baseUrl" :placeholder="t('monitorConfig.promAddrPlaceholder')" />
         </el-form-item>
         <template v-if="dsForm.authType !== 'none'">
-          <el-form-item v-if="dsForm.authType === 'basic'" label="用户名"><el-input v-model="dsForm.username" /></el-form-item>
-          <el-form-item :label="dsForm.authType === 'basic' ? '密码' : 'Bearer Token'">
-            <el-input v-model="dsForm.secret" type="password" show-password :placeholder="editingDs ? '留空表示不修改' : ''" />
+          <el-form-item v-if="dsForm.authType === 'basic'" :label="t('monitorConfig.username')"><el-input v-model="dsForm.username" /></el-form-item>
+          <el-form-item :label="dsForm.authType === 'basic' ? t('monitorConfig.password') : t('monitorConfig.authBearer')">
+            <el-input v-model="dsForm.secret" type="password" show-password :placeholder="editingDs ? t('k8s.leaveEmpty') : ''" />
           </el-form-item>
         </template>
         <div class="form-grid">
-          <el-form-item label="设为默认"><el-switch v-model="dsForm.isDefault" /></el-form-item>
-          <el-form-item label="启用"><el-switch v-model="dsForm.enabled" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.setDefault')"><el-switch v-model="dsForm.isDefault" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.enable')"><el-switch v-model="dsForm.enabled" /></el-form-item>
         </div>
       </el-form>
       <template #footer>
-        <el-button @click="dsVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveDs">保存</el-button>
+        <el-button @click="dsVisible = false">{{ t('monitorConfig.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="saveDs">{{ t('monitorConfig.save') }}</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="panelVisible" :title="editingPanel ? '编辑面板' : '新增监控面板'" width="520px" destroy-on-close>
+    <el-dialog v-model="panelVisible" :title="editingPanel ? t('monitorConfig.editPanel') : t('monitorConfig.addPanelTitle')" width="520px" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="数据源">
+        <el-form-item :label="t('monitorConfig.datasource')">
           <el-select v-model="panelForm.datasourceId" style="width: 100%">
             <el-option v-for="d in dsData?.items ?? []" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="标题"><el-input v-model="panelForm.title" placeholder="集群 CPU 使用率" /></el-form-item>
-        <el-form-item label="PromQL 表达式"><el-input v-model="panelForm.query" class="mono" placeholder="100 - avg(irate(node_cpu_seconds_total{mode='idle'}[5m])) * 100" /></el-form-item>
+        <el-form-item :label="t('monitorConfig.titleField')"><el-input v-model="panelForm.title" placeholder="集群 CPU 使用率" /></el-form-item>
+        <el-form-item :label="t('monitorConfig.promqlExpr')"><el-input v-model="panelForm.query" class="mono" placeholder="100 - avg(irate(node_cpu_seconds_total{mode='idle'}[5m])) * 100" /></el-form-item>
         <div class="form-grid">
-          <el-form-item label="单位"><el-input v-model="panelForm.unit" placeholder="% / MB / req/s" /></el-form-item>
-          <el-form-item label="图表类型">
+          <el-form-item :label="t('monitorConfig.unit')"><el-input v-model="panelForm.unit" placeholder="% / MB / req/s" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.chartType')">
             <el-select v-model="panelForm.kind" style="width: 100%">
-              <el-option label="折线图" value="line" /><el-option label="数字卡片" value="stat" /><el-option label="仪表盘" value="gauge" />
+              <el-option :label="t('monitorConfig.chartLine')" value="line" /><el-option :label="t('monitorConfig.chartStat')" value="stat" /><el-option :label="t('monitorConfig.chartGauge')" value="gauge" />
             </el-select>
           </el-form-item>
         </div>
         <div class="form-grid three">
-          <el-form-item label="排序"><el-input-number v-model="panelForm.sort" :min="0" :max="99" /></el-form-item>
-          <el-form-item label="警告阈值"><el-input-number v-model="panelForm.warn" :min="0" :precision="1" /></el-form-item>
-          <el-form-item label="严重阈值"><el-input-number v-model="panelForm.crit" :min="0" :precision="1" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.sort')"><el-input-number v-model="panelForm.sort" :min="0" :max="99" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.warnThreshold')"><el-input-number v-model="panelForm.warn" :min="0" :precision="1" /></el-form-item>
+          <el-form-item :label="t('monitorConfig.critThreshold')"><el-input-number v-model="panelForm.crit" :min="0" :precision="1" /></el-form-item>
         </div>
       </el-form>
       <template #footer>
-        <el-button @click="panelVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="savePanel">保存</el-button>
+        <el-button @click="panelVisible = false">{{ t('monitorConfig.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="savePanel">{{ t('monitorConfig.save') }}</el-button>
       </template>
     </el-dialog>
   </div>

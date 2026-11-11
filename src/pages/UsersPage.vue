@@ -2,27 +2,29 @@
 import { computed, reactive, ref } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Role, UserAccount, UserList } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const qc = useQueryClient()
 
-const roleOptions: { value: Role; label: string }[] = [
-  { value: 'admin', label: '管理员' },
-  { value: 'operator', label: '运维' },
-  { value: 'approver', label: '审批人' },
-  { value: 'viewer', label: '只读' },
-]
+const roleOptions = computed<{ value: Role; label: string }[]>(() => [
+  { value: 'admin', label: t('users.roleAdmin') },
+  { value: 'operator', label: t('users.roleOperator') },
+  { value: 'approver', label: t('users.roleApprover') },
+  { value: 'viewer', label: t('users.roleViewer') },
+])
 
 /** 与后端 httpapi.RequireRole / identity.Role 的规则一一对应，改动时要同步。 */
-const roleMatrix = [
-  { role: '管理员', view: '支持', write: '支持', approve: '支持（可自审）', users: '支持', audit: '支持', desc: '平台全部权限，可维护账号与分配角色' },
-  { role: '运维', view: '支持', write: '支持', approve: '不支持', users: '不支持', audit: '不支持', desc: '主机 / 发布 / 配置 / 集成 / 监控 / K8s 的增删改' },
-  { role: '审批人', view: '支持', write: '不支持', approve: '支持（不可自审）', users: '不支持', audit: '不支持', desc: '只负责发布单审批，受职责分离约束' },
-  { role: '只读', view: '支持', write: '不支持', approve: '不支持', users: '不支持', audit: '不支持', desc: '仅查看，不能发起任何变更' },
-]
+const roleMatrix = computed(() => [
+  { role: t('users.roleAdmin'), view: t('users.supported'), write: t('users.supported'), approve: t('users.selfApprove'), users: t('users.supported'), audit: t('users.supported'), desc: t('users.roleAdminDesc') },
+  { role: t('users.roleOperator'), view: t('users.supported'), write: t('users.supported'), approve: t('users.notSupported'), users: t('users.notSupported'), audit: t('users.notSupported'), desc: t('users.roleOperatorDesc') },
+  { role: t('users.roleApprover'), view: t('users.supported'), write: t('users.notSupported'), approve: t('users.noSelfApprove'), users: t('users.notSupported'), audit: t('users.notSupported'), desc: t('users.roleApproverDesc') },
+  { role: t('users.roleViewer'), view: t('users.supported'), write: t('users.notSupported'), approve: t('users.notSupported'), users: t('users.notSupported'), audit: t('users.notSupported'), desc: t('users.roleViewerDesc') },
+])
 
 const { data, isLoading, isFetching, refetch } = useQuery({
   queryKey: ['users'],
@@ -61,8 +63,8 @@ function openEdit(row: UserAccount) {
 }
 
 async function save() {
-  if (!form.email.trim() || !form.name.trim()) { ElMessage.warning('请填写邮箱和姓名'); return }
-  if (!editingId.value && form.password.length < 8) { ElMessage.warning('初始密码至少 8 个字符'); return }
+  if (!form.email.trim() || !form.name.trim()) { ElMessage.warning(t('users.emailNameRequired')); return }
+  if (!editingId.value && form.password.length < 8) { ElMessage.warning(t('users.pwTooShort')); return }
   saving.value = true
   try {
     const body = editingId.value
@@ -71,12 +73,12 @@ async function save() {
     await request(editingId.value ? `/api/users/${editingId.value}` : '/api/users', {
       method: editingId.value ? 'PATCH' : 'POST', body,
     })
-    ElMessage.success(editingId.value ? '账号已更新' : '账号已创建')
+    ElMessage.success(editingId.value ? t('users.accountUpdated') : t('users.accountCreated'))
     dialogVisible.value = false
     void refetch()
     void qc.invalidateQueries({ queryKey: ['audit'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+    ElMessage.error(e instanceof Error ? e.message : t('users.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -84,7 +86,7 @@ async function save() {
 
 function openReset(row: UserAccount) {
   if (isSelf(row)) {
-    ElMessage.info('修改自己的密码请用右上角头像菜单里的「修改我的密码」')
+    ElMessage.info(t('users.resetSelfHint'))
     return
   }
   pwTarget.value = row
@@ -94,17 +96,17 @@ function openReset(row: UserAccount) {
 
 async function submitReset() {
   if (!pwTarget.value) return
-  if (newPassword.value.length < 8) { ElMessage.warning('新密码至少 8 个字符'); return }
+  if (newPassword.value.length < 8) { ElMessage.warning(t('users.newPwTooShort')); return }
   pwSaving.value = true
   try {
     await request(`/api/users/${pwTarget.value.id}/password`, {
       method: 'POST', body: { password: newPassword.value },
     })
-    ElMessage.success(`已重置 ${pwTarget.value.name} 的密码，该账号需重新登录`)
+    ElMessage.success(t('users.pwReset', { name: pwTarget.value.name }))
     pwVisible.value = false
     void qc.invalidateQueries({ queryKey: ['audit'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '重置失败')
+    ElMessage.error(e instanceof Error ? e.message : t('users.resetFailed'))
   } finally {
     pwSaving.value = false
   }
@@ -113,17 +115,17 @@ async function submitReset() {
 async function remove(row: UserAccount) {
   try {
     await ElMessageBox.confirm(
-      `确认删除账号「${row.name}（${row.email}）」？删除后该账号立即无法登录，历史操作审计仍会保留。`,
-      '删除账号', { type: 'warning', confirmButtonText: '确认删除' },
+      t('users.deleteConfirm', { name: row.name, email: row.email }),
+      t('users.deleteTitle'), { type: 'warning', confirmButtonText: t('users.confirmDelete') },
     )
   } catch { return }
   try {
     await request(`/api/users/${row.id}`, { method: 'DELETE' })
-    ElMessage.success('已删除')
+    ElMessage.success(t('users.deleted'))
     void refetch()
     void qc.invalidateQueries({ queryKey: ['audit'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '删除失败')
+    ElMessage.error(e instanceof Error ? e.message : t('users.deleteFailed'))
   }
 }
 
@@ -147,69 +149,69 @@ function fmt(value: string) {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">用户与权限</h1>
-        <p class="page-desc">创建账号、修改资料、分配角色、重置密码。所有变更都会写入操作审计。</p>
+        <h1 class="page-title">{{ t('users.title') }}</h1>
+        <p class="page-desc">{{ t('users.desc') }}</p>
       </div>
       <div class="page-actions">
         <el-button :loading="isFetching" @click="refetch()"><el-icon><Refresh /></el-icon></el-button>
-        <el-button type="primary" @click="openCreate"><el-icon><Plus /></el-icon>新建账号</el-button>
+        <el-button type="primary" @click="openCreate"><el-icon><Plus /></el-icon>{{ t('users.newAccount') }}</el-button>
       </div>
     </div>
 
     <div class="panel role-panel">
-      <div class="section-title">角色权限对照</div>
+      <div class="section-title">{{ t('users.roleMatrixTitle') }}</div>
       <el-table :data="roleMatrix" size="small" class="matrix">
-        <el-table-column prop="role" label="角色" width="100" />
-        <el-table-column prop="view" label="查看" width="90" />
-        <el-table-column prop="write" label="变更操作" width="100" />
-        <el-table-column prop="approve" label="审批" width="140" />
-        <el-table-column prop="users" label="用户管理" width="100" />
-        <el-table-column prop="audit" label="操作审计" width="100" />
-        <el-table-column prop="desc" label="说明" min-width="220" />
+        <el-table-column prop="role" :label="t('users.colRole')" width="100" />
+        <el-table-column prop="view" :label="t('users.colView')" width="90" />
+        <el-table-column prop="write" :label="t('users.colWrite')" width="100" />
+        <el-table-column prop="approve" :label="t('users.colApprove')" width="140" />
+        <el-table-column prop="users" :label="t('users.colUsers')" width="100" />
+        <el-table-column prop="audit" :label="t('users.colAudit')" width="100" />
+        <el-table-column prop="desc" :label="t('users.colDesc')" min-width="220" />
       </el-table>
-      <div class="hint">角色变更后该账号的全部会话立即失效，需重新登录；系统始终保留至少一个管理员。</div>
+      <div class="hint">{{ t('users.roleChangeHint') }}</div>
     </div>
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="items" row-key="id">
-        <el-table-column label="姓名" min-width="130">
+        <el-table-column :label="t('users.colName')" min-width="130">
           <template #default="{ row }">
             <span class="cell-main">{{ row.name }}</span>
-            <el-tag v-if="isSelf(row)" size="small" effect="plain" class="self">当前登录</el-tag>
+            <el-tag v-if="isSelf(row)" size="small" effect="plain" class="self">{{ t('users.currentLogin') }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="email" label="登录邮箱" min-width="210" />
-        <el-table-column label="角色 / 权限" width="140">
+        <el-table-column prop="email" :label="t('users.colEmail')" min-width="210" />
+        <el-table-column :label="t('users.colRolePerm')" width="140">
           <template #default="{ row }">
             <el-tag :type="roleTag(row.role)" size="small" effect="light">{{ row.roleLabel }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="创建时间" width="180">
+        <el-table-column :label="t('users.colCreatedAt')" width="180">
           <template #default="{ row }"><span class="cell-sub">{{ fmt(row.createdAt) }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="260" fixed="right">
+        <el-table-column :label="t('users.colActions')" width="260" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" @click="openEdit(row)">编辑 / 分配权限</el-button>
-            <el-button size="small" :disabled="isSelf(row)" @click="openReset(row)">重置密码</el-button>
-            <el-button size="small" type="danger" plain :disabled="isSelf(row)" @click="remove(row)">删除</el-button>
+            <el-button size="small" @click="openEdit(row)">{{ t('users.editPerm') }}</el-button>
+            <el-button size="small" :disabled="isSelf(row)" @click="openReset(row)">{{ t('users.resetPassword') }}</el-button>
+            <el-button size="small" type="danger" plain :disabled="isSelf(row)" @click="remove(row)">{{ t('users.delete') }}</el-button>
           </template>
         </el-table-column>
-        <template #empty><div class="empty">暂无账号</div></template>
+        <template #empty><div class="empty">{{ t('users.empty') }}</div></template>
       </el-table>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑账号与权限' : '新建账号'" width="480px" append-to-body>
+    <el-dialog v-model="dialogVisible" :title="editingId ? t('users.editAccount') : t('users.newAccountTitle')" width="480px" append-to-body>
       <el-form label-width="92px" @submit.prevent="save">
-        <el-form-item label="登录邮箱" required>
+        <el-form-item :label="t('users.email')" required>
           <el-input v-model="form.email" placeholder="name@example.com" autocomplete="off" />
         </el-form-item>
-        <el-form-item label="姓名" required>
-          <el-input v-model="form.name" placeholder="显示名" autocomplete="off" />
+        <el-form-item :label="t('users.name')" required>
+          <el-input v-model="form.name" :placeholder="t('users.namePlaceholder')" autocomplete="off" />
         </el-form-item>
-        <el-form-item v-if="!editingId" label="初始密码" required>
-          <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 个字符" />
+        <el-form-item v-if="!editingId" :label="t('users.initPassword')" required>
+          <el-input v-model="form.password" type="password" show-password autocomplete="new-password" :placeholder="t('users.pwPlaceholder')" />
         </el-form-item>
-        <el-form-item label="角色 / 权限" required>
+        <el-form-item :label="t('users.rolePerm')" required>
           <el-select v-model="form.role" style="width: 100%">
             <el-option
               v-for="opt in roleOptions" :key="opt.value"
@@ -219,20 +221,20 @@ function fmt(value: string) {
         </el-form-item>
       </el-form>
       <div v-if="editingSelf && auth.isAdmin" class="hint">
-        不能取消自己的管理员权限；如需改自己的密码，请用右上角头像菜单。
+        {{ t('users.selfDowngradeHint') }}
       </div>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button @click="dialogVisible = false">{{ t('users.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="save">{{ t('users.save') }}</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="pwVisible" title="重置登录密码" width="420px" append-to-body>
-      <p class="hint">目标账号：{{ pwTarget?.name }}（{{ pwTarget?.email }}）<br />重置后该账号的全部会话立即失效，需重新登录。</p>
-      <el-input v-model="newPassword" type="password" show-password placeholder="新密码，至少 8 个字符" />
+    <el-dialog v-model="pwVisible" :title="t('users.resetTitle')" width="420px" append-to-body>
+      <p class="hint">{{ t('users.resetTarget', { name: pwTarget?.name, email: pwTarget?.email }) }}<br />{{ t('users.resetHint') }}</p>
+      <el-input v-model="newPassword" type="password" show-password :placeholder="t('users.newPwPlaceholder')" />
       <template #footer>
-        <el-button @click="pwVisible = false">取消</el-button>
-        <el-button type="primary" :loading="pwSaving" @click="submitReset">确认重置</el-button>
+        <el-button @click="pwVisible = false">{{ t('users.cancel') }}</el-button>
+        <el-button type="primary" :loading="pwSaving" @click="submitReset">{{ t('users.confirmReset') }}</el-button>
       </template>
     </el-dialog>
   </div>
