@@ -18,9 +18,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/httpx"
 )
 
-// kubeConfig 只保留纳管需要用到的三块：server、CA、token。
-// 证书登录（client-certificate-data）在内网集群里较少见，
-// 明确返回可解释的提示，而不是假装支持然后连不上。
+// kubeConfig 只保留纳管需要用到的几块：server、CA、token、客户端证书。
 type kubeConfig struct {
 	Clusters []struct {
 		Name    string `yaml:"name"`
@@ -35,6 +33,7 @@ type kubeConfig struct {
 		User struct {
 			Token                 string `yaml:"token"`
 			ClientCertificateData string `yaml:"client-certificate-data"`
+			ClientKeyData         string `yaml:"client-key-data"`
 		} `yaml:"user"`
 	} `yaml:"users"`
 	CurrentContext string `yaml:"current-context"`
@@ -48,7 +47,7 @@ type kubeConfig struct {
 }
 
 // resolveAuth 把「token 直接填」与「粘贴 kubeconfig」统一成同一个连接参数结构。
-func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM string, skipTLS bool, err error) {
+func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM, clientCertPEM, clientKeyPEM string, skipTLS bool, err error) {
 	baseURL, bearer, caPEM, skipTLS = row.APIServer, token, row.CACert, row.SkipTLSVerify
 	if row.AuthType != "kubeconfig" {
 		return
@@ -56,7 +55,7 @@ func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM string, s
 
 	var cfg kubeConfig
 	if err = yaml.Unmarshal([]byte(row.Kubeconfig), &cfg); err != nil {
-		return "", "", "", false, fmt.Errorf("kubeconfig 不是合法 YAML: %w", err)
+		return "", "", "", "", "", false, fmt.Errorf("kubeconfig 不是合法 YAML: %w", err)
 	}
 	clusterName, userName := "", ""
 	for _, c := range cfg.Contexts {
@@ -73,7 +72,7 @@ func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM string, s
 			if c.Cluster.CertificateAuthorityData != "" {
 				raw, decErr := base64.StdEncoding.DecodeString(c.Cluster.CertificateAuthorityData)
 				if decErr != nil {
-					return "", "", "", false, fmt.Errorf("kubeconfig 的 CA 证书不是合法 base64: %w", decErr)
+					return "", "", "", "", "", false, fmt.Errorf("kubeconfig 的 CA 证书不是合法 base64: %w", decErr)
 				}
 				caPEM = string(raw)
 			}
@@ -86,17 +85,29 @@ func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM string, s
 			if u.User.Token != "" {
 				bearer = u.User.Token
 			}
-			if u.User.ClientCertificateData != "" && u.User.Token == "" {
-				return "", "", "", false, fmt.Errorf("该 kubeconfig 使用客户端证书认证，当前仅支持 token 认证；请改用 ServiceAccount Token")
+			// 客户端证书认证：cert 与 key 成对出现，解 base64 后交给 httpx 做 mTLS。
+			if u.User.ClientCertificateData != "" || u.User.ClientKeyData != "" {
+				if u.User.ClientCertificateData == "" || u.User.ClientKeyData == "" {
+					return "", "", "", "", "", false, fmt.Errorf("该 kubeconfig 的客户端证书不完整（client-certificate-data 与 client-key-data 必须成对提供）")
+				}
+				certRaw, decErr := base64.StdEncoding.DecodeString(u.User.ClientCertificateData)
+				if decErr != nil {
+					return "", "", "", "", "", false, fmt.Errorf("kubeconfig 的客户端证书不是合法 base64: %w", decErr)
+				}
+				keyRaw, decErr := base64.StdEncoding.DecodeString(u.User.ClientKeyData)
+				if decErr != nil {
+					return "", "", "", "", "", false, fmt.Errorf("kubeconfig 的客户端私钥不是合法 base64: %w", decErr)
+				}
+				clientCertPEM, clientKeyPEM = string(certRaw), string(keyRaw)
 			}
 			break
 		}
 	}
 	if strings.TrimSpace(baseURL) == "" {
-		return "", "", "", false, fmt.Errorf("kubeconfig 里没有找到 API Server 地址")
+		return "", "", "", "", "", false, fmt.Errorf("kubeconfig 里没有找到 API Server 地址")
 	}
-	if strings.TrimSpace(bearer) == "" {
-		return "", "", "", false, fmt.Errorf("kubeconfig 里没有找到 ServiceAccount Token")
+	if strings.TrimSpace(bearer) == "" && strings.TrimSpace(clientCertPEM) == "" {
+		return "", "", "", "", "", false, fmt.Errorf("kubeconfig 里既没有 ServiceAccount Token，也没有客户端证书")
 	}
 	return
 }
@@ -107,23 +118,27 @@ type Client struct {
 
 	// 流式日志读取需要重放连接参数，因此保留解析后的认证信息。
 	// 仅供 StreamLogs 内部使用，不对外暴露。
-	baseURL string
-	bearer  string
-	caPEM   string
-	skipTLS bool
+	baseURL      string
+	bearer       string
+	caPEM        string
+	clientCert   string
+	clientKey    string
+	skipTLS      bool
 }
 
 func NewClient(row ClusterRow, token string) (*Client, error) {
-	base, bearer, caPEM, skipTLS, err := resolveAuth(row, token)
+	base, bearer, caPEM, clientCert, clientKey, skipTLS, err := resolveAuth(row, token)
 	if err != nil {
 		return nil, err
 	}
 	httpClient, err := httpx.New(base, httpx.Options{
-		Timeout:      20 * time.Second,
-		InsecureTLS:  skipTLS,
-		Bearer:       bearer,
-		CACertPEM:    caPEM,
-		MaxBodyBytes: 16 << 20,
+		Timeout:       20 * time.Second,
+		InsecureTLS:   skipTLS,
+		Bearer:        bearer,
+		CACertPEM:     caPEM,
+		ClientCertPEM: clientCert,
+		ClientKeyPEM:  clientKey,
+		MaxBodyBytes:  16 << 20,
 	})
 	if err != nil {
 		return nil, err
@@ -133,7 +148,8 @@ func NewClient(row ClusterRow, token string) (*Client, error) {
 		ns = "default"
 	}
 	return &Client{http: httpClient, DefaultNamespace: ns,
-		baseURL: base, bearer: bearer, caPEM: caPEM, skipTLS: skipTLS}, nil
+		baseURL: base, bearer: bearer, caPEM: caPEM,
+		clientCert: clientCert, clientKey: clientKey, skipTLS: skipTLS}, nil
 }
 
 // RawClusterConn 描述一个「不从数据库来」的集群连接参数，
@@ -901,6 +917,13 @@ func (c *Client) streamClient() (*http.Client, error) {
 			return nil, fmt.Errorf("CA 证书不是合法的 PEM")
 		}
 		tlsConfig.RootCAs = pool
+	}
+	if strings.TrimSpace(c.clientCert) != "" || strings.TrimSpace(c.clientKey) != "" {
+		cert, err := tls.X509KeyPair([]byte(c.clientCert), []byte(c.clientKey))
+		if err != nil {
+			return nil, fmt.Errorf("客户端证书或私钥不是合法的 PEM: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig}
 	return &http.Client{Transport: transport, Timeout: 0}, nil

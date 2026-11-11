@@ -31,7 +31,11 @@ type Options struct {
 	BasicPass   string
 	Bearer      string
 	CACertPEM   string
-	Headers     map[string]string
+	// ClientCertPEM / ClientKeyPEM 是 mTLS 客户端证书。用于 K8s 用
+	// client-certificate-data / client-key-data 认证的内网集群。
+	ClientCertPEM string
+	ClientKeyPEM  string
+	Headers       map[string]string
 	// MaxBodyBytes 限制响应体大小，避免一个几 GB 的日志把内存打爆。
 	MaxBodyBytes int64
 }
@@ -91,6 +95,16 @@ func New(rawBase string, opts Options) (*Client, error) {
 			return nil, fmt.Errorf("CA 证书不是合法的 PEM")
 		}
 		tlsConfig.RootCAs = pool
+	}
+	if strings.TrimSpace(opts.ClientCertPEM) != "" || strings.TrimSpace(opts.ClientKeyPEM) != "" {
+		if strings.TrimSpace(opts.ClientCertPEM) == "" || strings.TrimSpace(opts.ClientKeyPEM) == "" {
+			return nil, fmt.Errorf("客户端证书与私钥必须同时提供")
+		}
+		cert, err := tls.X509KeyPair([]byte(opts.ClientCertPEM), []byte(opts.ClientKeyPEM))
+		if err != nil {
+			return nil, fmt.Errorf("客户端证书或私钥不是合法的 PEM: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	transport := &http.Transport{
