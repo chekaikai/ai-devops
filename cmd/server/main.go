@@ -36,16 +36,17 @@ func run() error {
 	log := logging.New(cfg.LogLevel, cfg.Env)
 	log.Info("配置加载完成",
 		"env", cfg.Env,
-		"database", cfg.DatabasePath,
+		"database", store.RedactDSN(cfg.DatabaseDSN),
 		"adapterMode", cfg.Adapters.Mode,
 		"metricsBackend", cfg.Adapters.Metrics.Backend,
 	)
 
-	// 启动阶段给数据库 15 秒，超过说明磁盘或文件锁有问题，没必要继续等。
-	bootCtx, cancelBoot := context.WithTimeout(context.Background(), 15*time.Second)
+	// 启动阶段给数据库 75 秒：store.Open 内部会以 2 秒间隔等待 MySQL 就绪
+	// （容器编排下数据库往往比应用晚启动），这里只作为最终上限。
+	bootCtx, cancelBoot := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancelBoot()
 
-	db, err := store.Open(bootCtx, cfg.DatabasePath)
+	db, err := store.Open(bootCtx, cfg.DatabaseDSN)
 	if err != nil {
 		return err
 	}

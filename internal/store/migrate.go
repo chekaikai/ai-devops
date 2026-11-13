@@ -14,8 +14,10 @@ import (
 // 迁移文件编译进二进制：部署时不需要额外携带 SQL 目录，
 // 也不会出现「代码是新的、迁移文件忘了拷」这种事故。
 //
-//go:embed migrations/*.sql
+//go:embed migrations_mysql/*.sql
 var migrationsFS embed.FS
+
+const migrationsDir = "migrations_mysql"
 
 type migration struct {
 	version int
@@ -23,9 +25,20 @@ type migration struct {
 	sql     string
 }
 
-// migrate 按版本号顺序应用未执行的迁移。每个迁移单独一个事务，
-// 中途失败时已成功的部分保留，重跑会从断点继续。
+// migrate 按版本号顺序应用未执行的迁移。
+//
+// 与 SQLite 版本的区别：MySQL 的 DDL 会隐式提交，不能再把「整份迁移 + 版本记录」
+// 包进一个事务里假装原子。这里改为逐条执行，全部成功后才记录版本；中途失败时
+// 已执行的 DDL 会保留，人工修好后重跑即可（语句都写成幂等或只执行一次）。
+//
+// 多副本同时启动时用 MySQL 命名锁串行化迁移，避免两个实例同时建表。
 func migrate(ctx context.Context, db *DB) error {
+	unlock, err := acquireMigrationLock(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	list, err := loadMigrations()
 	if err != nil {
 		return err
@@ -33,10 +46,11 @@ func migrate(ctx context.Context, db *DB) error {
 
 	if _, err := db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version    INTEGER PRIMARY KEY,
-			name       TEXT NOT NULL,
-			applied_at TEXT NOT NULL
-		)
+			version    INT          NOT NULL,
+			name       VARCHAR(191) NOT NULL,
+			applied_at VARCHAR(40)  NOT NULL,
+			PRIMARY KEY (version)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 	`); err != nil {
 		return fmt.Errorf("创建迁移记录表失败: %w", err)
 	}
@@ -58,23 +72,48 @@ func migrate(ctx context.Context, db *DB) error {
 	return nil
 }
 
-func applyMigration(ctx context.Context, db *DB, m migration) error {
-	tx, err := db.BeginTx(ctx, nil)
+// acquireMigrationLock 用 MySQL 的 GET_LOCK 做跨进程互斥。
+// 锁随连接释放，因此必须让 GET_LOCK 与 RELEASE_LOCK 走同一条连接：
+// database/sql 不保证这一点，所以这里单独取一条连接，执行完再归还。
+func acquireMigrationLock(ctx context.Context, db *DB) (func(), error) {
+	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("迁移 v%d 开启事务失败: %w", m.version, err)
+		return nil, fmt.Errorf("获取迁移锁连接失败: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-		return fmt.Errorf("迁移 v%d(%s) 执行失败: %w", m.version, m.name, err)
+	var got int
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('ops_platform_schema_migration', 30)`).Scan(&got); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("获取迁移锁失败: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx,
+	if got != 1 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("获取迁移锁超时：另一个实例可能正在执行迁移")
+	}
+
+	return func() {
+		_, _ = conn.ExecContext(context.Background(), `SELECT RELEASE_LOCK('ops_platform_schema_migration')`)
+		_ = conn.Close()
+	}, nil
+}
+
+func applyMigration(ctx context.Context, db *DB, m migration) error {
+	statements, err := splitStatements(m.sql)
+	if err != nil {
+		return fmt.Errorf("迁移 v%d(%s) 解析失败: %w", m.version, m.name, err)
+	}
+	for i, stmt := range statements {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("迁移 v%d(%s) 第 %d 条语句执行失败: %w", m.version, m.name, i+1, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx,
 		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
 		m.version, m.name, time.Now().UTC().Format(time.RFC3339),
 	); err != nil {
 		return fmt.Errorf("迁移 v%d 记录版本失败: %w", m.version, err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 func appliedVersions(ctx context.Context, db *DB) (map[int]struct{}, error) {
@@ -95,9 +134,9 @@ func appliedVersions(ctx context.Context, db *DB) (map[int]struct{}, error) {
 	return out, rows.Err()
 }
 
-// loadMigrations 解析 migrations/ 下的文件名，约定为 <4 位版本号>_<名称>.sql。
+// loadMigrations 解析 migrations_mysql/ 下的文件名，约定为 <4 位版本号>_<名称>.sql。
 func loadMigrations() ([]migration, error) {
-	entries, err := migrationsFS.ReadDir("migrations")
+	entries, err := migrationsFS.ReadDir(migrationsDir)
 	if err != nil {
 		return nil, fmt.Errorf("读取迁移目录失败: %w", err)
 	}
@@ -116,7 +155,7 @@ func loadMigrations() ([]migration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("迁移文件版本号不是数字: %s", entry.Name())
 		}
-		body, err := migrationsFS.ReadFile("migrations/" + entry.Name())
+		body, err := migrationsFS.ReadFile(migrationsDir + "/" + entry.Name())
 		if err != nil {
 			return nil, fmt.Errorf("读取迁移文件失败: %s: %w", entry.Name(), err)
 		}
@@ -132,4 +171,88 @@ func loadMigrations() ([]migration, error) {
 		}
 	}
 	return list, nil
+}
+
+// splitStatements 把迁移文件切成单条语句。
+//
+// MySQL 驱动默认不允许一次执行多条语句（multiStatements），而 DDL 又会隐式提交，
+// 所以逐条执行最可控。切分时识别单引号、双引号、反引号字符串以及三种注释，
+// 避免把字符串里的分号或注释里的分号误当语句结束。
+func splitStatements(sqlText string) ([]string, error) {
+	var (
+		out     []string
+		current strings.Builder
+		quote   rune // 0 表示不在字符串内
+	)
+
+	runes := []rune(sqlText)
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+
+		if quote != 0 {
+			current.WriteRune(ch)
+			if ch == '\\' && quote != '`' && i+1 < len(runes) {
+				// MySQL 字符串支持反斜杠转义，连下一个字符一起吞掉。
+				i++
+				current.WriteRune(runes[i])
+				continue
+			}
+			if ch == quote {
+				// 连续两个引号是转义，不算结束。
+				if i+1 < len(runes) && runes[i+1] == quote {
+					i++
+					current.WriteRune(runes[i])
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+
+		switch {
+		case ch == '\'' || ch == '"' || ch == '`':
+			quote = ch
+			current.WriteRune(ch)
+
+		case ch == '-' && i+1 < len(runes) && runes[i+1] == '-' &&
+			(i+2 >= len(runes) || runes[i+2] == ' ' || runes[i+2] == '\t' || runes[i+2] == '\n' || runes[i+2] == '\r'):
+			// -- 行注释：跳到行尾，不写入语句（MySQL 要求 -- 后跟空白）。
+			for i < len(runes) && runes[i] != '\n' {
+				i++
+			}
+			current.WriteRune('\n')
+
+		case ch == '#':
+			for i < len(runes) && runes[i] != '\n' {
+				i++
+			}
+			current.WriteRune('\n')
+
+		case ch == '/' && i+1 < len(runes) && runes[i+1] == '*':
+			// 块注释：跳过，直到 */。
+			i += 2
+			for i+1 < len(runes) && !(runes[i] == '*' && runes[i+1] == '/') {
+				i++
+			}
+			i++ // 停在 '/' 上，循环再 +1
+			current.WriteRune('\n')
+
+		case ch == ';':
+			if stmt := strings.TrimSpace(current.String()); stmt != "" {
+				out = append(out, stmt)
+			}
+			current.Reset()
+
+		default:
+			current.WriteRune(ch)
+		}
+	}
+
+	if quote != 0 {
+		return nil, fmt.Errorf("SQL 中存在未闭合的 %q 字符串", string(quote))
+	}
+	if stmt := strings.TrimSpace(current.String()); stmt != "" {
+		out = append(out, stmt)
+	}
+	return out, nil
 }

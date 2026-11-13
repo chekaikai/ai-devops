@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Auth 是鉴权相关配置。
@@ -87,6 +89,9 @@ type BuildConfig struct {
 	GitImage       string // git clone 用镜像，默认 alpine/git:latest
 	BuildNamespace string // 构建 Pod 运行的命名空间，默认 default
 	Timeout        time.Duration
+	// RegistryMirrors 是 Docker Hub 镜像加速地址（逗号分隔），
+	// 传给 Kaniko 的 --registry-mirror，解决构建机拉不到 index.docker.io 的问题。
+	RegistryMirrors []string
 
 	// 独立构建集群（可选）。二选一：Kubeconfig 优先，其次 API Server + Token。
 	BuildClusterKubeconfig string // 完整 kubeconfig（YAML），含 CA 与 ServiceAccount Token
@@ -118,20 +123,20 @@ type AIOpsConfig struct {
 
 // Config 是校验后的完整配置，其它包只读不改。
 type Config struct {
-	Env          string
-	Port         int
-	LogLevel     slog.Level
-	DatabasePath string
-	Auth         Auth
-	CORSOrigins  []string
-	Adapters     AdaptersConfig
-	AIOps        AIOpsConfig
+	Env         string
+	Port        int
+	LogLevel    slog.Level
+	DatabaseDSN string
+	Auth        Auth
+	CORSOrigins []string
+	Adapters    AdaptersConfig
+	AIOps       AIOpsConfig
 	// ArtifactDir 是平台内构建产出的非镜像制品（jar/war）的本地存储目录。
 	ArtifactDir string
 
-	// CredentialKey 用于 SSH 密码落库前的 AES-256-GCM 加密，长度必须为 32 字节。
-	// 允许留空：开发环境会用数据库所在目录的 .credential.key 自动生成并持久化，
-	// 生产环境强烈建议由部署系统注入，避免密钥随数据目录一起被拷走。
+	// CredentialKey 用于 SSH 密码与各类 token 落库前的 AES-256-GCM 加密，
+	// 长度必须为 32 字节，由部署系统注入（容器里通过环境变量传入）。
+	// 密钥与数据库分离保存：数据库被拷走不等于外部系统被接管。
 	CredentialKey []byte
 }
 
@@ -144,10 +149,19 @@ func Load() (Config, error) {
 	var problems []string
 
 	cfg := Config{
-		Env:          envString("APP_ENV", "development"),
-		LogLevel:     parseLevel(envString("LOG_LEVEL", "info")),
-		DatabasePath: envString("API_DATABASE_PATH", "./data/platform.db"),
-		ArtifactDir:  envString("ARTIFACT_DIR", "./data/artifacts"),
+		Env:         envString("APP_ENV", "development"),
+		LogLevel:    parseLevel(envString("LOG_LEVEL", "info")),
+		DatabaseDSN: envString("MYSQL_DSN", ""),
+		ArtifactDir: envString("ARTIFACT_DIR", "./data/artifacts"),
+	}
+
+	// 数据库是外部 MySQL：启动前先校验 DSN 格式，避免连上之后才报错。
+	if cfg.DatabaseDSN == "" {
+		problems = append(problems, "MYSQL_DSN 未配置，形如 user:password@tcp(mysql:3306)/ops_platform?charset=utf8mb4")
+	} else if parsed, err := mysql.ParseDSN(cfg.DatabaseDSN); err != nil {
+		problems = append(problems, fmt.Sprintf("MYSQL_DSN 格式非法: %v", err))
+	} else if parsed.DBName == "" {
+		problems = append(problems, "MYSQL_DSN 必须包含数据库名，形如 .../ops_platform")
 	}
 
 	switch cfg.Env {
@@ -161,14 +175,6 @@ func Load() (Config, error) {
 		problems = append(problems, "API_PORT 必须是 1-65535 的整数")
 	} else {
 		cfg.Port = raw
-	}
-
-	if !filepath.IsAbs(cfg.DatabasePath) {
-		abs, err := filepath.Abs(cfg.DatabasePath)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("无法解析 DATABASE_PATH: %v", err))
-		}
-		cfg.DatabasePath = abs
 	}
 
 	cfg.Auth = Auth{
@@ -225,11 +231,12 @@ func Load() (Config, error) {
 			Timeout:     time.Duration(envInt("CONFIG_DEPLOY_TIMEOUT_MS", 120000)) * time.Millisecond,
 		},
 		Build: BuildConfig{
-			Mode:           envString("PLATFORM_BUILD", "off"),
-			KanikoImage:    envString("KANIKO_IMAGE", "gcr.io/kaniko-project/executor:latest"),
-			GitImage:       envString("BUILD_GIT_IMAGE", "alpine/git:latest"),
-			BuildNamespace: envString("BUILD_NAMESPACE", "default"),
-			Timeout:        time.Duration(envInt("BUILD_TIMEOUT_MS", 600000)) * time.Millisecond,
+			Mode:            envString("PLATFORM_BUILD", "off"),
+			KanikoImage:     envString("KANIKO_IMAGE", "gcr.io/kaniko-project/executor:latest"),
+			GitImage:        envString("BUILD_GIT_IMAGE", "alpine/git:latest"),
+			BuildNamespace:  envString("BUILD_NAMESPACE", "default"),
+			Timeout:         time.Duration(envInt("BUILD_TIMEOUT_MS", 600000)) * time.Millisecond,
+			RegistryMirrors: envList("BUILD_REGISTRY_MIRRORS"),
 
 			BuildClusterKubeconfig: envString("BUILD_CLUSTER_KUBECONFIG", ""),
 			BuildClusterAPIServer:  envString("BUILD_CLUSTER_API_SERVER", ""),
@@ -382,6 +389,21 @@ func envString(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envList 读取逗号分隔的字符串列表，忽略空项与首尾空格。
+func envList(key string) []string {
+	raw := envString(key, "")
+	if raw == "" {
+		return nil
+	}
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func envInt(key string, fallback int) int {

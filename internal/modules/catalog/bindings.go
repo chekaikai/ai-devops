@@ -51,15 +51,11 @@ func (r *Repository) ReadBindings(ctx context.Context, serviceID string) (Bindin
 func (r *Repository) WriteBindings(ctx context.Context, serviceID string, b Bindings) error {
 	const q = `UPDATE services SET jenkins_integration_id = ?, gitlab_integration_id = ?,
 		gitlab_project = ?, default_branch = ? WHERE id = ?`
-	res, err := r.db.ExecContext(ctx, q,
+	// 值没变时 MySQL 返回 0 行受影响，不能据此判「服务不存在」；
+	// 存在性由 UpdateBindings 里的 MustFind 保证。
+	_, err := r.db.ExecContext(ctx, q,
 		b.JenkinsIntegrationID, b.GitLabIntegrationID, b.GitLabProject, b.DefaultBranch, serviceID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return apperr.NotFound("服务")
-	}
-	return nil
+	return err
 }
 
 // BindingNames 一次性查出被绑定集成的名字，避免 N+1。

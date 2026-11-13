@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -37,6 +39,13 @@ type Target struct {
 	Deployment string `json:"deployment,omitempty"`
 	Container  string `json:"container,omitempty"`
 	ImageRepo  string `json:"imageRepo,omitempty"`
+	// WorkloadKind 是工作负载类型：Deployment / StatefulSet。空串按 Deployment 解释，
+	// 保证历史 target_json 可直接读取。
+	WorkloadKind string `json:"workloadKind,omitempty"`
+	// Manifest 只在「首次发布、目标工作负载还不存在」时使用：
+	// 用户可以在发布表单里编辑 Deployment / StatefulSet 的 YAML，平台按它创建。
+	// 后续发布只改镜像，不再回放这份初始 YAML。
+	Manifest string `json:"manifest,omitempty"`
 	// RegistryID 指向「镜像仓库管理」里的连接配置，只存引用不存凭据。
 	// 跳过构建时用它核对 tag；为空表示未绑定，执行器只提示不校验。
 	RegistryID string `json:"registryId,omitempty"`
@@ -53,6 +62,12 @@ type Target struct {
 	// Artifact 是 jar / war 部署时的制品下载地址（URL）或制品文件名。
 	Artifact string `json:"artifact,omitempty"`
 }
+
+// K8s 工作负载类型。平台上只支持这两种；空串等价于 Deployment。
+const (
+	WorkloadDeployment  = "Deployment"
+	WorkloadStatefulSet = "StatefulSet"
+)
 
 // Validate 只做「配置是否自洽」的校验，不检查目标是否可达。
 // 可达性在部署器真实执行时验证，错误会带出具体目标与原因。
@@ -71,6 +86,14 @@ func (t Target) Validate() error {
 		}
 		if len(missing) > 0 {
 			return fmt.Errorf("K8s 目标缺少%s，请在发布表单里补全", strings.Join(missing, " / "))
+		}
+		if strings.TrimSpace(t.Manifest) != "" {
+			if _, _, _, err := ParseWorkloadManifest(t.Manifest); err != nil {
+				return err
+			}
+		}
+		if kind := normalizeWorkloadKind(t.WorkloadKind); kind == "" {
+			return fmt.Errorf("未知的工作负载类型 %q（只能是 Deployment / StatefulSet）", t.WorkloadKind)
 		}
 	case TypeVM:
 		if len(t.HostIDs) > 20 {
@@ -91,6 +114,71 @@ func (t Target) Validate() error {
 		return fmt.Errorf("部署命令不能包含空字节")
 	}
 	return nil
+}
+
+// NormalizeManifest 读取首次发布 YAML 里的 kind / name / namespace，
+// 补齐 Target 的工作负载类型与坐标。YAML 本身仍是配置的唯一来源。
+func (t *Target) NormalizeManifest() error {
+	if t.Type != TypeK8s || strings.TrimSpace(t.Manifest) == "" {
+		return nil
+	}
+	kind, name, namespace, err := ParseWorkloadManifest(t.Manifest)
+	if err != nil {
+		return err
+	}
+	// YAML 是首次发布的配置主体：用户可能在编辑器里改了 name / namespace，
+	// 以 YAML 为准，避免表单坐标和实际创建出来的工作负载对不上。
+	t.WorkloadKind = kind
+	t.Deployment = name
+	if strings.TrimSpace(namespace) != "" {
+		t.Namespace = namespace
+	} else if strings.TrimSpace(t.Namespace) == "" {
+		t.Namespace = "default"
+	}
+	return nil
+}
+
+// ParseWorkloadManifest 只解析工作负载 YAML 的身份字段，并校验类型。
+// 更细的字段交给 K8s API 校验，避免平台重复实现一遍 schema。
+func ParseWorkloadManifest(manifest string) (kind, name, namespace string, err error) {
+	var doc struct {
+		Kind     string `yaml:"kind"`
+		Metadata struct {
+			Name      string `yaml:"name"`
+			Namespace string `yaml:"namespace"`
+		} `yaml:"metadata"`
+	}
+	if err := yaml.Unmarshal([]byte(manifest), &doc); err != nil {
+		return "", "", "", fmt.Errorf("工作负载 YAML 解析失败：%w", err)
+	}
+	kind = normalizeWorkloadKind(doc.Kind)
+	if kind == "" {
+		return "", "", "", fmt.Errorf("YAML kind 只能是 Deployment / StatefulSet，当前为 %q", doc.Kind)
+	}
+	name = strings.TrimSpace(doc.Metadata.Name)
+	if name == "" {
+		return "", "", "", fmt.Errorf("YAML 中缺少 metadata.name")
+	}
+	return kind, name, strings.TrimSpace(doc.Metadata.Namespace), nil
+}
+
+func normalizeWorkloadKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "deployment":
+		return WorkloadDeployment
+	case "statefulset":
+		return WorkloadStatefulSet
+	default:
+		return ""
+	}
+}
+
+// WorkloadKindOrDefault 返回可直接用于 API 路径的工作负载类型。
+func (t Target) WorkloadKindOrDefault() string {
+	if kind := normalizeWorkloadKind(t.WorkloadKind); kind != "" {
+		return kind
+	}
+	return WorkloadDeployment
 }
 
 // Merge 用 override 覆盖 base 的目标配置，语义是「只改传过来的字段」。
@@ -135,6 +223,12 @@ func Merge(base, override Target) Target {
 	}
 	if override.Container != "" {
 		merged.Container = override.Container
+	}
+	if override.WorkloadKind != "" {
+		merged.WorkloadKind = override.WorkloadKind
+	}
+	if override.Manifest != "" {
+		merged.Manifest = override.Manifest
 	}
 	if override.ImageRepo != "" {
 		merged.ImageRepo = override.ImageRepo
@@ -216,7 +310,7 @@ func (t Target) Render(cmd string, req Request) string {
 // Summary 是给列表和审计用的一句话目标描述。
 func (t Target) Summary() string {
 	if t.Type == TypeK8s {
-		return fmt.Sprintf("K8s %s/%s/%s", t.ClusterID, t.Namespace, t.Deployment)
+		return fmt.Sprintf("K8s %s %s/%s/%s", t.WorkloadKindOrDefault(), t.ClusterID, t.Namespace, t.Deployment)
 	}
 	if len(t.HostIDs) > 0 {
 		return fmt.Sprintf("虚拟机 %d 台", len(t.HostIDs))

@@ -201,6 +201,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			cfg.Adapters.Build.GitImage,
 			cfg.Adapters.Build.BuildNamespace,
 			cfg.Adapters.Build.Timeout,
+			cfg.Adapters.Build.RegistryMirrors...,
 		)
 		dockerEngine := buildadapter.NewDockerBuilder("", cfg.Adapters.Build.Timeout)
 		bundle.Build = buildadapter.NewRouter(kanikoEngine, dockerEngine)
@@ -251,16 +252,31 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			return nil, err
 		}
 
-		// 仓库推送凭据。
-		cred, err := a.registrySvc.PushCredential(ctx, row.RegistryID)
-		if err != nil {
-			return nil, err
-		}
-
 		// 目标镜像与部署阶段严格一致。
 		image := strings.TrimSpace(row.Image)
 		if image == "" {
 			image = row.Target.Image(row.ServiceKey, row.Version)
+		}
+
+		// 仓库推送凭据：发布单上的仓库过期（演示仓库 / 已删除）时按默认仓库兜底，
+		// 否则 Kaniko 会以匿名身份推送，报一个看不懂的 UNAUTHORIZED。
+		cred, err := a.registrySvc.PushCredentialFor(ctx, row.RegistryID, image)
+		if err != nil {
+			return nil, err
+		}
+		// Harbor 的镜像地址必须是「host/项目/镜像名」。只写到项目这一级时
+		// registry 会报 invalid repository name，这里提前拦住并给出能照抄的写法。
+		if cred.Kind == registries.KindHarbor && cred.Host != "" {
+			project := cred.Project
+			if project == "" {
+				project = "library"
+			}
+			rest := strings.TrimPrefix(image, cred.Host+"/")
+			name := strings.SplitN(rest, ":", 2)[0]
+			if rest == image || !strings.Contains(name, "/") {
+				return nil, fmt.Errorf("镜像地址需要包含项目与镜像名，例如 %s/%s/%s；当前为 %s",
+					cred.Host, project, service.Key, image)
+			}
 		}
 
 		// 构建方式按部署目标分流：K8s 用 Kaniko 构建 Pod，虚拟机用本机 docker build。
@@ -596,6 +612,8 @@ func (a *App) buildRouter() http.Handler {
 		// 终端 WebSocket 用一次性票据鉴权，不能走 JWT 中间件
 		// （浏览器 WebSocket API 无法设置 Authorization 头）。
 		api.Get("/terminal", a.terminalService.HandleWS)
+		// Pod 终端同理：票据由 /api/k8s/{id}/pods/{pod}/exec-ticket 签发。
+		api.Get("/k8s-terminal", a.k8sHandler.HandleExecWS)
 
 		// 制品下载：虚拟机部署时匿名拉取（curl），不能走 JWT。
 		// 安全性由 URL 里的 HMAC 签名 + 过期时间保证。
@@ -645,8 +663,13 @@ func (a *App) mountStatic(r chi.Router) {
 	a.log.Info("前端静态资源已挂载", "dir", dir)
 
 	fileServer := http.FileServer(http.Dir(dir))
-	r.Handle("/assets/*", fileServer)
+	// Vite 产物文件名带内容哈希，可以放心长缓存；没有 Nginx 时这层头由 Go 直接给。
+	r.Handle("/assets/*", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		fileServer.ServeHTTP(w, req)
+	}))
 	r.Get("/favicon.ico", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
 		http.ServeFile(w, req, filepath.Join(dir, "favicon.ico"))
 	})
 
@@ -657,13 +680,16 @@ func (a *App) mountStatic(r chi.Router) {
 			httpapi.WriteError(w, req, apperr.NotFound("接口"))
 			return
 		}
+		// index.html 不能缓存：否则前端发版后用户仍加载旧的 assets 引用。
+		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, req, filepath.Join(dir, "index.html"))
 	})
 }
 
-// locateWebDist 依次尝试几个常见位置，兼容「从仓库根启动」与「从 backend 启动」。
+// locateWebDist 依次尝试几个常见位置，兼容「从仓库根启动」「从 backend 启动」
+// 以及容器镜像里把 dist 放在 /app/dist 的布局。
 func locateWebDist() string {
-	candidates := []string{"frontend/dist", "../frontend/dist", "dist"}
+	candidates := []string{"dist", "../devops-frontend/dist", "frontend/dist", "../frontend/dist"}
 	for _, candidate := range candidates {
 		info, err := os.Stat(filepath.Join(candidate, "index.html"))
 		if err == nil && !info.IsDir() {

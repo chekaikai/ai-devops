@@ -36,7 +36,7 @@ func PipelineFor(targetType string, skipBuild bool) []StepDefinition {
 	}
 	if targetType == deploy.TypeK8s {
 		return append(common,
-			StepDefinition{Seq: 3, Name: "更新 K8s 工作负载", Description: "PATCH Deployment 容器镜像，触发滚动更新"},
+			StepDefinition{Seq: 3, Name: "更新 K8s 工作负载", Description: "首次发布按 YAML 创建 Deployment / StatefulSet，之后 PATCH 容器镜像并触发滚动更新"},
 			StepDefinition{Seq: 4, Name: "等待滚动就绪", Description: "轮询副本更新与就绪状态直到新版本接管流量"},
 			StepDefinition{Seq: 5, Name: "服务健康检查", Description: "校验运行镜像并探测健康地址"},
 		)

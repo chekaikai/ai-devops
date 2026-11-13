@@ -59,7 +59,7 @@ type Repository struct {
 
 func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 
-const selectConfig = `SELECT c.id, c.service_id, s.name, s.key, c.env, c.name, c.format, c.content,
+const selectConfig = `SELECT c.id, c.service_id, s.name, s.service_key, c.env, c.name, c.format, c.content,
 	c.version, c.updated_by, c.updated_at, c.created_at
 	FROM configs c JOIN services s ON s.id = c.service_id`
 

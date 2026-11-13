@@ -9,6 +9,7 @@ bin/
 .env
 .env.*
 !.env.example
+!.env.docker.example
 
 # 本地 SQLite 数据
 data/

@@ -87,7 +87,7 @@ func (r *Repository) FindUserByAccount(ctx context.Context, account string) (*Us
 
 	// 用字符串精确比较而不是 LIKE：账号名里的 _ / % 不能被当成通配符。
 	const q = `SELECT id, email, name, password_hash, role, created_at
-	           FROM users WHERE lower(substr(email, 1, instr(email, '@') - 1)) = ? LIMIT 2`
+	           FROM users WHERE LOWER(SUBSTRING_INDEX(email, '@', 1)) = ? LIMIT 2`
 	rows, err := r.db.QueryContext(ctx, q, account)
 	if err != nil {
 		return nil, fmt.Errorf("按账号查询用户失败: %w", err)

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -205,6 +206,32 @@ func (s *Service) Detail(ctx context.Context, id string) (View, error) {
 // Stats 汇总发布数据。
 func (s *Service) Stats(ctx context.Context) (Stats, error) { return s.repo.Stats(ctx) }
 
+// Delete 删除一条已经结束的发布单。
+//
+// 只允许删终态（成功 / 失败 / 已取消 / 已拒绝）：进行中的发布单被删掉后
+// runner 会失去归属，任务还在跑却查不到记录，所以必须先取消再删。
+func (s *Service) Delete(ctx context.Context, id string, actor identity.User) error {
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return apperr.NotFound("发布单")
+	}
+	switch row.Status {
+	case StatusSuccess, StatusFailed, StatusCancelled, StatusRejected:
+	default:
+		return apperr.Conflict("发布单还在进行中，请先取消后再删除")
+	}
+	if err := s.repo.Delete(ctx, id); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, actor, "release.delete", id,
+		fmt.Sprintf("删除发布单 %s %s → %s（%s，由 %s 发起）",
+			row.ServiceKey, row.Version, row.Env, row.Status, row.RequestedByName))
+	return nil
+}
+
 // Create 创建发布单：写发布单、审批单、流水线步骤三步必须原子。
 func (s *Service) Create(ctx context.Context, in CreateInput, actor identity.User) (View, error) {
 	return s.create(ctx, in, actor, false)
@@ -220,9 +247,28 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 	if err != nil {
 		return View{}, err
 	}
+	// 新建发布不再要求选版本：源码构建时用时间戳生成版本号，同时作为镜像 tag。
+	// 0.0.0-20261113153045 满足既有的版本号规则，也能按时间自然排序。
+	in.Branch = strings.TrimSpace(in.Branch)
+	if in.Branch == "" {
+		in.Branch = "master"
+	}
+	in.Version = strings.TrimSpace(in.Version)
+	if in.Version == "" {
+		// 自动生成的版本是时间戳，不套语义化规则；只有用户手填的才校验。
+		in.Version = autoVersion(time.Now())
+	} else if !versionPattern.MatchString(in.Version) {
+		return View{}, apperr.Validation("版本号需形如 v1.4.2 或 1.4.2（留空则自动生成）", nil)
+	}
+	// K8s 发布的目标（集群 / 命名空间 / 负载）完全由本次表单给出，
+	// 不依赖服务目录里的环境目标；只有虚拟机发布才必须先配好主机组。
 	targetCfg, err := s.catalog.FindTarget(ctx, in.ServiceID, in.Env)
 	if err != nil {
-		return View{}, err
+		isK8s := in.Target.Type == deploy.TypeK8s
+		var appErr *apperr.Error
+		if !isK8s || !errors.As(err, &appErr) || appErr.Code != apperr.CodeNotFound {
+			return View{}, err
+		}
 	}
 
 	// 目标类型缺省为虚拟机：历史客户端不带 target 时仍能正常提单。
@@ -233,6 +279,11 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 	}
 	if target.Type == deploy.TypeVM && target.AnsibleGroup == "" && targetCfg.AnsibleGroup != "" {
 		target.AnsibleGroup = targetCfg.AnsibleGroup
+	}
+	// 首次发布的 YAML 是配置主体：先按 YAML 里的 kind/name/namespace 补齐坐标，
+	// 再走统一校验，避免前端漏传 Deployment / 命名空间时被误判为非法。
+	if err := target.NormalizeManifest(); err != nil {
+		return View{}, apperr.Validation(err.Error(), nil)
 	}
 	if err := target.Validate(); err != nil {
 		return View{}, apperr.Validation(err.Error(), nil)
@@ -406,32 +457,46 @@ func (s *Service) Latest(ctx context.Context, serviceID, env string) (View, erro
 // PipelineScript 渲染「这次发布在 Jenkins 里长什么样」。
 //
 // 只读、不落库：脚本完全由入参推导，避免和历史发布单形成第二份真相。
-// 服务必须存在；环境目标缺失不算错误——首次发布时它本来就可能还没配好，
-// 缺的那部分会以 inventory/$ENV 之类的占位出现在脚本里。
+// 发布表单允许直接输入新服务名（服务目录里还没有实体），因此除了 serviceId，
+// 也接受调用方带来的 serviceKey / serviceName 作为兜底；环境目标缺失不算错误——
+// 首次发布时它本来就可能还没配好，缺的那部分会以 inventory/$ENV 之类的占位出现。
 func (s *Service) PipelineScript(ctx context.Context, in ScriptInput) (string, error) {
 	service, err := s.catalog.MustFind(ctx, in.ServiceID)
+	found := err == nil
 	if err != nil {
-		return "", err
+		// 只有「服务不存在」可以退到调用方带来的 key；数据库等错误照常抛出。
+		var appErr *apperr.Error
+		if !errors.As(err, &appErr) || appErr.Code != apperr.CodeNotFound {
+			return "", err
+		}
+		if strings.TrimSpace(in.ServiceKey) == "" {
+			return "", err
+		}
 	}
-	in.ServiceKey = service.Key
-	in.ServiceName = service.Name
-	in.Runtime = service.Runtime
+	if found {
+		in.ServiceKey = service.Key
+		in.ServiceName = service.Name
+		in.Runtime = service.Runtime
+		// 制品类型以调用方为准；没传就用服务目录里设定的默认（image / jar / war）。
+		if strings.TrimSpace(in.ArtifactType) == "" {
+			in.ArtifactType = service.ArtifactType
+		}
+		// 健康检查地址以服务目录为准，除非调用方显式覆盖。
+		if strings.TrimSpace(in.HealthURL) == "" {
+			in.HealthURL = service.HealthCheckURL
+		}
+		if target, err := s.catalog.FindTarget(ctx, in.ServiceID, in.Env); err == nil {
+			if strings.TrimSpace(in.AnsibleGroup) == "" {
+				in.AnsibleGroup = target.AnsibleGroup
+			}
+			in.Port = target.Port
+		}
+	}
 	if strings.TrimSpace(in.Branch) == "" {
 		in.Branch = "master"
 	}
-	// 制品类型以调用方为准；没传就用服务目录里设定的默认（image / jar / war）。
-	if strings.TrimSpace(in.ArtifactType) == "" {
-		in.ArtifactType = service.ArtifactType
-	}
-	// 健康检查地址以服务目录为准，除非调用方显式覆盖。
-	if strings.TrimSpace(in.HealthURL) == "" {
-		in.HealthURL = service.HealthCheckURL
-	}
-	if target, err := s.catalog.FindTarget(ctx, in.ServiceID, in.Env); err == nil {
-		if strings.TrimSpace(in.AnsibleGroup) == "" {
-			in.AnsibleGroup = target.AnsibleGroup
-		}
-		in.Port = target.Port
+	if strings.TrimSpace(in.ServiceName) == "" {
+		in.ServiceName = in.ServiceKey
 	}
 	return Script(in), nil
 }
@@ -479,9 +544,12 @@ func (s *Service) redeployFrom(ctx context.Context, tmpl Row, in RedeployInput, 
 		// 先合并再校验：前端可能只传命名空间 + 服务名称，集群来自模板，
 		// 单独校验 override 会把合法请求判成「缺少集群」。
 		target = deploy.Merge(target, *in.Target)
-		if err := target.Validate(); err != nil {
-			return View{}, apperr.Validation(err.Error(), nil)
-		}
+	}
+	// 再次发布只改镜像：首次发布保存的 YAML 是建工作负载用的，
+	// 回放它会把手改过的副本数、探针等一并覆盖，所以这里必须清空。
+	target.Manifest = ""
+	if err := target.Validate(); err != nil {
+		return View{}, apperr.Validation(err.Error(), nil)
 	}
 
 	registryID := strings.TrimSpace(in.RegistryID)
@@ -697,6 +765,10 @@ func (s *Service) Rollback(ctx context.Context, sourceID string, in RollbackInpu
 	if src.Status != StatusSuccess {
 		return View{}, apperr.StateInvalid("只有成功状态的发布单可回滚，当前为 " + src.Status)
 	}
+	// 预演单只是流程演练，目标环境里并没有这次版本，不能作为回滚基线。
+	if src.DryRun {
+		return View{}, apperr.StateInvalid("预演单没有真实发布，不能作为回滚基线")
+	}
 	if isRollback(src.RollbackFrom) {
 		return View{}, apperr.StateInvalid("不能对回滚单再次回滚，请选择一条原始发布单")
 	}
@@ -713,6 +785,8 @@ func (s *Service) Rollback(ctx context.Context, sourceID string, in RollbackInpu
 	// 目标镜像：用回滚目标版本重新推导（复用来源单的目标坐标与镜像仓库）。
 	target := src.Target
 	target.HostIDs = append([]string{}, src.Target.HostIDs...)
+	// 回滚只调整镜像 tag，不回放首次创建时的 YAML。
+	target.Manifest = ""
 	image := target.Image(src.ServiceKey, toVersion)
 
 	weights := normalizeWeights(in.GrayWeights)

@@ -443,6 +443,8 @@ type PushCredential struct {
 	Username string
 	Password string
 	Insecure bool
+	Kind     string // docker / harbor，决定镜像地址是否需要「项目/镜像名」两级路径
+	Project  string // Harbor 项目名，用于校验镜像地址
 }
 
 func (s *Service) PushCredential(ctx context.Context, registryID string) (PushCredential, error) {
@@ -465,6 +467,42 @@ func (s *Service) PushCredential(ctx context.Context, registryID string) (PushCr
 		Username: row.Username,
 		Password: password,
 		Insecure: row.InsecureTLS,
+		Kind:     row.Kind,
+		Project:  row.Project,
+	}, nil
+}
+
+// PushCredentialFor 解析这次构建实际该用的推送凭据。
+//
+// registryID 为空、指向演示仓库、或指向已被删除的仓库时，回落到底层默认仓库：
+// 演示仓库不连真实 registry，照着它推送只会以匿名身份被 401 拒绝，
+// 而镜像地址又确实落在默认仓库上（历史发布单、演示仓库模板都可能是这种状态）。
+// 镜像不属于默认仓库域时不注入，避免把凭据发给别的 registry。
+func (s *Service) PushCredentialFor(ctx context.Context, registryID, image string) (PushCredential, error) {
+	cred, err := s.PushCredential(ctx, registryID)
+	if err == nil && (cred.Username != "" || cred.Password != "") {
+		return cred, nil
+	}
+	def, defErr := s.repo.FindDefault(ctx)
+	if defErr != nil || def == nil || def.Demo {
+		// 没有可用的真实默认仓库：把原始结果交回去（registry 不存在时 err 非空）。
+		return cred, err
+	}
+	if image != "" && !strings.HasPrefix(image, def.Host()+"/") {
+		return cred, nil
+	}
+	password, decErr := s.cipher.Decrypt(def.Password)
+	if decErr != nil {
+		return PushCredential{}, decErr
+	}
+
+	return PushCredential{
+		Host:     def.Host(),
+		Username: def.Username,
+		Password: password,
+		Insecure: def.InsecureTLS,
+		Kind:     def.Kind,
+		Project:  def.Project,
 	}, nil
 }
 

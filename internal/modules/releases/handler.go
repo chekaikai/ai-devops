@@ -48,6 +48,7 @@ func (h *Handler) Routes() chi.Router {
 		sub.Get("/", httpapi.Wrap(h.detail))
 		sub.With(write).Post("/retry", httpapi.Wrap(h.retry))
 		sub.With(write).Post("/cancel", httpapi.Wrap(h.cancel))
+		sub.With(write).Delete("/", httpapi.Wrap(h.remove))
 		sub.With(write).Post("/redeploy", httpapi.Wrap(h.redeploy))
 		sub.With(write).Post("/rollback", httpapi.Wrap(h.rollback))
 		sub.Get("/stream", httpapi.Wrap(h.stream))
@@ -166,8 +167,10 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	if !validEnvs[req.Env] {
 		problems = append(problems, "环境只能是 prod / staging / test")
 	}
-	if !versionPattern.MatchString(req.Version) {
-		problems = append(problems, "版本号需形如 v1.4.2 或 1.4.2")
+	// 版本号可以留空：源码构建发布由平台按提交时间自动生成镜像 tag，
+	// 用户不需要再手选版本；显式填写时仍然校验格式。
+	if v := strings.TrimSpace(req.Version); v != "" && !versionPattern.MatchString(v) {
+		problems = append(problems, "版本号需形如 v1.4.2 或 1.4.2（留空则自动生成）")
 	}
 	if req.Branch == "" {
 		req.Branch = "master"
@@ -204,16 +207,16 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 
 	actor, _ := httpapi.UserFrom(r.Context())
 	view, err := h.svc.Create(r.Context(), CreateInput{
-		ServiceID:  strings.TrimSpace(req.ServiceID),
-		Env:        req.Env,
-		Version:    strings.TrimSpace(req.Version),
-		Branch:     strings.TrimSpace(req.Branch),
-		Target:     target,
-		DryRun:     dryRun,
-		SkipBuild:  skipBuild,
-		RegistryID: strings.TrimSpace(target.RegistryID),
-		Image:      image,
-		Pipeline:   req.Pipeline,
+		ServiceID:     strings.TrimSpace(req.ServiceID),
+		Env:           req.Env,
+		Version:       strings.TrimSpace(req.Version),
+		Branch:        strings.TrimSpace(req.Branch),
+		Target:        target,
+		DryRun:        dryRun,
+		SkipBuild:     skipBuild,
+		RegistryID:    strings.TrimSpace(target.RegistryID),
+		Image:         image,
+		Pipeline:      req.Pipeline,
 		ApprovalChain: req.ApprovalChain,
 		GrayWeights:   req.GrayWeights,
 	}, actor)
@@ -240,8 +243,11 @@ func (h *Handler) detail(w http.ResponseWriter, r *http.Request) error {
 func (h *Handler) pipelineScript(w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()
 	serviceID := strings.TrimSpace(q.Get("serviceId"))
+	// 新服务还没落库：用前端推导的 key 也能预览脚本，提交时才建目录实体。
+	serviceKey := strings.TrimSpace(q.Get("serviceKey"))
+	serviceName := strings.TrimSpace(q.Get("serviceName"))
 	env := strings.TrimSpace(q.Get("env"))
-	if serviceID == "" {
+	if serviceID == "" && serviceKey == "" {
 		return apperr.Validation("serviceId 不能为空", nil)
 	}
 	if !validEnvs[env] {
@@ -253,16 +259,18 @@ func (h *Handler) pipelineScript(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	script, err := h.svc.PipelineScript(r.Context(), ScriptInput{
-		ServiceID:  serviceID,
-		Env:        env,
-		TargetType: strings.TrimSpace(q.Get("targetType")),
-		Version:    version,
-		Branch:     strings.TrimSpace(q.Get("branch")),
-		Image:      strings.TrimSpace(q.Get("image")),
-		Namespace:  strings.TrimSpace(q.Get("namespace")),
-		Deployment: strings.TrimSpace(q.Get("deployment")),
-		Container:  strings.TrimSpace(q.Get("container")),
-		HealthURL:  strings.TrimSpace(q.Get("healthUrl")),
+		ServiceID:   serviceID,
+		ServiceKey:  serviceKey,
+		ServiceName: serviceName,
+		Env:         env,
+		TargetType:  strings.TrimSpace(q.Get("targetType")),
+		Version:     version,
+		Branch:      strings.TrimSpace(q.Get("branch")),
+		Image:       strings.TrimSpace(q.Get("image")),
+		Namespace:   strings.TrimSpace(q.Get("namespace")),
+		Deployment:  strings.TrimSpace(q.Get("deployment")),
+		Container:   strings.TrimSpace(q.Get("container")),
+		HealthURL:   strings.TrimSpace(q.Get("healthUrl")),
 		// 制品类型与地址：jar / war 部署时由前端带过来，image 时留空。
 		ArtifactType: strings.TrimSpace(q.Get("artifactType")),
 		Artifact:     strings.TrimSpace(q.Get("artifact")),
@@ -408,6 +416,16 @@ func (h *Handler) cancel(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"release": view})
+	return nil
+}
+
+// remove 删除一条已经结束的发布单（历史记录清理）。
+func (h *Handler) remove(w http.ResponseWriter, r *http.Request) error {
+	actor, _ := httpapi.UserFrom(r.Context())
+	if err := h.svc.Delete(r.Context(), chi.URLParam(r, "releaseID"), actor); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 

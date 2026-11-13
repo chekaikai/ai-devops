@@ -25,7 +25,7 @@ func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 
 // All 返回全部配置项（含未显式设置的键，用默认值补齐）。
 func (r *Repository) All(ctx context.Context) (map[string]string, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT key, value, updated_at FROM settings`)
+	rows, err := r.db.QueryContext(ctx, `SELECT setting_key, value, updated_at FROM settings`)
 	if err != nil {
 		return nil, fmt.Errorf("读取全局设置失败: %w", err)
 	}
@@ -53,8 +53,8 @@ func (r *Repository) Upsert(ctx context.Context, values map[string]string) error
 	now := clock.Now()
 	for key, value := range values {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			`INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?) AS new
+			 ON DUPLICATE KEY UPDATE value = new.value, updated_at = new.updated_at`,
 			key, value, now); err != nil {
 			return fmt.Errorf("写入设置 %s 失败: %w", key, err)
 		}

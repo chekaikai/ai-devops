@@ -1,68 +1,114 @@
 // Package store 负责数据库连接、迁移与事务边界。
 //
-// 选 modernc.org/sqlite 而不是 mattn/go-sqlite3 的原因很实际：
-// 前者是纯 Go 实现，不需要 cgo，交叉编译能直接产出静态二进制，
-// 也就不存在原生模块 ABI 与运行时版本不匹配的问题。
+// 数据库使用外部 MySQL 8（InnoDB），应用进程本身不持有数据文件：
+//   - 容器化后数据库由独立容器/实例提供，应用可以水平扩容；
+//   - 时间戳仍以 TEXT/ISO 字符串存储（由 clock 包统一生成），
+//     避免 SQLite → MySQL 的时区与扫描类型差异；
+//   - 布尔值用 TINYINT，database/sql 能直接扫描进 bool。
 package store
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
-	"os"
-	"path/filepath"
+	"log/slog"
 	"time"
 
-	_ "modernc.org/sqlite" // 注册 "sqlite" 驱动
+	"github.com/go-sql-driver/mysql"
 )
 
 // DB 包装 *sql.DB，额外暴露事务辅助方法。
 type DB struct {
 	*sql.DB
-	path string
 }
 
-// Path 返回数据库文件的绝对路径，供日志与运维排查使用。
-func (d *DB) Path() string { return d.path }
-
-// Open 打开（必要时创建）SQLite 数据库并应用迁移。
-func Open(ctx context.Context, path string) (*DB, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("创建数据目录失败: %w", err)
+// Open 连接 MySQL 并应用迁移。
+//
+// 连接池按「管理后台」的并发量配置：读多写少、单实例几十个并发足够。
+// 启动时会等待数据库就绪（容器编排下 MySQL 往往比应用晚就绪），最多等 60 秒。
+func Open(ctx context.Context, dsn string) (*DB, error) {
+	if dsn == "" {
+		return nil, fmt.Errorf("MYSQL_DSN 未配置")
 	}
 
-	// WAL 提升并发读性能；外键必须显式打开（SQLite 默认是关的）；
-	// busy_timeout 让并发写等待而不是立刻返回 SQLITE_BUSY。
-	dsn := fmt.Sprintf(
-		"file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
-		url.PathEscape(path),
-	)
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("MYSQL_DSN 格式非法: %w", err)
+	}
+	if cfg.DBName == "" {
+		return nil, fmt.Errorf("MYSQL_DSN 缺少数据库名")
+	}
+	// 时间列统一存 ISO 字符串，不让驱动做 time.Time 转换。
+	cfg.ParseTime = false
+	cfg.Loc = time.UTC
+	// 建连超时：容器编排下网络不通时要快速失败并进入重试，而不是挂住。
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 5 * time.Second
+	}
+	if cfg.Params == nil {
+		cfg.Params = map[string]string{}
+	}
+	if _, ok := cfg.Params["charset"]; !ok {
+		cfg.Params["charset"] = "utf8mb4"
+	}
 
-	sqlDB, err := sql.Open("sqlite", dsn)
+	sqlDB, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败: %w", err)
 	}
 
-	// SQLite 是单写者模型：连接数不宜过多，4 个足够支撑管理后台的并发，
-	// 又能让长查询与写入并行。真正的串行化由 busy_timeout 兜底。
-	sqlDB.SetMaxOpenConns(4)
-	sqlDB.SetMaxIdleConns(4)
-	sqlDB.SetConnMaxLifetime(0)
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(10)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := sqlDB.PingContext(pingCtx); err != nil {
+	if err := waitReady(ctx, sqlDB, cfg.Addr); err != nil {
 		_ = sqlDB.Close()
-		return nil, fmt.Errorf("数据库不可用: %w", err)
+		return nil, err
 	}
 
-	db := &DB{DB: sqlDB, path: path}
+	db := &DB{DB: sqlDB}
 	if err := migrate(ctx, db); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
+
+	slog.Info("MySQL 已连接", "addr", cfg.Addr, "database", cfg.DBName)
 	return db, nil
+}
+
+// waitReady 处理「应用先启动、数据库后就绪」的常见容器启动顺序。
+func waitReady(ctx context.Context, db *sql.DB, addr string) error {
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := db.PingContext(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("数据库不可用: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("等待数据库就绪超时（%s）: %w", addr, err)
+		}
+		slog.Warn("等待 MySQL 就绪", "addr", addr, "error", err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("数据库不可用: %w", err)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// RedactDSN 返回可安全写进日志的 DSN 摘要（不含密码）。
+func RedactDSN(dsn string) string {
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return "<invalid MYSQL_DSN>"
+	}
+	return fmt.Sprintf("%s@%s/%s", cfg.User, cfg.Addr, cfg.DBName)
 }
 
 // Tx 在一个事务里执行 fn，出错自动回滚。

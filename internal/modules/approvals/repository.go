@@ -89,9 +89,9 @@ func (r *Repository) FindByRelease(ctx context.Context, releaseID string) (*Row,
 
 func (r *Repository) scanOne(scanner interface{ Scan(...any) error }) (*Row, error) {
 	var (
-		row                          Row
-		decidedBy, decidedByName     sql.NullString
-		decidedAt                    sql.NullString
+		row                      Row
+		decidedBy, decidedByName sql.NullString
+		decidedAt                sql.NullString
 	)
 	err := scanner.Scan(&row.ID, &row.ReleaseID, &row.Status, &row.RequestedBy, &row.RequestedByName,
 		&decidedBy, &decidedByName, &row.Comment, &decidedAt, &row.CreatedAt,
@@ -134,7 +134,7 @@ func (r *Repository) List(ctx context.Context, status string) ([]RowWithRelease,
 	q := `SELECT a.id, a.release_id, a.status, a.requested_by, a.requested_by_name,
 			a.decided_by, a.decided_by_name, a.comment, a.decided_at, a.created_at,
 			a.seq, a.total, a.level_name,
-			s.name, s.key, r.env, r.version, r.status
+			s.name, s.service_key, r.env, r.version, r.status
 		FROM approvals a
 		JOIN releases r ON r.id = a.release_id
 		JOIN services s ON s.id = r.service_id`

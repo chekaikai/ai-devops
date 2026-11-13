@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/pcxx/ops-platform/internal/apperr"
 	"github.com/pcxx/ops-platform/internal/clock"
 	"github.com/pcxx/ops-platform/internal/deploy"
 	"github.com/pcxx/ops-platform/internal/store"
@@ -150,7 +151,7 @@ const selectRelease = `SELECT r.id, r.service_id, r.env, r.version, r.branch, r.
 	r.created_at, r.updated_at, r.target_type, r.target_json, r.dry_run,
 	r.skip_build, r.registry_id, r.redeploy_from, r.image, r.pipeline,
 	r.approval_chain, r.gray_weights, r.rollback_from, r.rollback_to_version,
-	s.name, s.key, s.jenkins_job
+	s.name, s.service_key, s.jenkins_job
 	FROM releases r JOIN services s ON s.id = r.service_id`
 
 func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
@@ -238,7 +239,7 @@ func (r *Repository) List(ctx context.Context, f Filter) ([]Row, error) {
 		args = append(args, f.ServiceID)
 	}
 	if f.Keyword != "" {
-		where = append(where, "(s.name LIKE ? OR s.key LIKE ? OR r.version LIKE ?)")
+		where = append(where, "(s.name LIKE ? OR s.service_key LIKE ? OR r.version LIKE ?)")
 		like := "%" + f.Keyword + "%"
 		args = append(args, like, like, like)
 	}
@@ -481,11 +482,14 @@ func (r *Repository) ResetSteps(ctx context.Context, tx *sql.Tx, releaseID strin
 
 // Stats 汇总发布数据。
 func (r *Repository) Stats(ctx context.Context) (Stats, error) {
+	// MySQL 的 SUM() 返回 DECIMAL，显式 CAST 成 SIGNED 才能稳定扫描进 int64。
+	// 成功率只统计真实下发（dry_run = 0）的终态：预演单没有触碰目标环境，
+	// 不能算作一次「发布成功」，否则成功率会被预演记录虚高。
 	const q = `SELECT COUNT(*),
-		SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END),
-		SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END),
-		SUM(CASE WHEN status IN ('approved','deploying') THEN 1 ELSE 0 END),
-		SUM(CASE WHEN status = 'pending_approval' THEN 1 ELSE 0 END)
+		CAST(SUM(CASE WHEN status = 'success' AND dry_run = 0 THEN 1 ELSE 0 END) AS SIGNED),
+		CAST(SUM(CASE WHEN status = 'failed' AND dry_run = 0 THEN 1 ELSE 0 END) AS SIGNED),
+		CAST(SUM(CASE WHEN status IN ('approved','deploying') THEN 1 ELSE 0 END) AS SIGNED),
+		CAST(SUM(CASE WHEN status = 'pending_approval' THEN 1 ELSE 0 END) AS SIGNED)
 		FROM releases`
 	var (
 		stats                             Stats
@@ -532,6 +536,24 @@ func (r *Repository) HasActive(ctx context.Context, serviceID, env string) (*Row
 		return nil, fmt.Errorf("查询进行中的发布单失败: %w", err)
 	}
 	return &row, nil
+}
+
+// Delete 删除一条终态发布单及其事件。
+// release_steps / approvals 有 ON DELETE CASCADE 外键，release_events 没有，需要显式清理。
+func (r *Repository) Delete(ctx context.Context, id string) error {
+	return r.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM release_events WHERE release_id = ?`, id); err != nil {
+			return fmt.Errorf("清理发布日志失败: %w", err)
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM releases WHERE id = ?`, id)
+		if err != nil {
+			return fmt.Errorf("删除发布单失败: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return apperr.NotFound("发布单")
+		}
+		return nil
+	})
 }
 
 func nullIfEmpty(s string) any {

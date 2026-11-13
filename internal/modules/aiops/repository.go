@@ -128,17 +128,19 @@ func (r *Repository) OpenFingerprints(ctx context.Context) (map[string]Finding, 
 }
 
 func (r *Repository) Upsert(ctx context.Context, item Finding) error {
+	// MySQL 8.0.19+ 的行别名语法：new.* 指代本次 INSERT 想写入的值，
+	// 不带前缀的列名/表名限定指代已存在的行。
 	const q = `INSERT INTO aiops_findings
 		(id, fingerprint, title, severity, category, target, metric, value, threshold,
 		 evidence, analysis, suggestion, status, detected_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(fingerprint) DO UPDATE SET
-			title=excluded.title, severity=excluded.severity, value=excluded.value,
-			threshold=excluded.threshold, evidence=excluded.evidence,
-			analysis=CASE WHEN aiops_findings.analysis LIKE 'LLM%' THEN aiops_findings.analysis ELSE excluded.analysis END,
-			suggestion=CASE WHEN aiops_findings.analysis LIKE 'LLM%' THEN aiops_findings.suggestion ELSE excluded.suggestion END,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS new
+		ON DUPLICATE KEY UPDATE
+			title=new.title, severity=new.severity, value=new.value,
+			threshold=new.threshold, evidence=new.evidence,
+			analysis=CASE WHEN aiops_findings.analysis LIKE 'LLM%' THEN aiops_findings.analysis ELSE new.analysis END,
+			suggestion=CASE WHEN aiops_findings.analysis LIKE 'LLM%' THEN aiops_findings.suggestion ELSE new.suggestion END,
 			status=CASE WHEN aiops_findings.status = 'resolved' THEN 'open' ELSE aiops_findings.status END,
-			updated_at=excluded.updated_at`
+			updated_at=new.updated_at`
 	_, err := r.db.ExecContext(ctx, q, item.ID, item.Fingerprint, item.Title, item.Severity,
 		item.Category, item.Target, item.Metric, item.Value, item.Threshold, item.Evidence,
 		item.Analysis, item.Suggestion, StatusOpen, item.DetectedAt, item.UpdatedAt)

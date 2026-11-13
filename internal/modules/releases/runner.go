@@ -15,8 +15,16 @@ import (
 	"github.com/pcxx/ops-platform/internal/ports"
 )
 
-// versionPattern 与前端、后端校验共用同一条规则：v1.4.2 或 1.4.2，允许 -rc.1 后缀。
-var versionPattern = regexp.MustCompile(`^v?\d+\.\d+\.\d+([-+][\w.]+)?$`)
+// versionPattern 与前端、后端校验共用同一条规则：v1.4.2 或 1.4.2，允许 -rc.1 后缀；
+// 另外放行自动生成的 14 位时间戳（yyyyMMddHHmmss），那是「不填版本、直接构建」的默认值。
+var versionPattern = regexp.MustCompile(`^v?\d+\.\d+\.\d+([-+][\w.]+)?$|^\d{14}$`)
+
+// autoVersion 生成源码构建的默认版本号，同时也是镜像 tag。
+// 用时间戳本身：既能按时间排序，又不会像 0.0.0- 前缀那样污染镜像名，
+// 用户不需要为了发一次版去想一个语义化版本号。
+func autoVersion(now time.Time) string {
+	return now.UTC().Format("20060102150405")
+}
 
 // Runner 是发布流水线的执行器。
 //

@@ -1,7 +1,8 @@
 # Go + Vue 重写说明
 
 > 状态：**核心功能已全部迁移并通过真实环境验证；旧 Node + React 版已完全移除**。
-> 当前仓库只保留 `backend/`（Go）与 `frontend/`（Vue），数据库位于 `data/platform.db`。
+> 当前仓库只保留 `backend/`（Go）与 `frontend/`（Vue）；数据库已外置为 MySQL 8，
+> 生产环境用 `compose.yaml` 同时启动应用与 MySQL，前端 `dist/` 由 Go 进程直接托管。
 
 ## 一、这一版到底改了什么
 
@@ -20,8 +21,8 @@
 | --- | --- | --- |
 | 语言 / 运行时 | TypeScript + Node 22（部署要带 200MB+ node_modules） | Go 1.23（单文件约 15MB，scp 上去就能跑） |
 | HTTP | Express 4 | `chi` v5（贴标准库，中间件模型与 Express 接近） |
-| SQLite | `better-sqlite3`（cgo，升级 Node 就要重编译） | `modernc.org/sqlite`（纯 Go，无 cgo） |
-| 迁移 | 代码里的 `migrations[]` 数组 | `goose` 风格的 embed SQL 文件，`schema_migrations` 版本号沿用 v1/v2，新增 v3 |
+| 数据库 | SQLite 单文件（单写者，不能多副本） | MySQL 8（InnoDB / utf8mb4，连接池，可多副本） |
+| 迁移 | 代码里的 `migrations[]` 数组 | embed SQL 基线 + `schema_migrations` 版本表；旧 SQLite v1–v14 已折叠为 MySQL `0001_init.sql` |
 | 校验 | zod | handler 内显式规则 + `apperr.Validation` 收集全部问题 |
 | 前端 | React 18 + 手写 fetch + 1410 行全局 CSS | Vue 3.5 `<script setup>` + Pinia + TanStack Query + Element Plus |
 
@@ -31,7 +32,7 @@
 backend/
   cmd/server/main.go            进程入口：配置 → 日志 → 数据库 → 装配 → 监听
   internal/config/              环境变量解析与启动期校验（错一项就拒绝启动）
-  internal/store/               连接、PRAGMA、embed 迁移
+  internal/store/               MySQL 连接池、等待就绪、embed 迁移
   internal/jobs/                任务队列：投递 / 原子领取 / 取消 / 启动恢复
   internal/httpapi/             中间件、错误渲染、JSON 解析、SSE/WS 能力透传
   internal/identity/            「谁在操作」：User 与 Role（领域层不依赖 HTTP）
@@ -110,13 +111,14 @@ msg="HTTP 服务已启动" addr=:8081
 | GET | `/api/hosts/{id}/probe` | TCP + SSH 连通性探测 |
 | POST | `/api/hosts/{id}/terminal-ticket` | 换取一次性终端票据（60 秒、单次） |
 | WS | `/api/terminal?ticket=` | 交互式终端（每用户并发 3 个） |
-| GET | `/api/services` `/{id}` | 服务目录 |
+| GET/POST | `/api/services` `/{id}` | 服务目录（POST 供发布表单直接输入新服务名时建实体，并预置 prod/staging/test 环境目标） |
+| PUT | `/api/services/{id}/targets` | 维护服务的环境目标（主机组 / 端口 / 副本数） |
 | GET/POST | `/api/releases` | 列表 / 创建（同服务同环境只允许一个进行中） |
 | GET | `/api/releases/{id}` | 详情（含 5 阶段流水线与目标配置） |
 | GET | `/api/releases/{id}/stream` | SSE 进度流，支持 `Last-Event-ID` |
 | POST | `/api/releases/{id}/retry` `/cancel` | 重试 / 取消 |
 | — | `POST /api/releases` 扩展字段 | `target`（type=k8s/vm、集群或主机 ID、命令）、`dryRun`（缺省 true） |
-| GET | `/api/k8s/clusters/{id}/options` | 发布表单可选的命名空间与 Deployment |
+| GET | `/api/k8s/{id}/options` | 发布表单可选的命名空间与 Deployment |
 | GET | `/api/approvals?status=` | 审批列表 + 待办数 |
 | POST | `/api/approvals/{id}/approve` `/reject` | 决策（非管理员不能审批自己的单；管理员自审会在审计标注） |
 | GET/POST | `/api/configs` | 配置列表 / 新建 |
@@ -181,8 +183,9 @@ pkill -9 -f opsdeck3                     # 流水线跑到一半强杀
 - **真实适配器未经联调**：`ADAPTER_MODE=real` 的 Jenkins / Ansible 实现已写好
   （触发构建 + 队列解析 + 控制台日志、`ansible-playbook` 调用），
   但当前环境没有可用的 Jenkins 与 playbook 目录，只用 mock 模式验证过。
-- **SQLite 仍是单写者**：多副本部署前必须换 PostgreSQL，届时只需替换
-  `store` 与各 repository 的实现，service 层不用动。
+- **SSE 广播仍是进程内实现**：数据库已经换成 MySQL，多副本可以同时领任务；
+  但某个副本上跑的发布只会推给连在该副本的客户端。要多副本完整实时推送，
+  需把 `EventStore` 的广播换成 Redis Pub/Sub 或 NATS（落库与回放逻辑不变）。
 
 ---
 
@@ -258,7 +261,7 @@ AIOPS_LLM_MODEL=gpt-4o-mini
 AIOPS_LLM_TIMEOUT_MS=20000
 ```
 
-> `.env` 里 `API_PORT=8081` / `API_DATABASE_PATH` / `CREDENTIAL_KEY` / `METRICS_BACKEND=ssh`
+> `.env` 里 `API_PORT=8081` / `MYSQL_DSN` / `CREDENTIAL_KEY` / `METRICS_BACKEND=auto`
 > 是 Go 版专用配置。`CREDENTIAL_KEY` 必须与首次加密历史凭据时一致，
 > 换值会导致已加密的 SSH 密码、集成 Token、K8s Token 全部解不开。
 
@@ -301,12 +304,12 @@ AIOPS_LLM_TIMEOUT_MS=20000
 | --- | --- | --- | --- |
 | 1 制品校验 | ✓ | 解析目标镜像与部署坐标 | 同左 |
 | 2 Jenkins 构建 | ✓ | 服务绑定的外部 Jenkins 或内置适配器 | 同左 |
-| 3 写入目标 | | 更新 K8s 工作负载（`PATCH` 容器镜像） | 下发制品与配置（SSH 执行部署脚本） |
+| 3 写入目标 | | 更新 K8s 工作负载（`PATCH` 容器镜像；Deployment / StatefulSet 不存在时按表单 YAML 创建） | 下发制品与配置（SSH 执行部署脚本） |
 | 4 接管流量 | | 等待滚动就绪（轮询 `observedGeneration` / `updatedReplicas` / `readyReplicas`） | 分批重启服务（SSH 执行重启脚本） |
 | 5 验证 | | 服务健康检查（校验运行镜像 + 健康地址） | 服务健康检查（从目标机 `curl` 或 `systemctl is-active`） |
 
 **包结构**：`internal/deploy/` 定义 `Target` / `Request` / `Deployer`，
-`K8sDeployer` 通过 `KubeClient` 接口调用 `k8s.Client` 的 `SetImage` / `RolloutStatus`；
+`K8sDeployer` 通过 `KubeClient` 接口调用 `k8s.Client` 的 `SetImage` / `ApplyManifest` / `RolloutStatus`；
 `VMDeployer` 通过 `HostResolver` 拿到 `hosts.Service` 解密后的 SSH 凭据，
 用 `connectivity.Exec` 在目标机执行命令。组装根 `app.go` 注入两个 resolver 和
 `deploy.Registry`，`releases.Runner` 只认识 `Deployer` 接口，新增第三种目标不必改状态机。
@@ -319,10 +322,17 @@ AIOPS_LLM_TIMEOUT_MS=20000
 预演只打印「将对哪个目标执行什么」，日志逐行带 `[预演]` 且明确写出
 「未调用 K8s API」/「未建立 SSH 连接」；勾选真实执行后才会建立连接，
 失败会带出具体集群/主机与原因并让发布单落到 `failed`，绝不静默回落成模拟成功。
+界面上预演单的成功态单独显示为「预演通过」，不能冒充绿色的「成功」；成功率统计也只看
+`dry_run = 0` 的真实发布单，避免预演记录把指标抬高。预演单没有真实线上版本，不允许作为回滚基线。
 `ADAPTER_MODE` 只决定 CI（Jenkins / Ansible 配置下发）适配器，与部署目标是两套独立开关。
 
-**目标选项**：`GET /api/k8s/clusters/{id}/options` 读取集群命名空间与 Deployment，
+**目标选项**：`GET /api/k8s/{id}/options` 读取集群命名空间与工作负载（Deployment + StatefulSet），
 供发布表单下拉；虚拟机目标直接复用 `/api/hosts` 的纳管主机列表。
+发布表单允许直接输入下拉里没有的工作负载名称：首次发布时表单会生成一份可编辑的
+Deployment / StatefulSet YAML，第 3 步按这份 YAML 创建工作负载，并强制把容器镜像替换成本次发布镜像；
+副本数、端口、env、resources、探针等其余字段完全按用户编辑的 YAML 生效。
+发布单里的 `workloadKind` / `manifest` 只在首次创建时使用，再次发布与回滚会清空 manifest，
+只做 `kubectl set image` 语义的镜像更新，避免回放初始 YAML 覆盖线上手改过的配置。
 
 **迁移 v5**：`releases` 增加 `target_type` / `target_json` / `dry_run`，
 历史发布单一律按「虚拟机 / 预演」解释，保证老数据可读。
@@ -412,15 +422,20 @@ AIOPS_LLM_TIMEOUT_MS=20000
 发布入口按 Jenkins「Build with Parameters」组织。一个服务就是一条 pipeline，
 点发布时只需要填这次真正会变的参数，其余从该服务上一次发布继承：
 
-- **K8s**：只需要「版本 + 命名空间 + 服务名称（Deployment）」。集群在只有一个时自动选中，
-  多个时在参数区就地切换；版本号既是归档号，也默认作为本次镜像的 tag；
+- **入口分型**：新建发布拆成「新建 K8s 发布」与「新建虚拟机发布」两个按钮，
+  弹窗内不再切换目标类型；环境维目前隐藏（尚未确定用什么区分环境），沿用服务默认环境；
+- **K8s**：需要「版本 + 工作负载类型（Deployment / StatefulSet）+ 命名空间 + 服务名称」。
+  集群在只有一个时自动选中，多个时在参数区就地切换；版本号既是归档号，
+  也默认作为本次镜像的 tag。首次发布（集群里还没有同名工作负载）时，
+  参数区下方出现可编辑的 YAML 编辑器，默认按服务名 / 命名空间 / 镜像生成；
 - **虚拟机**：只需要「版本」。目标主机、部署命令、重启命令、健康地址全部沿用上一次发布，
   首次发布没有历史时才在参数区下方补一次；
 - 镜像（repo + tag + 仓库来源）、跳过构建放在参数区底部，编辑器能改但默认已填好；
 - 新建发布一律从**预演**开始，`skipBuild` 重置为 false（完整走一次构建）；
   只有「立即发布」才默认复用镜像并自动放行审批；
-- **立即发布只显示三项**：版本 / 命名空间 / 服务名称（虚拟机只有版本），
-  镜像以只读方式展示，目标类型不再可选——它已经是模板的一部分。
+- **立即发布是可编辑的「变更」**：版本 / 命名空间 / 服务名称沿用模板，
+  镜像（repo + tag）与制品地址仍可修改，不是只读回放；tag 默认沿用模板镜像，
+  用户改版本号时 tag 跟随，手动改过镜像后不再自动覆盖。
 
 目标覆盖用 `deploy.Merge(base, override)`：只改传过来的字段。目标类型变化时，
 另一类型的坐标整体丢弃——从虚拟机切到 K8s 时不会把 `hostIds` 带过去。

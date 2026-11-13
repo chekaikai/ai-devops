@@ -3,8 +3,8 @@
 // 设计取舍说明：
 //
 //  1. 不引入 Redis / RabbitMQ。这个平台的任务量是个位数并发，
-//     多一个中间件就多一个必须运维的故障点；SQLite 的 UPDATE ... RETURNING
-//     足以做到原子领取（claim）。
+//     多一个中间件就多一个必须运维的故障点；MySQL 的
+//     SELECT ... FOR UPDATE SKIP LOCKED 足以做到多副本下的原子领取（claim）。
 //
 //  2. 任务状态必须落库，不能只存内存。上一版的发布执行器把「正在跑」放在
 //     map 里，进程重启后发布单会永久卡在 deploying——这正是要修的问题。
@@ -91,24 +91,44 @@ func (r *Repository) Enqueue(ctx context.Context, kind, refID string) (string, e
 }
 
 // Claim 原子地领取最早的一个排队任务。没有任务时返回 (nil, nil)。
+//
+// MySQL 没有 UPDATE ... RETURNING，改用「事务 + FOR UPDATE SKIP LOCKED」：
+// 两个副本同时领取时，各自锁住不同的行，不会重复执行同一个任务。
 func (r *Repository) Claim(ctx context.Context) (*Job, error) {
-	const q = `UPDATE jobs
-		SET status = 'running', attempts = attempts + 1, updated_at = ?
-		WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1)
-		RETURNING id, kind, ref_id, status, attempts, cancel_requested, error, created_at, updated_at`
+	var claimed *Job
+	err := r.db.Tx(ctx, func(tx *sql.Tx) error {
+		const q = `SELECT id, kind, ref_id, status, attempts, cancel_requested, error, created_at, updated_at
+			FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED`
 
-	job := &Job{}
-	err := r.db.QueryRowContext(ctx, q, clock.Now()).Scan(
-		&job.ID, &job.Kind, &job.RefID, &job.Status,
-		&job.Attempts, &job.CancelRequested, &job.Error, &job.CreatedAt, &job.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+		job := &Job{}
+		err := tx.QueryRowContext(ctx, q).Scan(
+			&job.ID, &job.Kind, &job.RefID, &job.Status,
+			&job.Attempts, &job.CancelRequested, &job.Error, &job.CreatedAt, &job.UpdatedAt,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("查询待领取任务失败: %w", err)
+		}
+
+		now := clock.Now()
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?`,
+			now, job.ID); err != nil {
+			return fmt.Errorf("领取任务失败: %w", err)
+		}
+
+		job.Status = StatusRunning
+		job.Attempts++
+		job.UpdatedAt = now
+		claimed = job
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("领取任务失败: %w", err)
+		return nil, err
 	}
-	return job, nil
+	return claimed, nil
 }
 
 // MarkSucceeded 标记任务成功。

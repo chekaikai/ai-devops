@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,10 +56,26 @@ type Service struct {
 	cipher *cryptox.Cipher
 	audit  *audit.Repository
 	log    *slog.Logger
+
+	// Pod 终端：一次性票据 + 每用户并发上限。
+	// 票据在进程内存里，重启即失效，符合「点开即用、60 秒过期」的定位。
+	execTickets *execTicketStore
+	execMu      sync.Mutex
+	execActive  map[string]int
+
+	// CRD 发现结果按集群缓存 60 秒：资源浏览器每点一个类型都会解析 kind，
+	// 每次都去列一遍 CRD 会让页面明显变慢。
+	kindCacheMu sync.Mutex
+	kindCache   map[string]kindCacheEntry
 }
 
 func NewService(repo *Repository, cipher *cryptox.Cipher, auditRepo *audit.Repository, log *slog.Logger) *Service {
-	return &Service{repo: repo, cipher: cipher, audit: auditRepo, log: log}
+	return &Service{
+		repo: repo, cipher: cipher, audit: auditRepo, log: log,
+		execTickets: newExecTicketStore(),
+		execActive:  make(map[string]int),
+		kindCache:   make(map[string]kindCacheEntry),
+	}
 }
 
 func (s *Service) List(ctx context.Context) ([]ClusterView, error) {
@@ -243,6 +260,25 @@ func (s *Service) Summary(ctx context.Context, id, namespace string) (Summary, e
 	collect("工作负载", func() (e error) { out.Deployments, e = client.Deployments(ctx, namespace); return })
 	collect("Pod", func() (e error) { out.Pods, e = client.Pods(ctx, namespace); return })
 	collect("事件", func() (e error) { out.Events, e = client.Events(ctx, namespace); return })
+
+	// client 查询失败时会返回 nil slice，赋值后覆盖了上面的空数组；
+	// nil slice 会被 JSON 编码成 null，前端在 .length / .map 上会直接崩。
+	// 统一归一化为空数组：失败信息只走 warnings，数据结构始终保持可迭代。
+	if out.Nodes == nil {
+		out.Nodes = []NodeView{}
+	}
+	if out.Namespaces == nil {
+		out.Namespaces = []NamespaceView{}
+	}
+	if out.Deployments == nil {
+		out.Deployments = []WorkloadView{}
+	}
+	if out.Pods == nil {
+		out.Pods = []PodView{}
+	}
+	if out.Events == nil {
+		out.Events = []EventView{}
+	}
 	return out, nil
 }
 
@@ -277,6 +313,98 @@ func (s *Service) Restart(ctx context.Context, id, namespace, name string, actor
 	return nil
 }
 
+// DeploymentYAML 返回 Deployment 的完整 YAML（已去掉 managedFields），供界面查看与复制。
+func (s *Service) DeploymentYAML(ctx context.Context, id, namespace, name string) (string, error) {
+	client, err := s.clientFor(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(namespace) == "" {
+		namespace = client.DefaultNamespace
+	}
+	if strings.TrimSpace(name) == "" {
+		return "", apperr.Validation("Deployment 名称不能为空", nil)
+	}
+	out, err := client.DeploymentYAML(ctx, namespace, name)
+	if err != nil {
+		return "", apperr.Upstream("读取 Deployment YAML 失败", err)
+	}
+	return out, nil
+}
+
+// PodLogs 读取 Pod 容器最近 N 行日志。tailLines 在 client 层再次夹取，避免被超大值拖垮 API Server。
+func (s *Service) PodLogs(ctx context.Context, id, namespace, pod, container string, tailLines int) (string, error) {
+	client, err := s.clientFor(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(namespace) == "" {
+		namespace = client.DefaultNamespace
+	}
+	if strings.TrimSpace(pod) == "" {
+		return "", apperr.Validation("Pod 名称不能为空", nil)
+	}
+	out, err := client.PodLogs(ctx, namespace, pod, container, tailLines)
+	if err != nil {
+		return "", apperr.Upstream("读取 Pod 日志失败", err)
+	}
+	return out, nil
+}
+
+// DeletePod 删除 Pod；归属 Deployment 的 Pod 会被控制器自动重建，等同于重启单个副本。
+func (s *Service) DeletePod(ctx context.Context, id, namespace, pod string, actor identity.User) error {
+	client, err := s.clientFor(ctx, id)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(namespace) == "" {
+		namespace = client.DefaultNamespace
+	}
+	if strings.TrimSpace(pod) == "" {
+		return apperr.Validation("Pod 名称不能为空", nil)
+	}
+	if err := client.DeletePod(ctx, namespace, pod); err != nil {
+		return apperr.Upstream("删除 Pod 失败", err)
+	}
+	s.record(ctx, actor, "k8s.pod.delete", fmt.Sprintf("%s/%s", namespace, pod), "删除 Pod（集群 "+id+"）")
+	return nil
+}
+
+// IssueExecTicket 校验集群状态后签发一次性终端票据。
+// 真正的 WebSocket 连接走 /api/k8s-terminal，浏览器无法在 WS 握手时携带 Authorization，
+// 所以先用普通 HTTP 鉴权换一个 60 秒内有效、只能用一次的 ticket。
+func (s *Service) IssueExecTicket(ctx context.Context, id, namespace, pod, container string, actor identity.User) (ExecTicketView, error) {
+	pod = strings.TrimSpace(pod)
+	if pod == "" {
+		return ExecTicketView{}, apperr.Validation("Pod 名称不能为空", nil)
+	}
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return ExecTicketView{}, err
+	}
+	if row == nil {
+		return ExecTicketView{}, apperr.NotFound("集群")
+	}
+	if !row.Enabled {
+		return ExecTicketView{}, apperr.StateInvalid(fmt.Sprintf("集群 %q 已停用", row.Name))
+	}
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" {
+		namespace = defaultString(row.DefaultNamespace, "default")
+	}
+	container = strings.TrimSpace(container)
+
+	ticket, ttl := s.execTickets.Issue(id, namespace, pod, container, actor)
+	view := ExecTicketView{Ticket: ticket, Path: execWSPath, ExpiresInSec: ttl}
+	view.Pod.Name, view.Pod.Namespace, view.Pod.Container = pod, namespace, container
+	return view, nil
+}
+
+// ConsumeExecTicket 校验并作废票据；WebSocket handler 在升级连接后调用。
+func (s *Service) ConsumeExecTicket(token string) (ExecTicket, bool) {
+	return s.execTickets.Consume(token)
+}
+
 // ClientFor 供发布流水线复用集群连接：凭据解密、停用校验都在这里统一完成，
 // 返回集群名是为了让发布日志能显示「连的是哪个集群」而不是一串 ID。
 func (s *Service) ClientFor(ctx context.Context, id string) (*Client, string, error) {
@@ -308,11 +436,11 @@ func (s *Service) Options(ctx context.Context, id string) ([]NamespaceView, []Wo
 	if err != nil {
 		return nil, nil, "", err
 	}
-	deployments, err := client.Deployments(ctx, "")
+	workloads, err := client.Workloads(ctx, "")
 	if err != nil {
 		return nil, nil, "", err
 	}
-	return namespaces, deployments, client.DefaultNamespace, nil
+	return namespaces, workloads, client.DefaultNamespace, nil
 }
 
 func (s *Service) clientFor(ctx context.Context, id string) (*Client, error) {
@@ -344,6 +472,14 @@ func (s *Service) client(row ClusterRow) (*Client, error) {
 		return nil, err
 	}
 	return client, nil
+}
+
+// podExecAudit 描述一次 Pod 终端会话：谁、在哪个集群/命名空间/Pod 上打开的。
+func podExecAudit(actor identity.User, clusterID, detail string) audit.Entry {
+	return audit.Entry{
+		ActorID: actor.ID, ActorName: actor.Name, Action: "k8s.pod.exec",
+		TargetType: "k8s", TargetID: clusterID, Detail: detail,
+	}
 }
 
 func (s *Service) record(ctx context.Context, actor identity.User, action, targetID, detail string) {
