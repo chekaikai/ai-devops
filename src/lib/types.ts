@@ -95,6 +95,8 @@ export interface Service {
   /** 制品类型：image / jar / war */
   artifactType: string
   healthCheckUrl: string
+  /** 平台内构建：默认拉取的代码分支 */
+  defaultBranch?: string
   /** 平台内构建：仓库内 Dockerfile 相对路径，空串 = 根目录 Dockerfile */
   dockerfilePath: string
   /** 平台内构建参数（JSON 数组，形如 ["K=V","A=B"]） */
@@ -122,6 +124,10 @@ export interface DeployTarget {
   namespace?: string
   deployment?: string
   container?: string
+  /** 工作负载类型：Deployment / StatefulSet；空按 Deployment */
+  workloadKind?: 'Deployment' | 'StatefulSet'
+  /** 首次发布、工作负载不存在时用于创建它的 YAML */
+  manifest?: string
   imageRepo?: string
   registryId?: string
   hostIds?: string[]
@@ -137,7 +143,7 @@ export interface DeployTarget {
 
 export interface K8sOptions {
   namespaces: { name: string; status: string; age: string }[]
-  deployments: { name: string; namespace: string; image: string; replicas: number }[]
+  deployments: { name: string; namespace: string; image: string; replicas: number; kind?: 'Deployment' | 'StatefulSet' }[]
   defaultNamespace: string
 }
 
@@ -431,14 +437,63 @@ export interface K8sCluster {
   createdAt: string
 }
 
+export interface K8sEvent {
+  namespace: string
+  kind: string
+  name: string
+  type: string
+  reason: string
+  message: string
+  count: number
+  lastSeen: string
+}
+
 export interface K8sSummary {
   nodes: { name: string; status: string; roles: string[]; version: string; cpu: string; memory: string; internalIp: string; age: string; unschedulable: boolean }[]
   namespaces: { name: string; status: string; age: string }[]
   deployments: { name: string; namespace: string; image: string; replicas: number; readyReplicas: number; availableReplicas: number; status: string; age: string }[]
-  pods: { name: string; namespace: string; node: string; phase: string; ready: string; restarts: number; ip: string; age: string; reason: string }[]
-  events: { namespace: string; kind: string; name: string; type: string; reason: string; message: string; count: number; lastSeen: string }[]
+  pods: { name: string; namespace: string; node: string; phase: string; ready: string; restarts: number; ip: string; age: string; reason: string; containers: string[] }[]
+  events: K8sEvent[]
   warnings: string[]
   generatedAt: string
+}
+
+/** 资源浏览器：一种可浏览的 K8s 资源类型（内置资源或 CRD 自定义资源）。 */
+export interface K8sResourceKind {
+  key: string
+  apiVersion: string
+  group: string
+  version: string
+  segment: string
+  kind: string
+  namespaced: boolean
+  category: string
+  custom: boolean
+}
+
+export interface K8sResourceColumn {
+  key: string
+  label: string
+}
+
+/** 列表行：固定字段 + 类型专属 values（后端已压成字符串）。 */
+export interface K8sResourceItem {
+  name: string
+  namespace: string
+  status: string
+  statusType: string
+  age: string
+  createdAt: string
+  values: Record<string, string>
+  labels?: Record<string, string>
+  warning: boolean
+}
+
+export interface K8sResourceList {
+  kind: K8sResourceKind
+  columns: K8sResourceColumn[]
+  items: K8sResourceItem[]
+  warnings: string[]
 }
 
 // ── AIOps ───────────────────────────────────────────────────

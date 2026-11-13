@@ -7,6 +7,8 @@
  *   3. 把后端 {"error":{code,message}} 统一抛成 RequestError，页面只需要 catch 后弹提示
  */
 
+import { i18n } from '@/i18n'
+
 export interface ApiErrorBody {
   code: string
   message: string
@@ -20,7 +22,7 @@ export class RequestError extends Error {
   readonly details?: unknown
 
   constructor(status: number, body: ApiErrorBody) {
-    super(body.message || '请求失败')
+    super(body.message || i18n.global.t('common.requestFailed'))
     this.name = 'RequestError'
     this.status = status
     this.code = body.code || 'UNKNOWN'
@@ -120,7 +122,7 @@ export async function request<T>(path: string, options: Options = {}): Promise<T
 
   if (!res.ok) {
     const err = (payload as { error?: ApiErrorBody } | null)?.error
-    throw new RequestError(res.status, err ?? { code: 'UNKNOWN', message: `请求失败（HTTP ${res.status}）` })
+    throw new RequestError(res.status, err ?? { code: 'UNKNOWN', message: i18n.global.t('common.requestFailedHttp', { status: res.status }) })
   }
 
   return payload as T
@@ -161,7 +163,7 @@ export async function openStream(
 
   const res = await fetch(`${BASE}${path}`, { headers, credentials: 'include', signal: options.signal })
   if (!res.ok || !res.body) {
-    throw new RequestError(res.status, { code: 'STREAM_FAILED', message: `无法建立进度流（HTTP ${res.status}）` })
+    throw new RequestError(res.status, { code: 'STREAM_FAILED', message: i18n.global.t('common.streamFailed', { status: res.status }) })
   }
 
   const reader = res.body.getReader()

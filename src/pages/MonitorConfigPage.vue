@@ -284,7 +284,7 @@ const previewPoints = computed(() => tryResult.value?.[0]?.points ?? [])
             <el-option v-for="d in dsData?.items ?? []" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
         </el-form-item>
-        <el-form-item :label="t('monitorConfig.titleField')"><el-input v-model="panelForm.title" placeholder="集群 CPU 使用率" /></el-form-item>
+        <el-form-item :label="t('monitorConfig.titleField')"><el-input v-model="panelForm.title" :placeholder="t('monitorConfig.titlePlaceholder')" /></el-form-item>
         <el-form-item :label="t('monitorConfig.promqlExpr')"><el-input v-model="panelForm.query" class="mono" placeholder="100 - avg(irate(node_cpu_seconds_total{mode='idle'}[5m])) * 100" /></el-form-item>
         <div class="form-grid">
           <el-form-item :label="t('monitorConfig.unit')"><el-input v-model="panelForm.unit" placeholder="% / MB / req/s" /></el-form-item>

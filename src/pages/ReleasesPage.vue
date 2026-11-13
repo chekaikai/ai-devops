@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
-import type { Release } from '@/lib/types'
+import type { DeployTargetType, Release } from '@/lib/types'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 import PublishDialog from '@/components/PublishDialog.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -21,7 +21,7 @@ const envFilter = ref('')
 const keyword = ref('')
 const serviceIdFilter = ref('')
 
-const { data, isLoading, isFetching, refetch } = useQuery({
+const { data, isLoading, refetch } = useQuery({
   queryKey: ['releases', { status: statusFilter, env: envFilter, keyword, serviceId: serviceIdFilter }],
   queryFn: () => {
     const params = new URLSearchParams()
@@ -32,18 +32,39 @@ const { data, isLoading, isFetching, refetch } = useQuery({
     params.set('limit', '100')
     return request<{ items: Release[] }>(`/api/releases?${params.toString()}`)
   },
-  refetchInterval: 10_000,
+  // 只在有「进行中」的发布单时轮询；空闲时不再每 10 秒整表刷新一次，
+  // 避免固定列/状态标签在无意义的重渲染里闪烁。
+  refetchInterval: (query) => {
+    const active = (query.state.data?.items ?? []).some((r) =>
+      ['pending_approval', 'approved', 'deploying', 'rolling_back'].includes(r.status),
+    )
+    return active ? 4000 : false
+  },
 })
+
+// 手动刷新单独跟踪 loading，避免轮询时工具栏的刷新图标一直闪。
+const refreshing = ref(false)
+async function refresh() {
+  refreshing.value = true
+  try {
+    await refetch()
+  } finally {
+    refreshing.value = false
+  }
+}
 
 // ── 发布弹窗 ────────────────────────────────────────────────
 const dialogVisible = ref(false)
 const dialogReleaseId = ref<string | undefined>(undefined)
 const dialogServiceId = ref<string | undefined>(undefined)
+// 新建发布由入口决定目标类型：K8s 与虚拟机是两条独立流程。
+const dialogMode = ref<DeployTargetType>('k8s')
 
-/** 新建发布：从零开始填参数，走审批。 */
-function openCreate(serviceId?: string) {
+/** 新建发布：mode 决定是 K8s 还是虚拟机，弹窗内不再切换。 */
+function openCreate(mode: DeployTargetType = 'k8s', serviceId?: string) {
   dialogReleaseId.value = undefined
   dialogServiceId.value = serviceId
+  dialogMode.value = mode
   dialogVisible.value = true
 }
 
@@ -60,14 +81,15 @@ function onDeployed(created: Release) {
 }
 
 // 快捷入口解析：
-//   - ?create=1           → 打开「新建发布」弹窗（总览页「新建发布」按钮用）
+//   - ?create=k8s|vm      → 打开对应类型的「新建发布」弹窗
+//   - ?create=1           → 兼容旧入口，默认 K8s
 //   - ?serviceId=xxx      → 按服务过滤发布记录列表（服务目录「查看发布记录」用）
 // 两者用不同参数，避免「查看发布记录」误触发新建发布弹窗。
 watch(
   () => [route.query.create, route.query.serviceId] as const,
   ([create, serviceId]) => {
     if (create && auth.canWrite) {
-      openCreate()
+      openCreate(create === 'vm' ? 'vm' : 'k8s')
       void router.replace({ path: route.path, query: {} })
       return
     }
@@ -178,7 +200,9 @@ function goDetail(release: Release) {
 
 function targetText(release: Release) {
   if (release.targetType === 'k8s') {
-    return `${release.target.namespace ?? ''}/${release.target.deployment ?? ''}`.replace(/^\//, '') || '—'
+    const kind = release.target.workloadKind === 'StatefulSet' ? 'STS' : 'Deploy'
+    const coords = `${release.target.namespace ?? ''}/${release.target.deployment ?? ''}`.replace(/^\//, '')
+    return coords ? `${kind} ${coords}` : '—'
   }
   const count = release.target.hostIds?.length ?? 0
   return count ? t('releases.hostsCount', { n: count }) : (release.target.ansibleGroup || '—')
@@ -190,7 +214,27 @@ const canRetry = (release: Release) => auth.canWrite && ['failed', 'cancelled'].
 const canQuickDeploy = (release: Release) =>
   auth.canWrite && ['success', 'failed', 'cancelled', 'rejected'].includes(release.status)
 const canRollback = (release: Release) =>
-  auth.canWrite && release.status === 'success' && !release.rollbackFrom
+  auth.canWrite && release.status === 'success' && !release.dryRun && !release.rollbackFrom
+// 只有已经结束的发布单可以删：进行中的删掉后 runner 会失去归属。
+const canDelete = (release: Release) =>
+  auth.canWrite && ['success', 'failed', 'cancelled', 'rejected'].includes(release.status)
+
+async function removeRelease(release: Release) {
+  try {
+    await ElMessageBox.confirm(
+      t('releases.deleteConfirm', { name: release.serviceName, version: release.version }),
+      t('releases.deleteTitle'),
+      { type: 'warning', confirmButtonText: t('releases.delete'), cancelButtonText: t('releases.cancelThink') },
+    )
+  } catch { return }
+  try {
+    await request(`/api/releases/${release.id}`, { method: 'DELETE' })
+    ElMessage.success(t('releases.deleteSuccess'))
+    void queryClient.invalidateQueries({ queryKey: ['releases'] })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('releases.deleteFailed'))
+  }
+}
 </script>
 
 <template>
@@ -217,7 +261,7 @@ const canRollback = (release: Release) =>
           <el-option label="staging" value="staging" />
           <el-option label="test" value="test" />
         </el-select>
-        <el-button :loading="isFetching" @click="refetch()">
+        <el-button :loading="refreshing" @click="refresh()">
           <el-icon><Refresh /></el-icon>
         </el-button>
         <el-button @click="router.push('/integrations')">
@@ -228,9 +272,13 @@ const canRollback = (release: Release) =>
           <el-icon><Box /></el-icon>
           <span>{{ t('releases.registry') }}</span>
         </el-button>
-        <el-button v-if="auth.canWrite" type="primary" @click="openCreate()">
+        <el-button v-if="auth.canWrite" @click="openCreate('vm')">
+          <el-icon><Monitor /></el-icon>
+          <span>{{ t('releases.newVmRelease') }}</span>
+        </el-button>
+        <el-button v-if="auth.canWrite" type="primary" @click="openCreate('k8s')">
           <el-icon><Promotion /></el-icon>
-          <span>{{ t('releases.newRelease') }}</span>
+          <span>{{ t('releases.newK8sRelease') }}</span>
         </el-button>
       </div>
     </div>
@@ -261,7 +309,9 @@ const canRollback = (release: Release) =>
         </el-table-column>
 
         <el-table-column :label="t('releases.colStatus')" width="110">
-          <template #default="{ row }"><ReleaseStatusTag :status="row.status" /></template>
+          <template #default="{ row }">
+            <ReleaseStatusTag :status="row.status" :dry-run="row.dryRun" />
+          </template>
         </el-table-column>
 
         <el-table-column :label="t('releases.colSubmitApprove')" width="170">
@@ -284,7 +334,7 @@ const canRollback = (release: Release) =>
           <template #default="{ row }"><span class="tiny muted">{{ fmt(row.createdAt) }}</span></template>
         </el-table-column>
 
-        <el-table-column :label="t('releases.colActions')" width="200" fixed="right">
+        <el-table-column :label="t('releases.colActions')" width="250" fixed="right">
           <template #default="{ row }">
             <el-button size="small" text type="primary" @click.stop="goDetail(row)">{{ t('releases.detail') }}</el-button>
             <el-button
@@ -297,6 +347,7 @@ const canRollback = (release: Release) =>
             <el-button v-if="canRollback(row)" size="small" text type="warning" @click.stop="rollback(row)">{{ t('releases.rollback') }}</el-button>
             <el-button v-if="canRetry(row)" size="small" text type="primary" @click.stop="retry(row)">{{ t('releases.retry') }}</el-button>
             <el-button v-if="canCancel(row)" size="small" text type="danger" @click.stop="cancel(row)">{{ t('releases.cancel') }}</el-button>
+            <el-button v-if="canDelete(row)" size="small" text type="danger" @click.stop="removeRelease(row)">{{ t('releases.delete') }}</el-button>
           </template>
         </el-table-column>
 
@@ -308,6 +359,7 @@ const canRollback = (release: Release) =>
       v-model="dialogVisible"
       :release-id="dialogReleaseId"
       :service-id="dialogServiceId"
+      :mode="dialogReleaseId ? undefined : dialogMode"
       @deployed="onDeployed"
     />
 

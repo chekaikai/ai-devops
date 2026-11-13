@@ -161,7 +161,9 @@ const hostBar = computed(() => {
             <template #default="{ row }"><span class="mono">{{ row.version }}</span></template>
           </el-table-column>
           <el-table-column :label="t('dashboard.colStatus')" width="110">
-            <template #default="{ row }"><ReleaseStatusTag :status="row.status" /></template>
+            <template #default="{ row }">
+              <ReleaseStatusTag :status="row.status" :dry-run="row.dryRun" />
+            </template>
           </el-table-column>
           <el-table-column :label="t('dashboard.colSubmit')" width="150">
             <template #default="{ row }">

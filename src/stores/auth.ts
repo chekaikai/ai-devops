@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { setAccessToken, refreshAuthSession } from '@/lib/api'
+import { i18n } from '@/i18n'
 import type { User } from '@/lib/types'
 
 /**
@@ -54,7 +55,7 @@ export const useAuthStore = defineStore('auth', {
       })
       const data = await res.json().catch(() => null)
       if (!res.ok) {
-        throw new Error(data?.error?.message ?? '登录失败')
+        throw new Error(data?.error?.message ?? i18n.global.t('common.loginFailed'))
       }
       setAccessToken(data.accessToken)
       this.user = data.user

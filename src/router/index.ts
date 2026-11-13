@@ -2,8 +2,6 @@ import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { i18n } from '@/i18n'
 
-const PLATFORM_NAME = 'devops运维平台'
-
 const router = createRouter({
   history: createWebHistory(),
   routes: [
@@ -75,10 +73,14 @@ router.beforeEach(async (to) => {
   return true
 })
 
-router.afterEach((to) => {
-  const titleKey = to.meta.titleKey as string | undefined
+/** 用当前语言刷新浏览器标题；路由切换与语言切换都会调用。 */
+export function syncDocumentTitle() {
+  const titleKey = router.currentRoute.value.meta.titleKey as string | undefined
+  const platformName = i18n.global.t('layout.brandName')
   const title = titleKey ? i18n.global.t(titleKey) : ''
-  document.title = title ? `${title} · ${PLATFORM_NAME}` : PLATFORM_NAME
-})
+  document.title = title ? `${title} · ${platformName}` : platformName
+}
+
+router.afterEach(() => syncDocumentTitle())
 
 export default router

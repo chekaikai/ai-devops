@@ -106,9 +106,9 @@ function handleEvent(payload: Record<string, unknown>) {
   if (type === 'release.step') {
     const seq = Number(payload.seq ?? 0)
     const status = String(payload.status ?? '')
-    if (status === 'running') pushLog(seq, `—— 步骤 ${seq} 开始 ——`)
-    if (status === 'failed') pushLog(seq, `ERROR: 步骤 ${seq} 失败（${payload.detail ?? ''}）`)
-    if (status === 'success') pushLog(seq, `—— 步骤 ${seq} 完成 ——`)
+    if (status === 'running') pushLog(seq, t('releaseDetail.stepStarted', { seq }))
+    if (status === 'failed') pushLog(seq, t('releaseDetail.stepFailed', { seq, detail: payload.detail ?? '' }))
+    if (status === 'success') pushLog(seq, t('releaseDetail.stepSuccess', { seq }))
     void refetch()
     return
   }
@@ -283,6 +283,28 @@ async function cancel() {
   }
 }
 
+/** 删除已经结束的发布单：删完回到列表页，不留在一个已不存在的详情上。 */
+async function removeRelease() {
+  if (!release.value) return
+  try {
+    await ElMessageBox.confirm(t('releaseDetail.deleteConfirm'), t('releaseDetail.deleteTitle'), {
+      type: 'warning',
+      confirmButtonText: t('releaseDetail.delete'),
+      cancelButtonText: t('releaseDetail.cancelThink'),
+    })
+  } catch {
+    return
+  }
+  try {
+    await request(`/api/releases/${releaseId.value}`, { method: 'DELETE' })
+    ElMessage.success(t('releaseDetail.deleteSuccess'))
+    void queryClient.invalidateQueries({ queryKey: ['releases'] })
+    void router.push('/releases')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.deleteFailed'))
+  }
+}
+
 // ── 回滚（下拉选择历史版本）────────────────────────────────
 const rollbackVisible = ref(false)
 const rollbackLoading = ref(false)
@@ -360,7 +382,7 @@ function fmt(value: string | null) {
         <h1 class="page-title">
           {{ release?.serviceName }}
           <el-tag size="small" effect="plain" class="env">{{ release?.env }}</el-tag>
-          <ReleaseStatusTag v-if="release" :status="release.status" class="status" />
+          <ReleaseStatusTag v-if="release" :status="release.status" :dry-run="release.dryRun" class="status" />
         </h1>
         <p class="page-desc mono">
           {{ release?.serviceKey }} · {{ release?.version }} · {{ release?.branch }} · {{ release?.commitSha }}
@@ -390,7 +412,7 @@ function fmt(value: string | null) {
           </el-tag>
           <span class="mono target-text">
             <template v-if="release.targetType === 'k8s'">
-              {{ release.target.clusterId }} / {{ release.target.namespace }} / {{ release.target.deployment }}
+              {{ release.target.workloadKind || 'Deployment' }} · {{ release.target.clusterId }} / {{ release.target.namespace }} / {{ release.target.deployment }}
             </template>
             <template v-else>
               {{ release.target.hostIds?.length ? t('releaseDetail.hostsCount', { n: release.target.hostIds.length }) : (release.target.ansibleGroup || t('releaseDetail.noHost')) }}
@@ -428,6 +450,12 @@ function fmt(value: string | null) {
           v-if="auth.canWrite && ['pending_approval', 'approved', 'deploying'].includes(release?.status ?? '')"
           @click="cancel"
         >{{ t('releaseDetail.cancel') }}</el-button>
+        <el-button
+          v-if="auth.canWrite && ['success', 'failed', 'cancelled', 'rejected'].includes(release?.status ?? '')"
+          type="danger"
+          plain
+          @click="removeRelease"
+        >{{ t('releaseDetail.delete') }}</el-button>
       </div>
     </div>
 

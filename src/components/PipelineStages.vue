@@ -157,7 +157,6 @@ function duration(start?: string | null, end?: string | null) {
 
 .stage.running .dot {
   background: var(--brand);
-  animation: pulse 1.4s ease-in-out infinite;
 }
 
 .stage.running .state {
@@ -180,11 +179,6 @@ function duration(start?: string | null, end?: string | null) {
 
 .stage.skipped .stage-name {
   color: var(--ink-3);
-}
-
-@keyframes pulse {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.35); opacity: 0.55; }
 }
 
 /* ── 连接箭头 ───────────────────────────────────────────── */

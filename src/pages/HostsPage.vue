@@ -34,7 +34,7 @@ const hosts = computed(() => {
 const sourceLabel = computed(() => {
   switch (data.value?.metricsSource) {
     case 'ssh':
-      return 'SSH 直连'
+      return t('hosts.sshDirect')
     case 'prometheus':
       return 'Prometheus'
     case 'mock':

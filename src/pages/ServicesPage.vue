@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useI18n } from 'vue-i18n'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '@/lib/api'
 import type { Release, Service } from '@/lib/types'
 import PublishDialog from '@/components/PublishDialog.vue'
@@ -50,6 +51,27 @@ function onBuildSaved() {
   void queryClient.invalidateQueries({ queryKey: ['services'] })
 }
 
+// ── 删除服务 ────────────────────────────────────────────────
+// 删除会连同该服务的发布历史一起清理，必须二次确认；
+// 有进行中的发布单时后端会拒绝，前端只负责把原因显示出来。
+async function removeService(svc: Service) {
+  try {
+    await ElMessageBox.confirm(
+      t('services.deleteConfirm', { name: svc.name }),
+      t('services.deleteTitle'),
+      { type: 'warning', confirmButtonText: t('services.confirmDelete'), cancelButtonText: t('common.cancel') },
+    )
+  } catch { return }
+  try {
+    await request(`/api/services/${svc.id}`, { method: 'DELETE' })
+    ElMessage.success(t('services.deleted'))
+    void queryClient.invalidateQueries({ queryKey: ['services'] })
+    void queryClient.invalidateQueries({ queryKey: ['publish-services'] })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('services.deleteFailed'))
+  }
+}
+
 function artifactLabel(type: string) {
   switch (type) {
     case 'image': return t('services.artifactImage')
@@ -95,18 +117,6 @@ function artifactLabel(type: string) {
           <div class="meta-row"><span class="meta-label">{{ t('services.deployMode') }}</span><span>{{ svc.deployMode }}</span></div>
         </div>
 
-        <div class="targets">
-          <div class="targets-title tiny muted">{{ t('services.envTargets') }}</div>
-          <div v-for="target in svc.targets" :key="target.env" class="target">
-            <el-tag size="small" :type="target.env === 'prod' ? 'danger' : target.env === 'staging' ? 'warning' : 'info'" effect="light">
-              {{ target.env }}
-            </el-tag>
-            <span class="mono tiny">{{ target.ansibleGroup }}-{{ target.env }}</span>
-            <span class="tiny muted">:{{ target.port }} × {{ target.replicas }}</span>
-          </div>
-          <div v-if="!svc.targets.length" class="tiny muted">{{ t('services.noTargets') }}</div>
-        </div>
-
         <div class="card-foot">
           <el-button
             v-if="auth.canWrite"
@@ -116,6 +126,13 @@ function artifactLabel(type: string) {
             @click="openQuick(svc)"
           >{{ t('services.publish') }}</el-button>
           <div class="foot-right">
+            <el-button
+              v-if="auth.canWrite"
+              size="small"
+              text
+              type="danger"
+              @click="removeService(svc)"
+            >{{ t('common.delete') }}</el-button>
             <el-button
               v-if="auth.canWrite"
               size="small"
@@ -200,23 +217,6 @@ function artifactLabel(type: string) {
 
 .meta-label {
   color: var(--ink-3);
-}
-
-.targets {
-  border-top: 1px dashed var(--line);
-  padding-top: 12px;
-  display: grid;
-  gap: 7px;
-}
-
-.targets-title {
-  margin-bottom: 2px;
-}
-
-.target {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .card-foot {

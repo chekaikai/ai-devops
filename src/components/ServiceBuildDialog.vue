@@ -2,7 +2,9 @@
 /**
  * 服务构建配置弹窗 —— 平台内 CI/CD 的构建参数（不依赖外部 Jenkins）。
  *
- * 编辑三样东西，对应后端 PATCH /api/services/{id}/build-config：
+ * 编辑五样东西，对应后端 PATCH /api/services/{id}/build-config：
+ *   repoUrl         代码仓库地址（配置后发布时自动构建镜像）
+ *   defaultBranch   默认拉取分支
  *   dockerfilePath  仓库内 Dockerfile 相对路径（空 = 根目录）
  *   buildArgs       构建参数（JSON 数组，形如 ["K=V","A=B"]，或逗号分隔 K=V）
  *   gitCredential   私有仓库访问凭据（只写不回读，展示为「已配置/未配置」）
@@ -36,6 +38,8 @@ const visible = computed({
 const saving = ref(false)
 
 const form = reactive({
+  repoUrl: '',
+  defaultBranch: 'master',
   dockerfilePath: '',
   buildArgs: '',
   gitCredential: '',
@@ -46,6 +50,8 @@ watch(
   () => [props.modelValue, props.service] as const,
   ([open, svc]) => {
     if (!open || !svc) return
+    form.repoUrl = svc.repoUrl ?? ''
+    form.defaultBranch = svc.defaultBranch ?? 'master'
     form.dockerfilePath = svc.dockerfilePath ?? ''
     form.buildArgs = svc.buildArgs ?? ''
     form.gitCredential = ''
@@ -57,6 +63,8 @@ async function save() {
   saving.value = true
   try {
     const body: Record<string, string> = {
+      repoUrl: form.repoUrl.trim(),
+      defaultBranch: form.defaultBranch.trim() || 'master',
       dockerfilePath: form.dockerfilePath.trim(),
       buildArgs: form.buildArgs.trim(),
     }
@@ -83,7 +91,7 @@ async function clearCredential() {
   try {
     const { service } = await request<{ service: Service }>(
       `/api/services/${props.service.id}/build-config`,
-      { method: 'PATCH', body: { dockerfilePath: form.dockerfilePath.trim(), buildArgs: form.buildArgs.trim(), gitCredential: '*' } },
+      { method: 'PATCH', body: { gitCredential: '*' } },
     )
     ElMessage.success(t('serviceBuild.credCleared'))
     form.gitCredential = ''
@@ -114,6 +122,24 @@ async function clearCredential() {
       />
 
       <el-form label-position="top">
+        <el-form-item :label="t('serviceBuild.repoUrl')">
+          <el-input
+            v-model="form.repoUrl"
+            :placeholder="t('serviceBuild.repoUrlPlaceholder')"
+            clearable
+          />
+          <div class="tiny muted">{{ t('serviceBuild.repoUrlHint') }}</div>
+        </el-form-item>
+
+        <el-form-item :label="t('serviceBuild.defaultBranch')">
+          <el-input
+            v-model="form.defaultBranch"
+            :placeholder="t('serviceBuild.defaultBranchPlaceholder')"
+            clearable
+          />
+          <div class="tiny muted">{{ t('serviceBuild.defaultBranchHint') }}</div>
+        </el-form-item>
+
         <el-form-item :label="t('serviceBuild.dockerfilePath')">
           <el-input
             v-model="form.dockerfilePath"
@@ -128,7 +154,7 @@ async function clearCredential() {
             v-model="form.buildArgs"
             type="textarea"
             :rows="3"
-            placeholder='每行一个 "键=值"，例如：&#10;APP_ENV=prod&#10;VERSION=1.0.0'
+            :placeholder="t('serviceBuild.buildArgsPlaceholder')"
           />
           <div class="tiny muted">{{ t('serviceBuild.buildArgsHint') }}</div>
         </el-form-item>

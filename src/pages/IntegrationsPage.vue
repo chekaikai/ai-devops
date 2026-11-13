@@ -258,7 +258,7 @@ function statusType(status: string) {
           </el-select>
         </el-form-item>
         <div class="form-grid">
-          <el-form-item :label="t('integrations.gitlabProject')"><el-input v-model="bindForm.gitlabProject" placeholder="group/app 或数字 ID" /></el-form-item>
+          <el-form-item :label="t('integrations.gitlabProject')"><el-input v-model="bindForm.gitlabProject" :placeholder="t('integrations.gitlabProjectPlaceholder')" /></el-form-item>
           <el-form-item :label="t('integrations.defaultBranch')"><el-input v-model="bindForm.defaultBranch" placeholder="master" /></el-form-item>
         </div>
       </el-form>

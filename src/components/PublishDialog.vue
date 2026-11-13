@@ -3,12 +3,13 @@
  * 发布弹窗 —— 一个服务就是一条 Jenkins 流水线。
  *
  * 两种入口，两种形态：
- *   新建发布：选服务/环境/目标类型 + 本次参数（版本、命名空间、服务名称）
- *             + 「Pipeline 脚本」折叠（Jenkinsfile，按参数实时生成）
- *   立即发布：项目已经发布过，坐标与镜像都沿用上次，只让人确认
- *             版本 / 命名空间 / 服务名称，不展示任何其它配置
+ *   新建发布：由入口按钮决定目标是 K8s 还是虚拟机，再填服务与本次参数。
+ *             首次发布 K8s（集群里还没有同名工作负载）时展示可编辑的
+ *             Deployment / StatefulSet YAML，平台按它创建工作负载。
+ *   立即发布：项目已经发布过，坐标沿用上次，但镜像 / 制品可以修改，
+ *             本质是一次「变更发布」。
  */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
@@ -27,6 +28,11 @@ const props = defineProps<{
   /** 预选服务（服务目录点发布时带过来）。 */
   serviceId?: string
   env?: string
+  /**
+   * 新建发布的目标类型。入口按钮已经区分「K8s 发布 / 虚拟机发布」，
+   * 传了就不再展示切换控件，避免同一个弹窗里两套入口互相打架。
+   */
+  mode?: DeployTargetType
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +45,13 @@ const visible = computed({
   set: (value: boolean) => emit('update:modelValue', value),
 })
 const isRedeploy = computed(() => Boolean(props.releaseId))
+const fixedMode = computed(() => props.mode ?? null)
+const dialogTitle = computed(() => {
+  if (isRedeploy.value) return t('publish.redeploy')
+  if (fixedMode.value === 'k8s') return t('publish.createK8s')
+  if (fixedMode.value === 'vm') return t('publish.createVm')
+  return t('publish.create')
+})
 
 const queryClient = useQueryClient()
 const VERSION_RE = /^v?\d+\.\d+\.\d+([-+][\w.]+)?$/
@@ -63,6 +76,8 @@ const form = reactive({
   targetType: 'vm' as DeployTargetType,
   version: '',
   branch: 'master',
+  // 代码地址：配置后本次发布会自动构建镜像（类比 Jenkins 流水线的源码配置）。
+  repoUrl: '',
   dryRun: true,
   skipBuild: false,
   // K8s
@@ -70,6 +85,10 @@ const form = reactive({
   namespace: '',
   deployment: '',
   container: '',
+  workloadKind: 'Deployment' as 'Deployment' | 'StatefulSet',
+  // 首次发布、集群里还没有该工作负载时使用的工作负载 YAML。
+  manifest: '',
+  manifestTouched: false,
   // 虚拟机
   hostIds: [] as string[],
   deployCmd: '',
@@ -93,6 +112,9 @@ const scriptOpen = ref(false)
 const busy = ref(false)
 const appliedTemplateId = ref('')
 const envTouched = ref(false)
+// 回填模板时暂时关闭「版本 → 镜像 tag」联动：模板里的 tag 可能不是归档版本号
+// （如 latest），不能被版本号静默覆盖。
+const suppressVersionSync = ref(false)
 
 // ── 基础数据 ────────────────────────────────────────────────
 const { data: services } = useQuery({
@@ -103,14 +125,14 @@ const { data: services } = useQuery({
 
 const { data: clusters } = useQuery({
   queryKey: ['publish-clusters'],
-  queryFn: () => request<{ items: K8sCluster[] }>('/api/k8s/clusters'),
+  queryFn: () => request<{ items: K8sCluster[] }>('/api/k8s'),
   enabled: computed(() => visible.value && form.targetType === 'k8s'),
   retry: false,
 })
 
 const { data: k8sOptions, isFetching: k8sLoading } = useQuery({
   queryKey: ['publish-k8s-options', () => form.clusterId],
-  queryFn: () => request<K8sOptions>(`/api/k8s/clusters/${form.clusterId}/options`),
+  queryFn: () => request<K8sOptions>(`/api/k8s/${form.clusterId}/options`),
   enabled: computed(() => visible.value && Boolean(form.clusterId)),
   retry: false,
 })
@@ -132,9 +154,50 @@ const { data: registryOptions } = useQuery({
 const selectedService = computed(() =>
   services.value?.items.find((s) => s.id === form.serviceId) ?? null,
 )
-const envOptions = computed(() => {
-  const envs = selectedService.value?.targets.map((t) => t.env) ?? []
-  return envs.length ? envs : ['prod', 'staging', 'test']
+/**
+ * 用户在下拉框里直接敲了一个目录里没有的名字。
+ * 提交时先 POST /api/services 建目录实体，再拿 id 建发布单。
+ */
+const isNewService = computed(() => {
+  const typed = form.serviceId.trim()
+  // 服务列表还没到时无法判断：宁可当成已有服务，也不要在提交时误建一条同名记录。
+  if (!typed || !services.value) return false
+  return !services.value.items.some((s) => s.id === typed)
+})
+
+// ── 远端分支 ────────────────────────────────────────────────
+// 分支不让手填：按当前代码地址去 git 仓库读分支，用户只做选择。
+// 新输入的服务还没落库，只带 repoUrl；已有服务额外带 serviceId 复用其 git 凭据。
+const branchRepoUrl = computed(() => form.repoUrl.trim())
+const branchServiceId = computed(() => (isNewService.value ? '' : form.serviceId))
+const {
+  data: branchData,
+  isFetching: branchesLoading,
+  isError: branchesFailed,
+  error: branchError,
+  refetch: refetchBranches,
+} = useQuery({
+  queryKey: ['publish-branches', () => branchRepoUrl.value, () => branchServiceId.value],
+  queryFn: () => {
+    const qs = new URLSearchParams({ repoUrl: branchRepoUrl.value })
+    if (branchServiceId.value) qs.set('serviceId', branchServiceId.value)
+    return request<{ items: string[] }>(`/api/services/branches?${qs.toString()}`)
+  },
+  enabled: computed(() => visible.value && !isRedeploy.value && Boolean(branchRepoUrl.value)),
+  retry: false,
+})
+const branchOptions = computed(() => branchData.value?.items ?? [])
+// 后端的报错已经把这层能做什么说清楚了（仓库私有 / 需要凭据等），直接展示比通用文案有用。
+const branchErrorText = computed(() => {
+  const message = branchError.value instanceof Error ? branchError.value.message : ''
+  return message || t('publish.branchFetchFailed')
+})
+
+// 远端分支到达后，当前值不在列表里（服务默认分支已被删、或换了仓库）就落到第一个，
+// 避免提交一个仓库里根本不存在的分支。
+watch(branchOptions, (list) => {
+  if (!list.length) return
+  if (!form.branch || !list.includes(form.branch)) form.branch = list[0]
 })
 
 // 该服务的历史发布：既用来给版本号做候选，也用来兜底继承目标。
@@ -143,33 +206,175 @@ const { data: history } = useQuery({
   queryFn: () => request<{ items: Release[] }>(
     `/api/releases?serviceId=${encodeURIComponent(form.serviceId)}&env=${encodeURIComponent(form.env)}&limit=20`,
   ),
-  enabled: computed(() => visible.value && Boolean(form.serviceId && form.env)),
+  enabled: computed(() => visible.value && Boolean(form.serviceId && form.env) && !isNewService.value),
   retry: false,
 })
 
 // ── 模板（上一次发布）───────────────────────────────────────
 const { data: templateData, isFetching: templateLoading } = useQuery({
-  queryKey: computed(() => ['publish-template', props.releaseId ?? '', form.serviceId, form.env]),
+  // 立即发布的模板只认 releaseId，不把服务/环境放进 key：
+  // 回填过程中它们会变化，放进去会导致同一条发布单被重复请求两次。
+  queryKey: computed(() => [
+    'publish-template',
+    props.releaseId ?? '',
+    isRedeploy.value ? '' : form.serviceId,
+    isRedeploy.value ? '' : form.env,
+  ]),
   queryFn: () => props.releaseId
     ? request<{ release: Release }>(`/api/releases/${props.releaseId}`)
     : request<{ release: Release }>(
       `/api/releases/latest?serviceId=${encodeURIComponent(form.serviceId)}&env=${encodeURIComponent(form.env)}`,
     ),
-  enabled: computed(() => visible.value && Boolean(props.releaseId || (form.serviceId && form.env))),
+  enabled: computed(() =>
+    visible.value
+    && (Boolean(props.releaseId) || (!isNewService.value && Boolean(form.serviceId && form.env))),
+  ),
   retry: false,
 })
 const template = computed(() => templateData.value?.release ?? null)
 
 // ── K8s 坐标 ────────────────────────────────────────────────
-const namespaces = computed(() =>
-  (k8sOptions.value?.namespaces ?? []).map((n) => n.name)
-    .filter((name) => !name.startsWith('kube-')),
-)
+const namespaces = computed(() => {
+  const set = new Set<string>()
+  const preferred = k8sOptions.value?.defaultNamespace
+  if (preferred) set.add(preferred)
+  for (const n of k8sOptions.value?.namespaces ?? []) {
+    if (!n.name.startsWith('kube-')) set.add(n.name)
+  }
+  // 集群信息还没回来、或接口暂时失败时下拉不能是空的：
+  // default 是 kubectl 的默认命名空间，新建 K8s 发布至少要能选它。
+  set.add('default')
+  return [...set]
+})
 const deployments = computed(() =>
   (k8sOptions.value?.deployments ?? []).filter((d) => !form.namespace || d.namespace === form.namespace),
 )
+/**
+ * 同名 Deployment 与 StatefulSet 可以共存，所以匹配时必须带上类型；
+ * 旧后端不返回 kind 时按 Deployment 解释。
+ */
 const currentDeployment = computed(() =>
-  deployments.value.find((d) => d.name === form.deployment) ?? null,
+  deployments.value.find((d) =>
+    d.name === form.deployment && (!d.kind || d.kind === form.workloadKind),
+  ) ?? null,
+)
+/** 输入了集群里不存在的工作负载名称：发布时会按 YAML 自动创建。 */
+const isNewDeployment = computed(() =>
+  Boolean(form.deployment.trim()) && !currentDeployment.value,
+)
+
+/**
+ * 首次发布的默认 YAML。镜像由本次发布覆盖，这里放当前输入的镜像即可；
+ * 用户一旦编辑过 YAML，后续联动就不再覆盖它。
+ */
+const manifestTemplate = computed(() => {
+  const name = form.deployment.trim() || 'service'
+  const namespace = form.namespace.trim() || 'default'
+  const kind = form.workloadKind
+  // 直接读表单字段，不引用后面才声明的 image / serviceKeyForImage 计算属性：
+  // 这个 computed 会被下面的 immediate watch 在 setup 阶段求值。
+  const repo = form.imageRepo.trim()
+  const tag = form.imageTag.trim() || form.version.trim() || 'v1.0.0'
+  const imageRef = repo ? `${repo}:${tag}` : `registry.example.com/${name}:${tag}`
+  const isSts = kind === 'StatefulSet'
+  const lines = [
+    'apiVersion: apps/v1',
+    `kind: ${kind}`,
+    'metadata:',
+    `  name: ${name}`,
+    `  namespace: ${namespace}`,
+    '  labels:',
+    `    app: ${name}`,
+    'spec:',
+    '  replicas: 1',
+  ]
+  if (isSts) lines.push(`  serviceName: ${name}`)
+  lines.push(
+    '  selector:',
+    '    matchLabels:',
+    `      app: ${name}`,
+    '  template:',
+    '    metadata:',
+    '      labels:',
+    `        app: ${name}`,
+    '    spec:',
+    '      containers:',
+    `        - name: ${form.container.trim() || name}`,
+    `          image: ${imageRef}`,
+    '          ports:',
+    '            - containerPort: 80',
+  )
+  // 首次发布连 Service 一起生成：默认 ClusterIP，选择器与工作负载标签对齐，
+  // 发布完成后不用再去 K8s 页面手动补一个 Service。
+  lines.push(
+    '---',
+    'apiVersion: v1',
+    'kind: Service',
+    'metadata:',
+    `  name: ${name}`,
+    `  namespace: ${namespace}`,
+    '  labels:',
+    `    app: ${name}`,
+    'spec:',
+    '  type: ClusterIP',
+    '  selector:',
+    `    app: ${name}`,
+    '  ports:',
+    '    - name: http',
+    '      port: 80',
+    '      targetPort: 80',
+  )
+  return lines.join('\n') + '\n'
+})
+
+// 只要用户没动过 YAML，就跟着服务名 / 命名空间 / 类型 / 镜像实时重算。
+watch(
+  [manifestTemplate, () => isNewDeployment.value, () => form.targetType, () => isRedeploy.value],
+  ([, isNew, targetType, redeploy]) => {
+    if (redeploy || targetType !== 'k8s' || !isNew) return
+    if (!form.manifestTouched) form.manifest = manifestTemplate.value
+  },
+  { immediate: true },
+)
+
+function onManifestInput() {
+  form.manifestTouched = true
+}
+
+function restoreManifest() {
+  form.manifest = manifestTemplate.value
+  form.manifestTouched = false
+}
+
+/**
+ * 与后端 normalizeServiceKey 保持一致：新服务还没落库时，
+ * 也用同一个规则从名字推导镜像/制品用的 key。
+ */
+function deriveServiceKey(raw: string) {
+  let out = ''
+  let lastDash = true
+  for (const ch of raw.trim().toLowerCase()) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      out += ch
+      lastDash = false
+    } else if (!lastDash) {
+      out += '-'
+      lastDash = true
+    }
+    if (out.length >= 60) break
+  }
+  return out.replace(/^-+|-+$/g, '')
+}
+
+/**
+ * 新服务的标识：确认名字时生成一次并固定下来。
+ * 镜像地址、Pipeline 预览和最终建服务都共用它，三处不能各推各的。
+ */
+const newServiceKey = ref('')
+
+/** 镜像仓库 & 脚本用的服务标识：已有服务用目录 key，新输入的名字就地推导。 */
+const serviceKeyForImage = computed(() =>
+  selectedService.value?.key ?? (isNewService.value ? newServiceKey.value : ''),
 )
 
 /** 拆分 host:5000/proj/app:v1.2.3 —— 端口里的冒号不算 tag 分隔符。 */
@@ -180,6 +385,13 @@ function splitImage(ref: string) {
   if (idx > slash) return { repo: value.slice(0, idx), tag: value.slice(idx + 1) }
   return { repo: value, tag: '' }
 }
+
+/**
+ * 新建发布默认走「源码 → 镜像」：版本号与镜像 tag 由平台按提交时间自动生成，
+ * 用户不用再选版本。只有「立即发布」或勾了「跳过构建、复用已有镜像」时才需要
+ * 明确指定版本 / tag。
+ */
+const autoVersion = computed(() => !isRedeploy.value && !form.skipBuild)
 
 /** 完整镜像地址：repo + tag。tag 空则退回归档版本号。 */
 const image = computed(() => {
@@ -210,12 +422,16 @@ const showVmTarget = computed(() => !isRedeploy.value && form.targetType === 'vm
 // ── Pipeline 脚本 ───────────────────────────────────────────
 // 脚本由后端按当前参数渲染：界面看到的 stage，就是平台上会跑的 5 个阶段。
 const scriptParams = computed(() => ({
-  serviceId: form.serviceId,
+  // 新服务尚未落库：带 key / 名称让后端直接渲染，不要求目录里已有实体。
+  serviceId: isNewService.value ? '' : form.serviceId,
+  serviceKey: isNewService.value ? newServiceKey.value : '',
+  serviceName: isNewService.value ? form.serviceId.trim() : '',
   env: form.env,
   targetType: form.targetType,
-  version: form.version.trim(),
+  // 自动版本模式下版本号由后端在提单时生成，预览里交给模板的默认占位值。
+  version: autoVersion.value ? '' : form.version.trim(),
   branch: form.branch.trim(),
-  image: image.value,
+  image: autoVersion.value ? '' : image.value,
   namespace: form.namespace,
   deployment: form.deployment,
   container: form.container,
@@ -234,7 +450,10 @@ const { data: scriptData, isFetching: scriptLoading } = useQuery({
     }
     return request<{ script: string }>(`/api/releases/pipeline-script?${qs.toString()}`)
   },
-  enabled: computed(() => visible.value && !isRedeploy.value && Boolean(form.serviceId && form.env)),
+  enabled: computed(() =>
+    visible.value && !isRedeploy.value
+    && Boolean(form.env && (isNewService.value ? newServiceKey.value : form.serviceId)),
+  ),
   retry: false,
 })
 
@@ -272,6 +491,14 @@ async function copyScript() {
 }
 
 // ── 联动 ────────────────────────────────────────────────────
+/**
+ * 演示仓库不连真实 registry：沿用它做目标仓库，构建时就会以匿名身份推送被拒。
+ * 历史上发布过演示仓库的服务，模板里还留着 demo 仓库 id，这里一律当作「未选」。
+ */
+function isDemoRegistry(id: string) {
+  return Boolean(registryOptions.value?.items.find((i) => i.id === id)?.demo)
+}
+
 function autoImageRepo(serviceKey: string, registryId: string) {
   if (!serviceKey || !registryId) return
   void request<{ imageRepo: string }>(
@@ -287,6 +514,8 @@ function autoImageRepo(serviceKey: string, registryId: string) {
 function applyTemplate(t: Release) {
   if (appliedTemplateId.value === t.id) return
   appliedTemplateId.value = t.id
+  suppressVersionSync.value = true
+  void nextTick(() => { suppressVersionSync.value = false })
   // 立即发布沿用模板的目标类型；新建发布让用户自由选择，不被历史锁定——
   // 否则服务上次发的是 K8s，弹窗一打开就停在 K8s，看不到「目标主机 / 部署命令」。
   if (isRedeploy.value) form.targetType = t.targetType
@@ -294,19 +523,34 @@ function applyTemplate(t: Release) {
   form.dryRun = isRedeploy.value ? t.dryRun : true
   // 立即发布复用镜像；新建发布默认完整走一次构建。
   form.skipBuild = isRedeploy.value
-  form.branch = t.branch || 'master'
+  // 分支：立即发布沿用该发布单的分支；新建发布以服务构建配置为准，
+  // 不被上一次发布的分支悄悄覆盖。
+  if (isRedeploy.value) form.branch = t.branch || 'master'
   form.container = t.target.container ?? ''
-  if (t.registryId) form.registryId = t.registryId
+  if (t.registryId && !isDemoRegistry(t.registryId)) form.registryId = t.registryId
   if (t.target.imageRepo) form.imageRepo = t.target.imageRepo
   else if (t.image) form.imageRepo = splitImage(t.image).repo
   form.imageTag = splitImage(t.image).tag
   form.imageTouched = false
 
-  if (form.targetType === 'k8s') {
-    form.clusterId = t.target.clusterId || form.clusterId
-    form.namespace = t.target.namespace ?? ''
+  // 只回填与「本次目标类型」一致的历史坐标。新建 K8s 发布时若上次是虚拟机，
+  // 不能拿虚拟机模板把命名空间/服务名清空（那会让服务名下拉一直不可用）。
+  if (form.targetType === 'k8s' && t.targetType === 'k8s') {
+    // 历史模板里的集群可能早已删除：只有列表确认存在时才继承，
+    // 否则保留当前选择 / 回落到第一个集群，避免拿失效 ID 去发布。
+    const known = clusters.value?.items ?? []
+    const templateCluster = t.target.clusterId ?? ''
+    const usable = templateCluster && (known.length === 0 || known.some((c) => c.id === templateCluster))
+    form.clusterId = usable ? templateCluster : (form.clusterId || known[0]?.id || '')
+    form.namespace = usable ? (t.target.namespace ?? '') : ''
     form.deployment = t.target.deployment ?? ''
-  } else {
+    form.workloadKind = (t.target.workloadKind as 'Deployment' | 'StatefulSet') || 'Deployment'
+    // 立即发布只改镜像 / 版本，不回放首次创建时的 YAML。
+    if (isRedeploy.value) {
+      form.manifest = ''
+      form.manifestTouched = false
+    }
+  } else if (form.targetType !== 'k8s' && t.targetType !== 'k8s') {
     form.hostIds = [...(t.target.hostIds ?? [])]
     form.deployCmd = t.target.deployCmd ?? ''
     form.restartCmd = t.target.restartCmd ?? ''
@@ -319,23 +563,32 @@ function applyTemplate(t: Release) {
     if (!form.imageTag) form.imageTag = t.version
   }
   if (!form.version) form.version = t.version
+  // 版本号可能在上面的步骤里刚被赋值；模板镜像 tag 才是立即发布的默认值。
+  const templateTag = splitImage(t.image).tag
+  if (templateTag) form.imageTag = templateTag
+  else if (!form.imageTag) form.imageTag = t.version
 }
 
 function reset() {
   appliedTemplateId.value = ''
   envTouched.value = false
+  suppressVersionSync.value = false
   scriptOpen.value = false
   form.serviceId = props.serviceId ?? ''
   form.env = props.env ?? ''
-  form.targetType = 'vm'
+  form.targetType = fixedMode.value ?? 'vm'
   form.version = ''
   form.branch = 'master'
+  form.repoUrl = ''
   form.dryRun = true
   form.skipBuild = isRedeploy.value
   form.clusterId = ''
   form.namespace = ''
   form.deployment = ''
   form.container = ''
+  form.workloadKind = 'Deployment'
+  form.manifest = ''
+  form.manifestTouched = false
   form.hostIds = []
   form.deployCmd = ''
   form.restartCmd = ''
@@ -348,6 +601,7 @@ function reset() {
   form.artifact = ''
   form.grayWeights = ''
   form.approvalChain = ''
+  newServiceKey.value = ''
   customScript.value = ''
   scriptTouched.value = false
 }
@@ -358,59 +612,111 @@ watch(
   (open) => {
     if (!open) return
     reset()
+    // 集群列表可能已经在缓存里（不会再触发 clusters watcher），这里补一次默认值。
+    if (form.targetType === 'k8s' && !form.clusterId) {
+      form.clusterId = clusters.value?.items[0]?.id ?? ''
+    }
     const list = services.value?.items ?? []
-    if (!form.serviceId) form.serviceId = list[0]?.id ?? ''
+    // 立即发布必须等服务单模板来定位服务，绝不能先落到列表第一项：
+    // 否则点 nginx 的「立即发布」，弹窗头会显示成 auth-service。
+    if (!form.serviceId && !isRedeploy.value) form.serviceId = list[0]?.id ?? ''
     const svc = list.find((s) => s.id === form.serviceId)
     if (!form.env) form.env = svc?.targets[0]?.env ?? 'prod'
+    // 带服务 ID 打开时补上源码配置，分支下拉才有仓库可查。
+    if (svc && !form.repoUrl) {
+      form.repoUrl = svc.repoUrl ?? ''
+      form.branch = svc.defaultBranch || 'master'
+    }
   },
 )
 
 // 服务列表晚到（首次打开）时补选默认服务。
 watch(services, (value) => {
   if (!visible.value || !value?.items.length) return
-  if (!form.serviceId) {
+  // 立即发布的服务由模板决定，这里不能再补默认值。
+  if (!form.serviceId && !isRedeploy.value) {
     form.serviceId = props.serviceId ?? value.items[0].id
-    const svc = value.items.find((s) => s.id === form.serviceId)
-    if (!form.env) form.env = svc?.targets[0]?.env ?? 'prod'
-    form.artifactType = (svc?.artifactType as 'image' | 'jar' | 'war') || 'image'
+  }
+  const svc = value.items.find((s) => s.id === form.serviceId)
+  if (!svc) return
+  if (!form.env) form.env = svc.targets[0]?.env ?? 'prod'
+  // 列表晚于弹窗到达时补上源码配置；已有值不覆盖，避免冲掉用户手改。
+  if (!form.repoUrl) {
+    form.repoUrl = svc.repoUrl ?? ''
+    form.branch = svc.defaultBranch || 'master'
+    form.artifactType = (svc.artifactType as 'image' | 'jar' | 'war') || 'image'
   }
 })
 
 // 模板到达后统一回填。
 watch(template, (t) => {
   if (!visible.value || !t) return
-  if (!form.serviceId) form.serviceId = t.serviceId
-  if (!envTouched.value) form.env = t.env
+  // 模板是立即发布的唯一事实来源：服务、环境都跟着它，避免残留上一个服务的选中值。
+  if (isRedeploy.value || !form.serviceId) form.serviceId = t.serviceId
+  if (isRedeploy.value || !envTouched.value) form.env = t.env
   applyTemplate(t)
 })
 
 // 服务/环境切换：清掉继承字段，等新模板再填，避免拿上个服务的坐标发到别的环境。
 function onServiceChange() {
   appliedTemplateId.value = ''
+  // allow-create 会把用户输入的名字原样写进 v-model。
+  // 如果它其实是已有服务的 key / 名称（而不是 id），换成真正的 id，
+  // 否则历史发布、模板、脚本这些按 id 查询的接口都拿不到数据。
+  const typed = form.serviceId.trim()
+  const matched = (services.value?.items ?? []).find(
+    (s) => s.id === typed || s.key === typed || s.name === typed,
+  )
+  if (matched && matched.id !== form.serviceId) form.serviceId = matched.id
+  if (isNewService.value) {
+    // ASCII 名字直接推导；纯中文等推不出 key 时给一个稳定的 svc-xxxx，
+    // 保证脚本预览、镜像地址与最终服务标识完全一致。
+    newServiceKey.value = deriveServiceKey(form.serviceId) || `svc-${Math.random().toString(36).slice(2, 10)}`
+  } else {
+    newServiceKey.value = ''
+  }
   const svc = selectedService.value
-  if (svc && !svc.targets.some((t) => t.env === form.env)) {
+  if (!svc) {
+    // 新输入的服务不在目录里：环境取默认值，否则后端会以「环境不合法」拒绝建单。
+    form.env = form.env || 'prod'
+  } else if (!svc.targets.some((t) => t.env === form.env)) {
     form.env = svc.targets[0]?.env ?? 'prod'
   }
   form.version = ''
   form.imageTag = ''
+  // 代码地址 / 分支跟随服务配置；新服务由用户直接填写。
+  form.repoUrl = svc?.repoUrl ?? ''
+  form.branch = svc?.defaultBranch || 'master'
   form.hostIds = []
   form.deployCmd = ''
   form.restartCmd = ''
   form.healthUrl = ''
   form.namespace = ''
   form.deployment = ''
+  // 换服务后把 K8s 的必填坐标恢复成可用默认值：
+  // 之前只清空不回填，导致命名空间下拉变空、服务名为空、首次发布 YAML 也不出现。
+  if (form.targetType === 'k8s') {
+    if (!form.clusterId) form.clusterId = clusters.value?.items[0]?.id ?? ''
+    if (!form.namespace) {
+      form.namespace = k8sOptions.value?.defaultNamespace || namespaces.value[0] || ''
+    }
+    // 新服务没有历史可继承，直接把工作负载名默认成服务标识，
+    // 这样 YAML 编辑器会按这个名字自动生成。
+    if (isNewService.value && !form.deployment) {
+      form.deployment = serviceKeyForImage.value
+    }
+  }
   // 部署方式跟随服务默认（镜像 / JAR / WAR），用户仍可在表单里改。
   form.artifactType = (svc?.artifactType as 'image' | 'jar' | 'war') || 'image'
   form.artifact = ''
-  const key = svc?.key
-  if (key && form.registryId) autoImageRepo(key, form.registryId)
-}
-
-function onEnvChange() {
-  envTouched.value = true
-  appliedTemplateId.value = ''
-  form.version = ''
-  form.imageTag = ''
+  // 新输入的服务名也要有镜像地址：用推导出的 key 生成，避免沿用上一个服务的仓库路径。
+  const key = serviceKeyForImage.value
+  if (key && form.registryId) {
+    form.imageTouched = false
+    autoImageRepo(key, form.registryId)
+  } else if (!key) {
+    form.imageRepo = ''
+  }
 }
 
 watch(() => form.targetType, (type) => {
@@ -420,9 +726,19 @@ watch(() => form.targetType, (type) => {
 })
 
 watch(clusters, (value) => {
-  if (form.targetType !== 'k8s' || form.clusterId) return
-  form.clusterId = form.clusterId || value?.items[0]?.id || ''
-})
+  if (form.targetType !== 'k8s') return
+  const items = value?.items ?? []
+  if (!form.clusterId) {
+    form.clusterId = items[0]?.id ?? ''
+    return
+  }
+  // 模板里的集群已被删除时，这里兜底回落到第一个可用集群并清空命名空间，
+  // 否则 /options 会一直 404，命名空间下拉看起来像「选不到 test」。
+  if (items.length && !items.some((c) => c.id === form.clusterId)) {
+    form.clusterId = items[0].id
+    form.namespace = ''
+  }
+}, { immediate: true })
 
 watch(k8sOptions, (value) => {
   if (!value) return
@@ -437,14 +753,27 @@ function onClusterChange() {
 }
 
 function onNamespaceChange() {
-  // 换命名空间后旧服务名多半不在这个空间里，清掉免得发到不存在的负载。
-  if (form.deployment && !deployments.value.some((d) => d.name === form.deployment)) {
-    form.deployment = ''
-  }
+  if (!form.deployment) return
+  const all = k8sOptions.value?.deployments ?? []
+  const existsElsewhere = all.some((d) => d.name === form.deployment)
+  const existsHere = deployments.value.some((d) => d.name === form.deployment)
+  // 换命名空间后，旧空间里选中的已有工作负载要清掉，免得发到不存在的负载。
+  // 但首次发布的工作负载名本来就不在任何空间里，切换命名空间正是选创建位置，
+  // 这里如果一并清空，首次发布 YAML 会凭空消失。
+  if (existsElsewhere && !existsHere) form.deployment = ''
+}
+
+/**
+ * 从下拉里选中已有工作负载时，用集群里的实际类型回填。
+ * 只在不歧义时自动切换；用户随后手动改类型不会被抢回去。
+ */
+function onDeploymentChange(value: string) {
+  const matched = deployments.value.filter((d) => d.name === value)
+  if (matched.length === 1) form.workloadKind = matched[0].kind ?? 'Deployment'
 }
 
 function onRegistryChange() {
-  const key = selectedService.value?.key
+  const key = serviceKeyForImage.value
   if (key && form.registryId) {
     form.imageTouched = false
     autoImageRepo(key, form.registryId)
@@ -461,30 +790,52 @@ watch(currentDeployment, (dep) => {
 })
 
 // 默认镜像仓库就位后，按服务名生成镜像地址。
-watch([registryOptions, () => selectedService.value?.key], ([options, key]) => {
+watch([registryOptions, () => serviceKeyForImage.value], ([options, key]) => {
   if (!visible.value) return
-  if (!form.registryId && options?.defaultId) form.registryId = options.defaultId
+  if (options?.defaultId && (!form.registryId || isDemoRegistry(form.registryId))) {
+    form.registryId = options.defaultId
+  }
   if (!form.imageRepo && key && form.registryId) autoImageRepo(key, form.registryId)
 })
 
 // 版本号是这次发布的主参数：没手改镜像时，镜像 tag 跟随版本号。
-// 例外是 K8s 的立即发布：镜像沿用上次（tag 可能是 latest），不能被归档版本号改掉。
+// 立即发布同样适用——「变更」按钮的前提就是镜像能换。
 watch(() => form.version, (version) => {
-  if (form.imageTouched) return
-  if (isRedeploy.value && form.targetType === 'k8s') return
+  if (form.imageTouched || suppressVersionSync.value) return
   form.imageTag = version
 })
 
 // ── 提交 ────────────────────────────────────────────────────
+/**
+ * Harbor 的镜像地址必须是 host/项目/镜像名。用户只写到项目这一级（host/项目）时
+ * 自动补上服务名，否则推送阶段才会报 invalid repository name。
+ */
+function normalizeImageRepo(repo: string): string {
+  if (!repo) return repo
+  const registry = registryOptions.value?.items.find((i) => i.id === form.registryId)
+  if (registry?.kind !== 'harbor') return repo
+  const trimmed = repo.replace(/^https?:\/\//, '').replace(/\/+$/, '')
+  if (trimmed.split('/').length !== 2) return repo
+  const key = serviceKeyForImage.value
+  return key ? `${trimmed}/${key}` : repo
+}
+
 function buildTarget(): DeployTarget {
   if (form.targetType === 'k8s') {
+    // YAML 只在首次创建工作负载时提交；已有工作负载只改镜像，
+    // 避免回放初始配置把手改过的副本数 / 探针覆盖掉。
+    const manifest = !isRedeploy.value && isNewDeployment.value
+      ? form.manifest.trim()
+      : ''
     return {
       type: 'k8s',
       clusterId: form.clusterId,
       namespace: form.namespace,
       deployment: form.deployment,
       container: form.container.trim() || undefined,
-      imageRepo: form.imageRepo.trim() || undefined,
+      workloadKind: form.workloadKind,
+      manifest: manifest || undefined,
+      imageRepo: normalizeImageRepo(form.imageRepo.trim()) || undefined,
       registryId: form.registryId || undefined,
     }
   }
@@ -499,7 +850,7 @@ function buildTarget(): DeployTarget {
   if (form.artifactType === 'image') {
     return {
       ...common,
-      imageRepo: form.imageRepo.trim() || undefined,
+      imageRepo: normalizeImageRepo(form.imageRepo.trim()) || undefined,
       registryId: form.registryId || undefined,
     }
   }
@@ -529,7 +880,8 @@ async function submit() {
       return
     }
   }
-  if (!VERSION_RE.test(form.version.trim())) {
+  // 源码构建的版本 / tag 由平台自动生成；只有复用已有镜像或立即发布才需要填写。
+  if (!autoVersion.value && !VERSION_RE.test(form.version.trim())) {
     ElMessage.warning(t('publish.versionFormat'))
     return
   }
@@ -549,7 +901,62 @@ async function submit() {
     .split(/[,，]/)
     .map((s) => s.trim())
     .filter(Boolean)
+  // 本次新建 / 改名复用到的服务实体：用它判断代码地址是否已经落库，
+  // 避免拿不到最新列表缓存时多发一次「值没变」的 build-config PATCH。
+  let persisted: Service | null = null
   try {
+    // 输入的是目录里没有的新名字：先建服务实体，后续历史/详情都能按 id 追溯。
+    if (!props.releaseId && isNewService.value) {
+      const typed = form.serviceId.trim()
+      const known = (services.value?.items ?? []).find((s) => s.key === typed || s.name === typed)
+      if (known) {
+        form.serviceId = known.id
+        persisted = known
+      } else {
+        try {
+          const created = await request<{ service: Service }>('/api/services', {
+            method: 'POST',
+            body: {
+              name: typed,
+              key: newServiceKey.value || undefined,
+              repoUrl: form.repoUrl.trim() || undefined,
+              defaultBranch: form.branch.trim() || undefined,
+            },
+          })
+          form.serviceId = created.service.id
+          persisted = created.service
+        } catch (e) {
+          // 上一次提交可能已经把服务建出来了（比如随后建单失败再重试），
+          // 此时唯一键冲突不代表本次不能继续：按标识/名字找回后直接建单。
+          const latest = await request<{ items: Service[] }>('/api/services').catch(() => null)
+          const existing = latest?.items.find((s) =>
+            s.key === (newServiceKey.value || typed) || s.name === typed,
+          )
+          if (!existing) throw e
+          form.serviceId = existing.id
+          persisted = existing
+        }
+        void queryClient.invalidateQueries({ queryKey: ['publish-services'] })
+      }
+    }
+    // 代码地址 / 分支是自动构建的入口：已有服务在表单里改过就落库，
+    // 之后的每次发布都会按这份配置拉代码、构建镜像。
+    if (!props.releaseId) {
+      const repoUrl = form.repoUrl.trim()
+      const branch = form.branch.trim() || 'master'
+      const svc = (services.value?.items ?? []).find((s) => s.id === form.serviceId) ?? persisted
+      const changed = svc
+        ? repoUrl !== (svc.repoUrl ?? '') || branch !== (svc.defaultBranch || 'master')
+        : repoUrl !== ''
+      if (changed) {
+        await request<{ service: Service }>(`/api/services/${form.serviceId}/build-config`, {
+          method: 'PATCH',
+          body: { repoUrl, defaultBranch: branch },
+        })
+        void queryClient.invalidateQueries({ queryKey: ['publish-services'] })
+        void queryClient.invalidateQueries({ queryKey: ['services'] })
+      }
+    }
     const release = props.releaseId
       ? (await request<{ release: Release }>(`/api/releases/${props.releaseId}/redeploy`, {
         method: 'POST',
@@ -569,9 +976,12 @@ async function submit() {
         body: {
           serviceId: form.serviceId,
           env: form.env,
-          version: form.version.trim(),
+          // 留空让后端按提交时间生成版本号与镜像 tag。
+          version: autoVersion.value ? '' : form.version.trim(),
           branch: form.branch.trim() || 'master',
-          image: image.value || undefined,
+          // 自动版本模式不指定完整镜像：后端用 target.imageRepo + 版本号拼出来，
+          // 避免这里传一个 latest 之类的固定 tag 把自动 tag 覆盖掉。
+          image: autoVersion.value ? undefined : (image.value || undefined),
           target,
           dryRun: form.dryRun,
           skipBuild: form.skipBuild,
@@ -596,8 +1006,8 @@ async function submit() {
 <template>
   <el-dialog
     v-model="visible"
-    :title="isRedeploy ? t('publish.redeploy') : t('publish.create')"
-    :width="isRedeploy ? '560px' : '800px'"
+    :title="dialogTitle"
+    :width="isRedeploy ? '780px' : '820px'"
     destroy-on-close
     class="publish-dialog"
   >
@@ -606,7 +1016,15 @@ async function submit() {
       <div class="head-row">
         <template v-if="!isRedeploy">
           <div class="svc-pick">
-            <el-select v-model="form.serviceId" filterable :placeholder="t('publish.selectService')" class="svc-select" @change="onServiceChange">
+            <el-select
+              v-model="form.serviceId"
+              filterable
+              allow-create
+              default-first-option
+              :placeholder="t('publish.selectServiceOrInput')"
+              class="svc-select"
+              @change="onServiceChange"
+            >
               <el-option
                 v-for="svc in services?.items ?? []"
                 :key="svc.id"
@@ -614,31 +1032,79 @@ async function submit() {
                 :value="svc.id"
               />
             </el-select>
-            <el-select v-model="form.env" style="width: 110px" @change="onEnvChange">
-              <el-option v-for="e in envOptions" :key="e" :label="e" :value="e" />
-            </el-select>
+            <!-- 目标类型已由入口区分；环境维度暂不展示，内部取服务默认环境。 -->
           </div>
-          <el-radio-group v-model="form.targetType" class="target-switch">
+          <el-radio-group v-if="!fixedMode" v-model="form.targetType" class="target-switch">
             <el-radio-button label="k8s">{{ t('publish.k8sCluster') }}</el-radio-button>
             <el-radio-button label="vm">{{ t('publish.vm') }}</el-radio-button>
           </el-radio-group>
+          <el-tag v-else size="small" effect="plain">
+            {{ fixedMode === 'k8s' ? 'K8s' : t('publish.vm') }}
+          </el-tag>
         </template>
         <template v-else>
           <div class="svc-fixed">
-            <span class="svc-name">{{ selectedService?.name ?? template?.serviceName }}</span>
-            <span class="mono svc-key">{{ selectedService?.key ?? template?.serviceKey }}</span>
-            <el-tag size="small" effect="plain">{{ form.env }}</el-tag>
+            <span class="svc-name">{{ template?.serviceName ?? selectedService?.name }}</span>
+            <span class="mono svc-key">{{ template?.serviceKey ?? selectedService?.key }}</span>
             <el-tag size="small" type="info" effect="plain">{{ form.targetType === 'k8s' ? 'K8s' : t('publish.vm') }}</el-tag>
           </div>
         </template>
       </div>
 
+      <div v-if="!isRedeploy && isNewService" class="param-hint new-svc-hint">
+        {{ t('publish.newServiceHint', { name: form.serviceId.trim(), key: serviceKeyForImage || 'svc-…' }) }}
+      </div>
+
+      <!-- 源码配置：填写后发布即自动构建镜像（类比 Jenkins 流水线的源码地址）。 -->
+      <div v-if="!isRedeploy" class="source-row">
+        <div class="field source-repo">
+          <span class="field-label">{{ t('publish.repoUrl') }}</span>
+          <el-input
+            v-model="form.repoUrl"
+            clearable
+            :placeholder="t('publish.repoUrlPlaceholder')"
+          />
+        </div>
+        <div class="field source-branch">
+          <span class="field-label">{{ t('publish.branch') }}</span>
+          <!-- 分支直接来自远端仓库：下拉里就是仓库现有的分支，默认不需要手填。 -->
+          <el-select
+            v-model="form.branch"
+            filterable
+            allow-create
+            default-first-option
+            :loading="branchesLoading"
+            :placeholder="t('publish.branchPlaceholder')"
+            :no-data-text="branchesLoading ? t('publish.branchLoading') : t('publish.branchEmpty')"
+            style="width: 100%"
+          >
+            <el-option v-for="b in branchOptions" :key="b" :label="b" :value="b" />
+          </el-select>
+          <div v-if="branchesFailed" class="branch-hint">
+            <span>{{ branchErrorText }}</span>
+            <el-button text size="small" @click="refetchBranches()">{{ t('common.retry') }}</el-button>
+          </div>
+        </div>
+      </div>
+      <div v-if="!isRedeploy && !form.repoUrl" class="param-hint repo-hint">
+        {{ isNewService ? t('publish.repoUrlHintNew') : t('publish.repoUrlHintMissing') }}
+      </div>
+
       <!-- 本次参数：只放这次真正会变的 -->
       <div class="param-box">
-        <div class="param-grid" :class="{ 'three-col': form.targetType === 'k8s' }">
-          <div class="field">
+        <div class="param-grid" :class="{ 'four-col': form.targetType === 'k8s' }">
+          <!-- 源码构建发布不需要选版本：平台按提交时间生成版本号与镜像 tag。 -->
+          <div v-if="!autoVersion" class="field">
             <span class="field-label">{{ t('publish.version') }}</span>
+            <!-- 新服务没有历史版本可选：直接输入，避免 allow-create 下拉必须回车才提交。 -->
+            <el-input
+              v-if="isNewService"
+              v-model="form.version"
+              class="version-input"
+              :placeholder="t('publish.versionPlaceholder')"
+            />
             <el-select
+              v-else
               v-model="form.version"
               filterable
               allow-create
@@ -667,11 +1133,19 @@ async function submit() {
 
           <template v-if="form.targetType === 'k8s'">
             <div class="field">
+              <span class="field-label">{{ t('publish.workloadKind') }}</span>
+              <el-select v-model="form.workloadKind" style="width: 100%">
+                <el-option label="Deployment" value="Deployment" />
+                <el-option label="StatefulSet" value="StatefulSet" />
+              </el-select>
+            </div>
+            <div class="field">
               <span class="field-label">{{ t('publish.namespace') }}</span>
               <el-select
                 v-model="form.namespace"
                 filterable
                 allow-create
+                default-first-option
                 :loading="k8sLoading"
                 :placeholder="t('publish.selectNamespace')"
                 style="width: 100%"
@@ -686,12 +1160,19 @@ async function submit() {
                 v-model="form.deployment"
                 filterable
                 allow-create
+                default-first-option
                 :disabled="!form.namespace"
                 :placeholder="t('publish.selectDeployment')"
                 style="width: 100%"
+                @change="onDeploymentChange"
               >
                 <el-option v-for="d in deployments" :key="d.name" :label="d.name" :value="d.name" />
               </el-select>
+              <div v-if="isNewDeployment" class="deploy-hint">
+                {{ isRedeploy
+                  ? t('publish.deploymentAutoCreateSimple', { kind: form.workloadKind, name: form.deployment.trim() })
+                  : t('publish.deploymentAutoCreate', { kind: form.workloadKind, name: form.deployment.trim() }) }}
+              </div>
             </div>
           </template>
         </div>
@@ -706,66 +1187,65 @@ async function submit() {
           </el-radio-group>
         </div>
 
-        <!-- 镜像：新建时可换仓库/tag，立即发布沿用上次 -->
+        <!-- 镜像：新建与立即发布都可改，立即发布只是预填上次的值 -->
         <div v-if="form.targetType === 'k8s' || form.artifactType === 'image'" class="image-row">
           <span class="image-label">{{ t('publish.image') }}</span>
-          <template v-if="!isRedeploy">
-            <el-input
-              v-model="form.imageRepo"
-              class="mono repo-input"
-              :placeholder="t('publish.imageRepoPlaceholder')"
-              @input="form.imageTouched = true"
+          <el-input
+            v-model="form.imageRepo"
+            class="mono repo-input"
+            :placeholder="t('publish.imageRepoPlaceholder')"
+            @input="form.imageTouched = true"
+          />
+          <span class="colon">:</span>
+          <!-- 源码构建时 tag 由平台自动生成，用户不需要（也不能）手填。 -->
+          <span v-if="autoVersion" class="auto-tag mono">{{ t('publish.autoTag') }}</span>
+          <el-input
+            v-else
+            v-model="form.imageTag"
+            class="mono tag-input"
+            placeholder="tag"
+            @input="form.imageTouched = true"
+          />
+          <el-select
+            v-model="form.registryId"
+            clearable
+            :placeholder="t('publish.registry')"
+            class="reg-select"
+            @change="onRegistryChange"
+          >
+            <el-option
+              v-for="r in registryOptions?.items ?? []"
+              :key="r.id"
+              :label="r.name + (r.demo ? t('publish.demoSuffix') : '')"
+              :value="r.id"
             />
-            <span class="colon">:</span>
-            <el-input
-              v-model="form.imageTag"
-              class="mono tag-input"
-              placeholder="tag"
-              @input="form.imageTouched = true"
-            />
-            <el-select
-              v-model="form.registryId"
-              clearable
-              :placeholder="t('publish.registry')"
-              class="reg-select"
-              @change="onRegistryChange"
-            >
-              <el-option
-                v-for="r in registryOptions?.items ?? []"
-                :key="r.id"
-                :label="r.name + (r.demo ? '（演示）' : '')"
-                :value="r.id"
-              />
-            </el-select>
-          </template>
-          <span v-else class="mono image-ref">{{ image || t('publish.reuseImage') }}</span>
+          </el-select>
         </div>
 
         <!-- 制品：Java 包部署（jar / war），不经过镜像 -->
         <div v-else class="image-row">
           <span class="image-label">{{ form.artifactType.toUpperCase() }}</span>
-          <template v-if="!isRedeploy">
-            <el-input
-              v-model="form.artifact"
-              class="mono repo-input"
-              :placeholder="t('publish.artifactPlaceholder', { key: selectedService?.key ?? 'service', version: form.version || 'x.y.z', type: form.artifactType })"
-            />
-          </template>
-          <span v-else class="mono image-ref">{{ form.artifact || t('publish.reuseArtifact', { type: form.artifactType }) }}</span>
+          <el-input
+            v-model="form.artifact"
+            class="mono repo-input"
+            :placeholder="t('publish.artifactPlaceholder', { key: selectedService?.key ?? 'service', version: form.version || 'x.y.z', type: form.artifactType })"
+          />
         </div>
 
         <div class="image-hint">
           <template v-if="isRedeploy">
-            <span class="tiny muted">{{ form.artifactType === 'image' ? t('publish.reuseImageHint') : t('publish.reuseArtifactHint') }}</span>
+            <span class="tiny muted">{{ form.artifactType === 'image' ? t('publish.redeployImageHint') : t('publish.redeployArtifactHint') }}</span>
           </template>
           <template v-else>
             <template v-if="form.targetType === 'k8s' && currentDeployment">
               {{ t('publish.currentRunning') }}<span class="mono">{{ currentDeployment.image }}</span>
             </template>
             <span class="tiny muted">
-              {{ form.artifactType === 'image'
-                ? t('publish.tagFollowVersion')
-                : artifactHint }}
+              {{ autoVersion
+                ? t('publish.autoVersionHint')
+                : form.artifactType === 'image'
+                  ? t('publish.tagFollowVersion')
+                  : artifactHint }}
             </span>
           </template>
           <el-checkbox v-if="!isRedeploy" v-model="form.skipBuild" size="small">
@@ -785,6 +1265,25 @@ async function submit() {
             <el-option v-for="c in clusters?.items ?? []" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
         </div>
+      </div>
+
+      <!-- 首次发布：集群里还没有该工作负载时，用这份 YAML 创建 -->
+      <div v-if="!isRedeploy && form.targetType === 'k8s' && isNewDeployment" class="param-box manifest-box">
+        <div class="box-title">
+          {{ t('publish.manifestTitle', { kind: form.workloadKind }) }}
+          <span class="tiny muted">{{ t('publish.manifestHint') }}</span>
+          <el-button text size="small" class="manifest-restore" @click="restoreManifest">
+            {{ t('publish.restoreManifest') }}
+          </el-button>
+        </div>
+        <textarea
+          v-model="form.manifest"
+          class="script-code manifest-code"
+          spellcheck="false"
+          rows="16"
+          :placeholder="t('publish.manifestPlaceholder')"
+          @input="onManifestInput"
+        />
       </div>
 
       <!-- 虚拟机：发布到哪台机器（新建发布时始终可编辑，立即发布沿用上次） -->
@@ -1005,6 +1504,23 @@ async function submit() {
   grid-template-columns: 0.9fr 1fr 1fr;
 }
 
+.param-grid.four-col {
+  grid-template-columns: 0.8fr 0.8fr 1fr 1fr;
+}
+
+.manifest-box .box-title {
+  align-items: center;
+}
+
+.manifest-restore {
+  margin-left: auto;
+}
+
+.manifest-code {
+  min-height: 260px;
+  max-height: 46vh;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -1075,6 +1591,20 @@ async function submit() {
   width: 92px;
 }
 
+.auto-tag {
+  flex: 0 0 92px;
+  width: 92px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  color: var(--ink-3);
+  font-size: 12px;
+  background: var(--bg-soft, #f7f8fa);
+}
+
 .reg-select {
   flex: 0 0 120px;
   width: 120px;
@@ -1109,6 +1639,47 @@ async function submit() {
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+/* 新服务提示是「说明」而不是「警告」，用信息蓝。 */
+.new-svc-hint {
+  color: #2563eb;
+  margin-top: -2px;
+  margin-bottom: 10px;
+}
+
+/* 源码配置行：代码地址占大头，分支短输入。 */
+.source-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px;
+  gap: 12px 16px;
+  margin: 12px 0 0;
+}
+
+.source-row .field {
+  gap: 6px;
+}
+
+.repo-hint {
+  margin-top: 6px;
+  margin-bottom: 0;
+  color: var(--ink-3);
+}
+
+.branch-hint {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+/* Deployment 不存在时的自动创建提示，跟在输入框下方。 */
+.deploy-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #2563eb;
+  line-height: 1.5;
 }
 
 /* ── Pipeline 脚本 ──────────────────────────────────────── */

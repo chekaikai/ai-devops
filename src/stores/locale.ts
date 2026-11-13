@@ -1,10 +1,10 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { useI18n } from 'vue-i18n'
+import { LOCALE_STORAGE_KEY, type Locale } from '@/i18n'
 
-export type Locale = 'zh' | 'en'
+export type { Locale }
 
-const STORAGE_KEY = 'platform-locale'
+const STORAGE_KEY = LOCALE_STORAGE_KEY
 
 /**
  * 界面语言状态。
