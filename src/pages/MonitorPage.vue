@@ -1,26 +1,42 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { BigScreen, MonitorPanel, MetricSeries } from '@/lib/types'
+import MonitorPanelCard from '@/components/MonitorPanelCard.vue'
+import { formatTime } from '@/lib/format'
 
 const { t } = useI18n()
 const router = useRouter()
 const autoRefresh = ref(true)
 const fullscreen = ref(false)
 const clock = ref(new Date())
+const hostFilter = ref(localStorage.getItem('monitor.host') || '')
+
+const { data: hostData } = useQuery({
+  queryKey: ['monitor-hosts'],
+  queryFn: () => request<{ items: string[] }>('/api/monitoring/hosts'),
+})
+const hosts = computed(() => hostData.value?.items ?? [])
 
 const { data, isLoading, refetch, isFetching, dataUpdatedAt } = useQuery({
-  queryKey: ['big-screen'],
-  queryFn: () => request<{ screen: BigScreen }>('/api/monitoring/screen'),
+  queryKey: computed(() => ['big-screen', hostFilter.value]),
+  queryFn: () => {
+    const qs = hostFilter.value ? `?host=${encodeURIComponent(hostFilter.value)}` : ''
+    return request<{ screen: BigScreen }>(`/api/monitoring/screen${qs}`)
+  },
   refetchInterval: computed(() => (autoRefresh.value ? 15_000 : false)),
 })
 
+watch(hostFilter, (value) => {
+  localStorage.setItem('monitor.host', value)
+})
+
 const screen = computed(() => data.value?.screen)
-const updatedAt = computed(() => dataUpdatedAt.value ? new Date(dataUpdatedAt.value).toLocaleTimeString('zh-CN') : '—')
+const updatedAt = computed(() => dataUpdatedAt.value ? formatTime(dataUpdatedAt.value) : '—')
 
 let timer: number | undefined
 onMounted(() => {
@@ -92,12 +108,17 @@ function healthTone(h: { total: number; score: number; critical: number; warning
   return 'ok'
 }
 
+function themeColor(name: string, fallback: string) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+  return value || fallback
+}
+
 function healthBarColor(h: { total: number; score: number; critical: number; warning: number }) {
   const tone = healthTone(h)
-  if (tone === 'crit') return '#f2637b'
-  if (tone === 'warn') return '#f0a44b'
-  if (tone === 'idle') return '#4a5f7f'
-  return '#3ecf8e'
+  if (tone === 'crit') return themeColor('--danger', '#dc2626')
+  if (tone === 'warn') return themeColor('--warn', '#d97706')
+  if (tone === 'idle') return themeColor('--dot-idle', '#b7c0cd')
+  return themeColor('--ok', '#16a34a')
 }
 
 /** 是否未配置：总数为 0。 */
@@ -127,7 +148,7 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
         </div>
       </div>
       <div class="head-right">
-        <span class="clock">{{ clock.toLocaleTimeString('zh-CN') }}</span>
+        <span class="clock">{{ formatTime(clock) }}</span>
         <span class="sep">|</span>
         <span class="tiny">{{ t('monitor.updatedAt') }} {{ updatedAt }}</span>
         <el-switch v-model="autoRefresh" size="small" :active-text="t('monitor.autoRefresh')" />
@@ -177,6 +198,10 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
         <span>{{ t('monitor.customPanels') }}</span>
         <span class="tiny">{{ t('monitor.panelsCount', { n: screen?.panels.length ?? 0 }) }} · {{ t('monitor.datasourceCount', { n: screen?.datasources.length ?? 0 }) }}</span>
         <el-link type="primary" :underline="false" class="tiny" @click="router.push('/monitor-config')">{{ t('monitor.addEdit') }}</el-link>
+        <el-select v-model="hostFilter" size="small" class="panel-host-select" :placeholder="t('monitor.hostAll')">
+          <el-option :label="t('monitor.hostAll')" value="" />
+          <el-option v-for="h in hosts" :key="h" :label="h" :value="h" />
+        </el-select>
       </div>
 
       <div v-if="!screen?.panels.length" class="empty-state">
@@ -187,32 +212,7 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
       </div>
 
       <div v-else class="panel-grid">
-        <div v-for="p in screen.panels" :key="p.id" class="mcard" :class="[levelClass(p), p.span > 1 ? 'wide' : '']">
-          <div class="mcard-head">
-            <span class="mcard-title">{{ p.title }}</span>
-            <el-tag size="small" effect="dark" :type="levelClass(p) === 'critical' ? 'danger' : levelClass(p) === 'warning' ? 'warning' : levelClass(p) === 'unknown' ? 'info' : 'success'">
-              {{ levelClass(p) === 'unknown' ? t('monitor.noData') : levelClass(p) === 'critical' ? t('monitor.criticalLevel') : levelClass(p) === 'warning' ? t('monitor.warningLevel') : t('monitor.normalLevel') }}
-            </el-tag>
-          </div>
-          <div class="mcard-value">
-            {{ (p.value ?? 0).toFixed(1) }}<small>{{ p.unit }}</small>
-          </div>
-          <svg v-if="sparkline(p.series)" viewBox="0 0 240 56" preserveAspectRatio="none" class="spark">
-            <defs>
-              <linearGradient :id="'g' + p.id" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#4b8bff" stop-opacity="0.45" />
-                <stop offset="100%" stop-color="#4b8bff" stop-opacity="0" />
-              </linearGradient>
-            </defs>
-            <path :d="sparkline(p.series) + ' L240,56 L0,56 Z'" :fill="'url(#g' + p.id + ')'" />
-            <path :d="sparkline(p.series)" fill="none" stroke="#61a5ff" stroke-width="1.8" vector-effect="non-scaling-stroke" />
-          </svg>
-          <div v-else class="mcard-empty">{{ p.error || t('monitor.noPoints') }}</div>
-          <div class="mcard-foot">
-            <span class="mono">{{ p.query }}</span>
-            <span>{{ p.datasource }}</span>
-          </div>
-        </div>
+        <MonitorPanelCard v-for="p in screen.panels" :key="p.id" :panel="p" />
       </div>
     </section>
 
@@ -251,42 +251,49 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
 
 <style scoped>
 .screen {
+  /* 跟随平台主题：浅色主题浅底、深色主题深底，强调色跟随侧边栏皮肤。 */
+  --mon-accent: var(--skin-accent, var(--brand));
+  --mon-panel: var(--surface);
+  --mon-panel-2: var(--surface-2);
+  --mon-line: var(--line);
   min-height: 100vh;
-  background: #080f1e;
-  color: #dce7f7;
+  background:
+    radial-gradient(1100px 480px at 50% -12%, var(--skin-accent-soft, var(--brand-soft)), transparent 66%),
+    var(--bg);
+  color: var(--ink);
   padding: 18px 22px 26px;
   box-sizing: border-box;
 }
 .screen-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 18px; }
 .head-left { display: flex; align-items: center; gap: 12px; }
-.head-logo { width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, #2f6fed, #22b8cf); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; color: #fff; }
+.head-logo { width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, #2f6fed, var(--mon-accent)); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; color: #fff; }
 .screen-head h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: 0.02em; }
-.screen-head p { margin: 2px 0 0; font-size: 11px; color: #6f85a5; }
-.head-right { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #8ba1c0; }
-.clock { font-variant-numeric: tabular-nums; font-size: 15px; color: #fff; font-weight: 600; }
-.sep { color: #33445f; }
-.head-right :deep(.el-switch__label) { color: #8ba1c0; }
-.head-right :deep(.el-button) { background: #142239; border-color: #263a59; color: #dce7f7; }
+.screen-head p { margin: 2px 0 0; font-size: 11px; color: var(--ink-3); }
+.head-right { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--ink-3); }
+.clock { font-variant-numeric: tabular-nums; font-size: 15px; color: var(--ink); font-weight: 600; }
+.sep { color: var(--line); }
+.head-right :deep(.el-switch__label) { color: var(--ink-3); }
+.head-right :deep(.el-button) { background: var(--surface-2); border-color: var(--mon-line); color: var(--ink); }
 
 .kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 18px; }
 @media (max-width: 1200px) { .kpi-row { grid-template-columns: repeat(3, 1fr); } }
-.kpi { border: 1px solid #1b2c47; border-radius: 10px; padding: 12px 14px; background: linear-gradient(140deg, #101d33, #0c1729); position: relative; overflow: hidden; }
-.kpi::after { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent, #4b8bff); }
-.kpi.blue { --accent: #4b8bff; } .kpi.cyan { --accent: #22b8cf; } .kpi.purple { --accent: #9b7bff; }
-.kpi.green { --accent: #3ecf8e; } .kpi.orange { --accent: #f0a44b; } .kpi.red { --accent: #f2637b; }
-.kpi-label { font-size: 11px; color: #8299ba; }
+.kpi { border: 1px solid var(--mon-line); border-radius: 10px; padding: 12px 14px; background: linear-gradient(140deg, var(--mon-panel), var(--mon-panel-2)); position: relative; overflow: hidden; }
+.kpi::after { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent, var(--mon-accent)); }
+.kpi.blue { --accent: var(--mon-accent); } .kpi.cyan { --accent: var(--mon-accent); } .kpi.purple { --accent: #9b7bff; }
+.kpi.green { --accent: var(--ok); } .kpi.orange { --accent: var(--warn); } .kpi.red { --accent: var(--danger); }
+.kpi-label { font-size: 11px; color: var(--ink-3); }
 .kpi-value { font-size: 26px; font-weight: 650; line-height: 1.25; font-variant-numeric: tabular-nums; }
-.kpi-sub { font-size: 10px; color: #5f7698; }
+.kpi-sub { font-size: 10px; color: var(--ink-3); }
 
 .health-section { margin-bottom: 16px; }
 .health-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
 @media (max-width: 1200px) { .health-grid { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 760px) { .health-grid { grid-template-columns: repeat(2, 1fr); } }
 .health-card {
-  border: 1px solid #1b2c47;
+  border: 1px solid var(--mon-line);
   border-radius: 10px;
   padding: 12px 14px;
-  background: linear-gradient(140deg, #101d33, #0c1729);
+  background: linear-gradient(140deg, var(--mon-panel), var(--mon-panel-2));
   position: relative;
   overflow: hidden;
 }
@@ -297,63 +304,65 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
   top: 0;
   bottom: 0;
   width: 3px;
-  background: var(--accent, #3ecf8e);
+  background: var(--accent, var(--ok));
 }
-.health-card.ok { --accent: #3ecf8e; }
-.health-card.warn { --accent: #f0a44b; }
-.health-card.crit { --accent: #f2637b; }
-.health-card.idle { --accent: #4a5f7f; opacity: 0.75; }
+.health-card.ok { --accent: var(--ok); }
+.health-card.warn { --accent: var(--warn); }
+.health-card.crit { --accent: var(--danger); }
+.health-card.idle { --accent: var(--dot-idle); opacity: 0.75; }
 .health-head { display: flex; justify-content: space-between; align-items: baseline; }
-.health-label { font-size: 12px; color: #a8bdd9; font-weight: 600; }
+.health-label { font-size: 12px; color: var(--ink-2); font-weight: 600; }
 .health-score { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.health-score.idle { color: #4a5f7f; }
+.health-score.idle { color: var(--dot-idle); }
 .health-bar {
   height: 6px;
   border-radius: 3px;
-  background: #182943;
+  background: var(--surface-3);
   margin-top: 8px;
   overflow: hidden;
 }
 .health-bar-fill { height: 100%; border-radius: 3px; transition: width 0.4s ease; }
-.health-bar-fill.idle { width: 100%; background: #1f2f49; }
-.health-detail { margin-top: 8px; font-size: 11px; color: #5f7698; }
+.health-bar-fill.idle { width: 100%; background: var(--surface-3); }
+.health-detail { margin-top: 8px; font-size: 11px; color: var(--ink-3); }
 
 .panel-section, .bottom-grid { margin-bottom: 16px; }
 .section-title { display: flex; align-items: center; gap: 12px; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
-.section-title .tiny { font-weight: 400; color: #6f85a5; }
+.section-title .tiny { font-weight: 400; color: var(--ink-3); }
 .section-title :deep(.el-link) { margin-left: auto; }
-.panel-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-@media (max-width: 1200px) { .panel-grid { grid-template-columns: repeat(2, 1fr); } }
-.mcard { border: 1px solid #1b2c47; border-radius: 10px; padding: 12px 14px; background: #0e1a2e; min-height: 148px; display: flex; flex-direction: column; }
+.panel-host-select { width: 140px; flex: 0 0 140px; }
+.panel-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1200px) { .panel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.mcard { border: 1px solid var(--mon-line); border-radius: 10px; padding: 12px 14px; background: var(--mon-panel); min-height: 148px; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.mcard.full { grid-column: 1 / -1; min-width: 0; }
 .mcard.wide { grid-column: span 2; }
-.mcard.critical { border-color: #6d2a3b; } .mcard.warning { border-color: #6b5224; } .mcard.unknown { border-color: #263a59; }
+.mcard.critical { border-color: var(--danger); } .mcard.warning { border-color: var(--warn); } .mcard.unknown { border-color: var(--mon-line); }
 .mcard-head { display: flex; justify-content: space-between; align-items: center; }
-.mcard-title { font-size: 12px; color: #a8bdd9; }
+.mcard-title { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mcard-value { font-size: 26px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; }
-.mcard-value small { font-size: 12px; margin-left: 3px; color: #7e96b8; font-weight: 400; }
+.mcard-value small { font-size: 12px; margin-left: 3px; color: var(--ink-3); font-weight: 400; }
 .spark { width: 100%; height: 52px; margin-top: 4px; }
-.mcard-empty { flex: 1; display: flex; align-items: center; font-size: 11px; color: #6f85a5; }
-.mcard-foot { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; color: #5f7698; border-top: 1px solid #182943; padding-top: 7px; margin-top: auto; }
+.mcard-empty { flex: 1; display: flex; align-items: center; font-size: 11px; color: var(--ink-3); }
+.mcard-foot { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; color: var(--ink-3); border-top: 1px solid var(--surface-3); padding-top: 7px; margin-top: auto; min-width: 0; overflow: hidden; }
 .mcard-foot span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.empty-state { border: 1px dashed #263a59; border-radius: 10px; padding: 26px; text-align: center; color: #8299ba; display: flex; flex-direction: column; align-items: center; gap: 8px; }
-.empty-state p { margin: 0; font-size: 14px; color: #c3d5ec; }
+.empty-state { border: 1px dashed var(--mon-line); border-radius: 10px; padding: 26px; text-align: center; color: var(--ink-3); display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.empty-state p { margin: 0; font-size: 14px; color: var(--ink-2); }
 .empty-state span { font-size: 11px; }
 
 .bottom-grid { display: grid; grid-template-columns: 1.7fr 1fr; gap: 12px; }
 @media (max-width: 1100px) { .bottom-grid { grid-template-columns: 1fr; } }
-.host-panel, .ds-panel { border: 1px solid #1b2c47; border-radius: 10px; padding: 12px 14px; background: #0d182b; }
-.host-head, .host-row { display: grid; grid-template-columns: 2fr 0.8fr 0.8fr 0.8fr 0.8fr; gap: 8px; align-items: center; font-size: 12px; padding: 6px 0; border-bottom: 1px solid #172741; }
-.host-head { color: #6f85a5; font-size: 11px; }
+.host-panel, .ds-panel { border: 1px solid var(--mon-line); border-radius: 10px; padding: 12px 14px; background: var(--mon-panel); }
+.host-head, .host-row { display: grid; grid-template-columns: 2fr 0.8fr 0.8fr 0.8fr 0.8fr; gap: 8px; align-items: center; font-size: 12px; padding: 6px 0; border-bottom: 1px solid var(--mon-line); }
+.host-head { color: var(--ink-3); font-size: 11px; }
 .host-scroll { max-height: 230px; overflow-y: auto; }
 .host-name { display: flex; align-items: center; gap: 6px; overflow: hidden; }
-.host-name small { color: #5f7698; font-size: 10px; }
+.host-name small { color: var(--ink-3); font-size: 10px; }
 .dot-ok, .dot-bad { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; display: inline-block; }
-.dot-ok { background: #3ecf8e; } .dot-bad { background: #f2637b; }
-.crit { color: #f2637b; } .warn { color: #f0a44b; } .ok { color: #3ecf8e; } .muted { color: #6f85a5; }
-.ds-row { display: flex; align-items: center; gap: 9px; padding: 7px 0; border-bottom: 1px solid #172741; font-size: 12px; }
+.dot-ok { background: var(--ok); } .dot-bad { background: var(--danger); }
+.crit { color: var(--danger); } .warn { color: var(--warn); } .ok { color: var(--ok); } .muted { color: var(--ink-3); }
+.ds-row { display: flex; align-items: center; gap: 9px; padding: 7px 0; border-bottom: 1px solid var(--mon-line); font-size: 12px; }
 .ds-dot { width: 7px; height: 7px; border-radius: 50%; }
-.ds-dot.ok { background: #3ecf8e; } .ds-dot.bad { background: #f2637b; } .ds-dot.idle { background: #4a5f7f; }
+.ds-dot.ok { background: var(--ok); } .ds-dot.bad { background: var(--danger); } .ds-dot.idle { background: var(--dot-idle); }
 .ds-name { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-.ds-name small { color: #5f7698; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-name small { color: var(--ink-3); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tiny { font-size: 11px; }
 </style>

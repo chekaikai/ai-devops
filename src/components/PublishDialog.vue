@@ -18,6 +18,7 @@ import type {
   DeployTarget, DeployTargetType, HostOverview, K8sCluster, K8sOptions,
   RegistryOptions, Release, Service,
 } from '@/lib/types'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 
@@ -46,8 +47,15 @@ const visible = computed({
 })
 const isRedeploy = computed(() => Boolean(props.releaseId))
 const fixedMode = computed(() => props.mode ?? null)
+// 从服务目录点「发布」时带上 serviceId：标题直接写服务名，
+// 避免用户以为打开了一个空白的新建发布。
+const presetServiceName = computed(() =>
+  (services.value?.items ?? []).find((item) => item.id === props.serviceId)?.name ?? '',
+)
+
 const dialogTitle = computed(() => {
   if (isRedeploy.value) return t('publish.redeploy')
+  if (props.serviceId && presetServiceName.value) return t('publish.createForService', { name: presetServiceName.value })
   if (fixedMode.value === 'k8s') return t('publish.createK8s')
   if (fixedMode.value === 'vm') return t('publish.createVm')
   return t('publish.create')
@@ -72,7 +80,7 @@ const varHint = computed(() =>
 
 const form = reactive({
   serviceId: '',
-  env: 'prod',
+  env: '',
   targetType: 'vm' as DeployTargetType,
   version: '',
   branch: 'master',
@@ -621,7 +629,7 @@ watch(
     // 否则点 nginx 的「立即发布」，弹窗头会显示成 auth-service。
     if (!form.serviceId && !isRedeploy.value) form.serviceId = list[0]?.id ?? ''
     const svc = list.find((s) => s.id === form.serviceId)
-    if (!form.env) form.env = svc?.targets[0]?.env ?? 'prod'
+    if (!form.env) form.env = svc?.targets[0]?.env ?? ''
     // 带服务 ID 打开时补上源码配置，分支下拉才有仓库可查。
     if (svc && !form.repoUrl) {
       form.repoUrl = svc.repoUrl ?? ''
@@ -639,7 +647,7 @@ watch(services, (value) => {
   }
   const svc = value.items.find((s) => s.id === form.serviceId)
   if (!svc) return
-  if (!form.env) form.env = svc.targets[0]?.env ?? 'prod'
+  if (!form.env) form.env = svc.targets[0]?.env ?? ''
   // 列表晚于弹窗到达时补上源码配置；已有值不覆盖，避免冲掉用户手改。
   if (!form.repoUrl) {
     form.repoUrl = svc.repoUrl ?? ''
@@ -678,9 +686,9 @@ function onServiceChange() {
   const svc = selectedService.value
   if (!svc) {
     // 新输入的服务不在目录里：环境取默认值，否则后端会以「环境不合法」拒绝建单。
-    form.env = form.env || 'prod'
+    form.env = form.env || 'default'
   } else if (!svc.targets.some((t) => t.env === form.env)) {
-    form.env = svc.targets[0]?.env ?? 'prod'
+    form.env = svc.targets[0]?.env ?? ''
   }
   form.version = ''
   form.imageTag = ''
@@ -996,7 +1004,7 @@ async function submit() {
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
     emit('deployed', release)
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('publish.submitFailed'))
+    toastError(e, t('publish.submitFailed'))
   } finally {
     busy.value = false
   }
@@ -1355,7 +1363,7 @@ async function submit() {
 
         <div v-if="scriptOpen" class="script-body">
           <div class="script-head">
-            <span class="mono">Jenkinsfile</span>
+            <span class="mono">{{ t('publish.scriptLabel') }}</span>
             <span class="script-actions">
               <el-input
                 v-if="form.targetType === 'k8s'"
@@ -1480,7 +1488,7 @@ async function submit() {
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: #fbfcfe;
+  background: var(--surface-2);
 }
 
 .box-title {

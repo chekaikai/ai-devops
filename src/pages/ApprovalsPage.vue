@@ -7,6 +7,8 @@ import { request } from '@/lib/api'
 import type { Approval, ApprovalList } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
+import { formatDateTime } from '@/lib/format'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -43,7 +45,7 @@ async function approve(item: Approval) {
     void queryClient.invalidateQueries({ queryKey: ['approvals'] })
     void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('approvals.approveFailed'))
+    toastError(e, t('approvals.approveFailed'))
   }
 }
 
@@ -65,13 +67,13 @@ async function reject(item: Approval) {
     ElMessage.success(t('approvals.rejectSuccess'))
     void queryClient.invalidateQueries({ queryKey: ['approvals'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('approvals.rejectFailed'))
+    toastError(e, t('approvals.rejectFailed'))
   }
 }
 
 function fmt(value: string | null) {
   if (!value) return '—'
-  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+  return formatDateTime(value)
 }
 </script>
 

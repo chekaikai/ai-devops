@@ -4,6 +4,7 @@ import { keepPreviousData, useQuery } from '@tanstack/vue-query'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { AuditEntry } from '@/lib/types'
+import { formatDateTime } from '@/lib/format'
 
 const { t } = useI18n()
 
@@ -44,7 +45,7 @@ const actions = computed(() => [
 const actionLabel = (value: string) => actions.value.find((item) => item.value === value)?.label ?? value
 
 function fmt(value: string) {
-  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+  return formatDateTime(value)
 }
 </script>
 

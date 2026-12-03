@@ -308,31 +308,3 @@ async function reconnect() {
   flex-shrink: 0;
 }
 </style>
-
-<!-- el-dialog 被 Teleport 到 body，scoped 样式够不到；这里复制一份终端弹窗外壳样式，
-     保证只访问 K8s 页面时弹窗也正确铺满高度。 -->
-<style>
-.term-dialog.el-dialog {
-  max-width: none;
-  margin-bottom: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.term-dialog .el-dialog__header {
-  padding: 12px 18px;
-  margin-right: 0;
-  border-bottom: 1px solid #e9eef5;
-  flex-shrink: 0;
-}
-.term-dialog .el-dialog__body {
-  padding: 0;
-  flex: 1 1 auto;
-  min-height: 0;
-}
-.term-dialog .el-dialog__footer {
-  padding: 10px 16px;
-  border-top: 1px solid #e9eef5;
-  flex-shrink: 0;
-}
-</style>

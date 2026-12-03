@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
-import type { DeployTargetType, Release } from '@/lib/types'
+import type { DeployTargetType, Release, Service } from '@/lib/types'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 import PublishDialog from '@/components/PublishDialog.vue'
+import QuickReleaseDialog from '@/components/QuickReleaseDialog.vue'
 import { useAuthStore } from '@/stores/auth'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -20,6 +22,12 @@ const statusFilter = ref('')
 const envFilter = ref('')
 const keyword = ref('')
 const serviceIdFilter = ref('')
+
+const envOptions = computed(() => {
+  const set = new Set<string>()
+  for (const r of data.value?.items ?? []) if (r.env) set.add(r.env)
+  return [...set].sort()
+})
 
 const { data, isLoading, refetch } = useQuery({
   queryKey: ['releases', { status: statusFilter, env: envFilter, keyword, serviceId: serviceIdFilter }],
@@ -68,11 +76,36 @@ function openCreate(mode: DeployTargetType = 'k8s', serviceId?: string) {
   dialogVisible.value = true
 }
 
-/** 立即发布：以这条终态发布单为模板，改完参数直接执行。 */
-function quickDeploy(release: Release) {
-  dialogReleaseId.value = release.id
-  dialogServiceId.value = undefined
-  dialogVisible.value = true
+/**
+ * 立即发布：和「服务目录 → 发布」保持一致。
+ * K8s 目标打开快速发布（只选分支/命名空间，镜像自动构建）；
+ * 虚拟机目标仍走原来的完整表单（复用历史发布单的坐标）。
+ */
+const quickVisible = ref(false)
+const quickService = ref<Service | null>(null)
+const quickEnv = ref('')
+const quickBranch = ref('')
+const quickClusterId = ref('')
+const quickNamespace = ref('')
+
+async function quickDeploy(release: Release) {
+  if (release.targetType !== 'k8s') {
+    dialogReleaseId.value = release.id
+    dialogServiceId.value = undefined
+    dialogVisible.value = true
+    return
+  }
+  try {
+    const res = await request<{ service: Service }>(`/api/services/${release.serviceId}`)
+    quickService.value = res.service
+    quickEnv.value = release.env
+    quickBranch.value = release.branch
+    quickClusterId.value = release.target?.clusterId ?? ''
+    quickNamespace.value = release.target?.namespace ?? ''
+    quickVisible.value = true
+  } catch (e) {
+    toastError(e, t('releases.loadVersionsFailed'))
+  }
 }
 
 function onDeployed(created: Release) {
@@ -106,7 +139,7 @@ async function retry(release: Release) {
     ElMessage.success(t('releases.retryQueued'))
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releases.retryFailed'))
+    toastError(e, t('releases.retryFailed'))
   }
 }
 
@@ -142,7 +175,7 @@ async function rollback(release: Release) {
     rollbackVersions.value = versions
     if (versions.length) rollbackToVersion.value = versions[0].version
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releases.loadVersionsFailed'))
+    toastError(e, t('releases.loadVersionsFailed'))
     rollbackVisible.value = false
   } finally {
     rollbackLoading.value = false
@@ -162,7 +195,7 @@ async function confirmRollback() {
     rollbackVisible.value = false
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releases.rollbackFailed'))
+    toastError(e, t('releases.rollbackFailed'))
   } finally {
     rollbackSubmitting.value = false
   }
@@ -184,7 +217,7 @@ async function cancel(release: Release) {
     ElMessage.success(t('releases.cancelRequested'))
     queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releases.cancelFailed'))
+    toastError(e, t('releases.cancelFailed'))
   }
 }
 
@@ -232,7 +265,7 @@ async function removeRelease(release: Release) {
     ElMessage.success(t('releases.deleteSuccess'))
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releases.deleteFailed'))
+    toastError(e, t('releases.deleteFailed'))
   }
 }
 </script>
@@ -257,9 +290,7 @@ async function removeRelease(release: Release) {
           <el-option :label="t('releases.statusRejected')" value="rejected" />
         </el-select>
         <el-select v-model="envFilter" :placeholder="t('releases.allEnv')" clearable style="width: 120px">
-          <el-option label="prod" value="prod" />
-          <el-option label="staging" value="staging" />
-          <el-option label="test" value="test" />
+          <el-option v-for="e in envOptions" :key="e" :label="e" :value="e" />
         </el-select>
         <el-button :loading="refreshing" @click="refresh()">
           <el-icon><Refresh /></el-icon>
@@ -360,6 +391,16 @@ async function removeRelease(release: Release) {
       :release-id="dialogReleaseId"
       :service-id="dialogServiceId"
       :mode="dialogReleaseId ? undefined : dialogMode"
+      @deployed="onDeployed"
+    />
+
+    <QuickReleaseDialog
+      v-model="quickVisible"
+      :service="quickService"
+      :initial-env="quickEnv"
+      :initial-branch="quickBranch"
+      :initial-cluster-id="quickClusterId"
+      :initial-namespace="quickNamespace"
       @deployed="onDeployed"
     />
 

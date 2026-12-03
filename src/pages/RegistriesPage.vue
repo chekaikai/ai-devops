@@ -7,6 +7,8 @@ import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { ImageRegistry, RegistryImage, RegistryTag } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
+import { formatDateTime } from '@/lib/format'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -75,7 +77,7 @@ async function submit() {
     await queryClient.invalidateQueries({ queryKey: ['registries'] })
     await queryClient.invalidateQueries({ queryKey: ['registry-options'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('registries.saveFailed'))
+    toastError(e, t('registries.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -90,7 +92,7 @@ async function testConnection(row: ImageRegistry) {
     else ElMessage.warning(t('registries.connectFailed', { msg: result.message }))
     void refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('registries.testFailed'))
+    toastError(e, t('registries.testFailed'))
   }
 }
 
@@ -101,7 +103,7 @@ async function makeDefault(row: ImageRegistry) {
     await queryClient.invalidateQueries({ queryKey: ['registries'] })
     await queryClient.invalidateQueries({ queryKey: ['registry-options'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('registries.setDefaultFailed'))
+    toastError(e, t('registries.setDefaultFailed'))
   }
 }
 
@@ -121,7 +123,7 @@ async function remove(row: ImageRegistry) {
     await queryClient.invalidateQueries({ queryKey: ['registries'] })
     await queryClient.invalidateQueries({ queryKey: ['registry-options'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('registries.deleteFailed'))
+    toastError(e, t('registries.deleteFailed'))
   }
 }
 
@@ -200,7 +202,7 @@ function statusType(status: string) {
 
 function fmt(value: string | null) {
   if (!value) return '—'
-  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+  return formatDateTime(value)
 }
 </script>
 

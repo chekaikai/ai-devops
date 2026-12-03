@@ -6,6 +6,8 @@ import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Role, UserAccount, UserList } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
+import { formatDateTime } from '@/lib/format'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -78,7 +80,7 @@ async function save() {
     void refetch()
     void qc.invalidateQueries({ queryKey: ['audit'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('users.saveFailed'))
+    toastError(e, t('users.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -106,7 +108,7 @@ async function submitReset() {
     pwVisible.value = false
     void qc.invalidateQueries({ queryKey: ['audit'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('users.resetFailed'))
+    toastError(e, t('users.resetFailed'))
   } finally {
     pwSaving.value = false
   }
@@ -125,7 +127,7 @@ async function remove(row: UserAccount) {
     void refetch()
     void qc.invalidateQueries({ queryKey: ['audit'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('users.deleteFailed'))
+    toastError(e, t('users.deleteFailed'))
   }
 }
 
@@ -141,7 +143,7 @@ function roleTag(role: Role) {
 function fmt(value: string) {
   if (!value) return '—'
   const d = new Date(value)
-  return Number.isNaN(d.getTime()) ? value : d.toLocaleString('zh-CN', { hour12: false })
+  return Number.isNaN(d.getTime()) ? value : formatDateTime(d)
 }
 </script>
 
@@ -247,7 +249,7 @@ function fmt(value: string) {
 .page-desc { margin: 6px 0 0; color: var(--ink-3, #8a94a6); font-size: 13px; }
 .page-actions { display: flex; gap: 8px; }
 .panel {
-  background: #fff; border: 1px solid var(--line, #e8edf4);
+  background: var(--surface, #fff); border: 1px solid var(--line, #e8edf4);
   border-radius: 10px; margin-bottom: 18px; overflow: hidden;
 }
 .role-panel { padding: 16px 18px 12px; }

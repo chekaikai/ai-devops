@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .DS_Store
+.idea/
 
 # 构建产物
 vite.config.ts.timestamp-*.mjs

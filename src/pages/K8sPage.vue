@@ -5,8 +5,9 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import PodTerminal from '@/components/PodTerminal.vue'
 import { request } from '@/lib/api'
-import type { K8sCluster, K8sEvent, K8sResourceColumn, K8sResourceItem, K8sResourceKind, K8sResourceList } from '@/lib/types'
+import type { K8sCluster, K8sEvent, K8sResourceColumn, K8sResourceItem, K8sResourceKind, K8sResourceList, K8sSummary } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
+import { toastError } from '@/lib/toast'
 
 const { t, te } = useI18n()
 const auth = useAuthStore()
@@ -19,14 +20,13 @@ const search = ref('')
 
 // ── 集群列表 / 集群管理 ──────────────────────────────────────
 
-const manageVisible = ref(false)
 const dialogVisible = ref(false)
 const editingId = ref('')
 const saving = ref(false)
 const testingId = ref('')
 
 const form = reactive({
-  name: '', apiServer: '', authType: 'token' as 'token' | 'kubeconfig',
+  name: '', description: '', apiServer: '', authType: 'token' as 'token' | 'kubeconfig',
   token: '', kubeconfig: '', caCert: '', skipTlsVerify: false,
   defaultNamespace: 'default', enabled: true,
 })
@@ -50,14 +50,14 @@ watch(activeId, () => {
 
 function openCreate() {
   editingId.value = ''
-  Object.assign(form, { name: '', apiServer: '', authType: 'token', token: '', kubeconfig: '', caCert: '', skipTlsVerify: false, defaultNamespace: 'default', enabled: true })
+  Object.assign(form, { name: '', description: '', apiServer: '', authType: 'token', token: '', kubeconfig: '', caCert: '', skipTlsVerify: false, defaultNamespace: 'default', enabled: true })
   dialogVisible.value = true
 }
 
 function openEdit(row: K8sCluster) {
   editingId.value = row.id
   Object.assign(form, {
-    name: row.name, apiServer: row.apiServer, authType: row.authType, token: '', kubeconfig: '',
+    name: row.name, description: row.description ?? '', apiServer: row.apiServer, authType: row.authType, token: '', kubeconfig: '',
     caCert: '', skipTlsVerify: row.skipTlsVerify, defaultNamespace: row.defaultNamespace, enabled: row.enabled,
   })
   dialogVisible.value = true
@@ -80,7 +80,7 @@ async function saveCluster() {
     dialogVisible.value = false
     qc.invalidateQueries({ queryKey: ['k8s-clusters'] })
     refetchClusters()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.saveFailed')) }
+  } catch (e) { toastError(e, t('k8s.saveFailed')) }
   finally { saving.value = false }
 }
 
@@ -90,7 +90,7 @@ async function testCluster(row: K8sCluster) {
     const res = await request<{ result: { ok: boolean; message: string; version: string; latencyMs: number } }>(`/api/k8s/${row.id}/test`, { method: 'POST' })
     res.result.ok ? ElMessage.success(`${res.result.message} · ${res.result.version}`) : ElMessage.warning(res.result.message)
     refetchClusters()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.testFailed')) }
+  } catch (e) { toastError(e, t('k8s.testFailed')) }
   finally { testingId.value = '' }
 }
 
@@ -101,12 +101,183 @@ async function removeCluster(row: K8sCluster) {
     if (activeId.value === row.id) activeId.value = ''
     ElMessage.success(t('k8s.deleted'))
     refetchClusters()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.deleteFailed')) }
+  } catch (e) { toastError(e, t('k8s.deleteFailed')) }
+}
+
+// ── 主标签页：集群管理 / 工作负载 / 网络 / 存储 / 配置 / 集群资源 ────
+
+type TabKey = 'clusters' | 'workloads' | 'network' | 'storage' | 'config' | 'cluster' | 'more'
+
+interface TabDefinition {
+  key: TabKey
+  icon: string
+  kinds: string[]
+}
+
+// 每个标签页对应一组资源类型；具体可用项以集群实际返回的 kinds 为准，
+// 这样 CRD 缺失、RBAC 受限时不会出现点了没反应的空白页。
+const TAB_DEFINITIONS: TabDefinition[] = [
+  { key: 'workloads', icon: 'Box', kinds: ['pods', 'deployments', 'statefulsets', 'daemonsets', 'jobs', 'cronjobs', 'replicasets', 'replicationcontrollers'] },
+  { key: 'network', icon: 'Connection', kinds: ['services', 'ingresses', 'endpoints', 'endpointslices', 'networkpolicies', 'ingressclasses'] },
+  { key: 'storage', icon: 'Coin', kinds: ['persistentvolumeclaims', 'persistentvolumes', 'storageclasses'] },
+  { key: 'config', icon: 'Document', kinds: ['configmaps', 'secrets', 'serviceaccounts', 'horizontalpodautoscalers', 'poddisruptionbudgets', 'priorityclasses', 'limitranges', 'resourcequotas'] },
+  { key: 'cluster', icon: 'Monitor', kinds: ['nodes', 'namespaces', 'events'] },
+]
+
+const TAB_LABEL_KEYS: Record<TabKey, string> = {
+  clusters: 'k8s.tabClusters',
+  workloads: 'k8s.tabWorkloads',
+  network: 'k8s.tabNetwork',
+  storage: 'k8s.tabStorage',
+  config: 'k8s.tabConfig',
+  cluster: 'k8s.tabCluster',
+  more: 'k8s.tabMore',
+}
+
+const activeTab = ref<TabKey>('clusters')
+const clusterKeyword = ref('')
+
+const filteredClusters = computed(() => {
+  const kw = clusterKeyword.value.trim().toLowerCase()
+  if (!kw) return clusters.value
+  return clusters.value.filter((c) => [c.name, c.apiServer, c.description, c.defaultNamespace]
+    .some((v) => (v ?? '').toLowerCase().includes(kw)))
+})
+
+const kindsByKey = computed(() => new Map(kinds.value.map((k) => [k.key, k])))
+
+const tabGroups = computed(() => TAB_DEFINITIONS
+  .map((def) => ({
+    ...def,
+    kinds: def.kinds
+      .map((key) => kindsByKey.value.get(key))
+      .filter((k): k is K8sResourceKind => Boolean(k)),
+  }))
+  )
+
+const moreKinds = computed(() => {
+  const used = new Set(TAB_DEFINITIONS.flatMap((def) => def.kinds))
+  return kinds.value.filter((k) => !used.has(k.key))
+})
+
+const activeGroup = computed(() => tabGroups.value.find((g) => g.key === activeTab.value) ?? null)
+const tabKinds = computed(() => (activeTab.value === 'more' ? moreKinds.value : activeGroup.value?.kinds ?? []))
+
+function tabLabel(key: TabKey): string {
+  return t(TAB_LABEL_KEYS[key])
+}
+
+function switchTab(key: TabKey) {
+  activeTab.value = key
+  search.value = ''
+  if (key === 'clusters') return
+  const list = key === 'more' ? moreKinds.value : tabGroups.value.find((g) => g.key === key)?.kinds ?? []
+  if (list.length && !list.some((k) => k.key === activeKey.value)) {
+    activeKey.value = list[0].key
+  }
+}
+
+function selectKindInTab(key: string) {
+  activeKey.value = key
+  search.value = ''
+}
+
+function selectCluster(row: K8sCluster) {
+  if (activeId.value !== row.id) activeId.value = row.id
+}
+
+function clusterStatusLabel(status?: string): string {
+  if (status === 'ok') return t('k8s.statusOk')
+  if (status === 'failed') return t('k8s.statusFailed')
+  return t('k8s.statusUnknown')
+}
+
+// ── 集群容量：节点总量 + 运行态统计 ─────────────────────────
+
+const { data: summaryData, isFetching: summaryFetching, error: summaryError, refetch: refetchSummary } = useQuery({
+  queryKey: ['k8s-summary', activeId],
+  queryFn: () => request<{ summary: K8sSummary }>(`/api/k8s/${activeId.value}/summary`),
+  enabled: computed(() => Boolean(activeId.value)),
+  staleTime: 30_000,
+})
+
+const summary = computed(() => summaryData.value?.summary ?? null)
+
+// 概要请求失败（集群不可达、凭据解不开）时，容量面板要显示原因而不是一片 0。
+const summaryErrorText = computed(() => {
+  const err = summaryError.value
+  if (!err) return ''
+  return `${t('k8s.summaryFailed')}：${err instanceof Error ? err.message : String(err)}`
+})
+
+/** "4" => 4 核，"4000m" => 4 核。 */
+function parseCPU(value?: string): number {
+  const text = (value ?? '').trim()
+  if (!text) return 0
+  if (text.endsWith('m')) return (Number(text.slice(0, -1)) || 0) / 1000
+  return Number(text) || 0
+}
+
+/** Kubernetes 的内存容量是 "<数字>Ki" 这类带单位的字符串。 */
+function parseMemory(value?: string): number {
+  const text = (value ?? '').trim()
+  if (!text) return 0
+  const units: Record<string, number> = {
+    Ki: 1024, Mi: 1024 ** 2, Gi: 1024 ** 3, Ti: 1024 ** 4,
+    K: 1000, M: 1000 ** 2, G: 1000 ** 3, T: 1000 ** 4,
+  }
+  const match = /^([\d.]+)\s*([A-Za-z]*)$/.exec(text)
+  if (!match) return 0
+  return (Number(match[1]) || 0) * (units[match[2]] ?? 1)
+}
+
+function formatMemory(bytes: number): string {
+  if (!bytes) return '—'
+  const gib = bytes / 1024 ** 3
+  if (gib >= 1024) return `${(gib / 1024).toFixed(2)} TiB`
+  return gib >= 1 ? `${gib.toFixed(1)} GiB` : `${(bytes / 1024 ** 2).toFixed(0)} MiB`
+}
+
+const capacity = computed(() => {
+  const nodes = summary.value?.nodes ?? []
+  let cpu = 0
+  let memory = 0
+  let ready = 0
+  for (const node of nodes) {
+    cpu += parseCPU(node.cpu)
+    memory += parseMemory(node.memory)
+    if (node.status === 'Ready') ready++
+  }
+  const pods = summary.value?.pods ?? []
+  const running = pods.filter((p) => p.phase === 'Running').length
+  const deployments = summary.value?.deployments ?? []
+  const deploymentsReady = deployments.filter((d) => d.replicas > 0 && d.readyReplicas >= d.replicas).length
+  return {
+    cpu: Math.round(cpu * 10) / 10,
+    memory,
+    memoryText: formatMemory(memory),
+    nodes: nodes.length,
+    nodesReady: ready,
+    nodesPercent: nodes.length ? Math.round((ready / nodes.length) * 100) : 0,
+    pods: pods.length,
+    podsRunning: running,
+    podsPercent: pods.length ? Math.round((running / pods.length) * 100) : 0,
+    deployments: deployments.length,
+    deploymentsReady,
+    namespaces: summary.value?.namespaces?.length ?? 0,
+  }
+})
+
+function refreshView() {
+  refetchClusters()
+  if (!activeId.value) return
+  refetchSummary()
+  if (activeTab.value !== 'clusters') refetchList()
 }
 
 // ── 资源类型 / 命名空间 / 列表 ───────────────────────────────
 
-const { data: kindsData, isFetching: kindsFetching, error: kindsError } = useQuery({
+const { data: kindsData, isFetching: kindsFetching, error: kindsError, refetch: refetchKinds } = useQuery({
   queryKey: ['k8s-kinds', activeId],
   queryFn: () => request<{ kinds: K8sResourceKind[]; warnings: string[] }>(`/api/k8s/${activeId.value}/resources/kinds`),
   enabled: computed(() => Boolean(activeId.value)),
@@ -134,7 +305,7 @@ const categoryOrder = ['workload', 'network', 'config', 'storage', 'access', 'cl
 
 const groupedKinds = computed(() => categoryOrder
   .map((key) => ({ key, kinds: kinds.value.filter((k) => k.category === key) }))
-  .filter((group) => group.kinds.length > 0))
+  )
 
 // 左侧资源类型栏：整体可收起，分组也可折叠，选择记在本地。
 const railCollapsed = ref(false)
@@ -307,7 +478,7 @@ async function restartResource(row: K8sResourceItem) {
     })
     ElMessage.success(t('k8s.restartDone'))
     refetchList()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.opFailed')) }
+  } catch (e) { toastError(e, t('k8s.opFailed')) }
 }
 
 async function deleteResource(row: K8sResourceItem) {
@@ -326,7 +497,7 @@ async function deleteResource(row: K8sResourceItem) {
     ElMessage.success(t('k8s.resourceDeleted'))
     if (drawerItem.value?.name === row.name) drawerVisible.value = false
     refetchList()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('k8s.opFailed')) }
+  } catch (e) { toastError(e, t('k8s.opFailed')) }
 }
 
 // ── 详情抽屉 ─────────────────────────────────────────────────
@@ -409,7 +580,7 @@ async function loadObject() {
     )
     drawerObject.value = res.object
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('k8s.objectLoadFailed'))
+    toastError(e, t('k8s.objectLoadFailed'))
   } finally { objectLoading.value = false }
 }
 
@@ -463,7 +634,7 @@ async function saveYaml() {
     loadObject()
     refetchList()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('k8s.opFailed'))
+    toastError(e, t('k8s.opFailed'))
   } finally { yamlSaving.value = false }
 }
 
@@ -600,7 +771,7 @@ async function saveWorkloadForm() {
     fillWorkloadForm()
     refetchList()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('k8s.editSaveFailed'))
+    toastError(e, t('k8s.editSaveFailed'))
   } finally { workloadSaving.value = false }
 }
 
@@ -906,7 +1077,7 @@ async function submitCreate() {
     qc.invalidateQueries({ queryKey: ['k8s-options'] })
     qc.invalidateQueries({ queryKey: ['k8s-kinds'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('k8s.opFailed'))
+    toastError(e, t('k8s.opFailed'))
   } finally { creating.value = false }
 }
 
@@ -973,32 +1144,197 @@ async function copyText(text: string, successKey: string) {
 
 <template>
   <div class="page k8s-page">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">{{ t('k8s.title') }}</h1>
-        <p class="page-desc">{{ t('k8s.desc') }}</p>
+    <section class="hero">
+      <div class="hero-main">
+        <span class="hero-icon"><el-icon><Monitor /></el-icon></span>
+        <div>
+          <h1 class="hero-title">{{ t('k8s.title') }}</h1>
+          <p class="hero-desc">{{ t('k8s.desc') }}</p>
+        </div>
       </div>
-      <div class="page-actions">
-        <el-button @click="manageVisible = true">
-          <el-icon><Setting /></el-icon>{{ t('k8s.manageClusters') }}
+      <div class="hero-actions">
+        <span class="tiny muted">{{ t('k8s.managedCount', { n: clusters.length }) }}</span>
+        <el-button :loading="clustersLoading" @click="refreshView">
+          <el-icon><Refresh /></el-icon>{{ t('k8s.refresh') }}
+        </el-button>
+        <el-button v-if="auth.canWrite" type="primary" @click="openCreate">
+          <el-icon><Plus /></el-icon>{{ t('k8s.addCluster') }}
         </el-button>
       </div>
+    </section>
+
+    <div class="tabs-bar">
+      <button
+        type="button"
+        class="tab-btn"
+        :class="{ active: activeTab === 'clusters' }"
+        @click="switchTab('clusters')"
+      >
+        <el-icon><Grid /></el-icon>
+        <span>{{ tabLabel('clusters') }}</span>
+        <span v-if="clusters.length" class="tab-count">{{ clusters.length }}</span>
+      </button>
+      <button
+        v-for="group in tabGroups"
+        :key="group.key"
+        type="button"
+        class="tab-btn"
+        :class="{ active: activeTab === group.key }"
+        @click="switchTab(group.key)"
+      >
+        <el-icon><component :is="group.icon" /></el-icon>
+        <span>{{ tabLabel(group.key) }}</span>
+      </button>
+      <button
+        v-if="moreKinds.length"
+        type="button"
+        class="tab-btn"
+        :class="{ active: activeTab === 'more' }"
+        @click="switchTab('more')"
+      >
+        <el-icon><MoreFilled /></el-icon>
+        <span>{{ tabLabel('more') }}</span>
+      </button>
     </div>
 
-    <section class="panel browser-shell">
-      <div class="browser-toolbar">
-        <el-select v-model="activeId" class="cluster-select" :placeholder="t('k8s.clusterSelectPlaceholder')">
-          <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id">
-            <span class="cluster-option">
-              <span class="dot" :class="c.lastStatus === 'ok' ? 'dot-ok' : c.lastStatus === 'failed' ? 'dot-bad' : 'dot-idle'"></span>
-              <span>{{ c.name }}</span>
-            </span>
-          </el-option>
+    <!-- 集群管理：左侧卡片列表 + 右侧容量面板 -->
+    <section v-if="activeTab === 'clusters'" class="cluster-layout">
+      <div class="cluster-cards" v-loading="clustersLoading">
+        <div class="cluster-search">
+          <el-input v-model="clusterKeyword" clearable :placeholder="t('k8s.clusterKeyword')">
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </el-input>
+        </div>
+
+        <article
+          v-for="c in filteredClusters"
+          :key="c.id"
+          class="cluster-card"
+          :class="{ selected: c.id === activeId, offline: c.lastStatus !== 'ok' }"
+          @click="selectCluster(c)"
+        >
+          <header class="cluster-card-head">
+            <span class="dot" :class="c.lastStatus === 'ok' ? 'dot-ok' : c.lastStatus === 'failed' ? 'dot-bad' : 'dot-idle'"></span>
+            <strong class="cluster-name" :title="c.name">{{ c.name }}</strong>
+            <el-tag
+              size="small"
+              effect="plain"
+              :type="c.lastStatus === 'ok' ? 'success' : c.lastStatus === 'failed' ? 'danger' : 'info'"
+            >{{ clusterStatusLabel(c.lastStatus) }}</el-tag>
+          </header>
+          <div class="cluster-api mono" :title="c.apiServer || t('k8s.kubeconfigAddr')">{{ c.apiServer || t('k8s.kubeconfigAddr') }}</div>
+          <p class="cluster-desc">{{ c.description || t('k8s.noDescription') }}</p>
+          <div v-if="c.lastError" class="tiny err-text">{{ c.lastError }}</div>
+          <footer class="cluster-card-foot">
+            <span class="tiny muted mono">{{ c.defaultNamespace }} · {{ c.authType }}</span>
+            <div class="cluster-ops" @click.stop>
+              <el-button link size="small" :loading="testingId === c.id" @click="testCluster(c)">{{ t('k8s.test') }}</el-button>
+              <el-button link size="small" @click="openEdit(c)">{{ t('k8s.edit') }}</el-button>
+              <el-button v-if="auth.canWrite" link size="small" type="danger" @click="removeCluster(c)">{{ t('k8s.delete') }}</el-button>
+            </div>
+          </footer>
+        </article>
+
+        <el-empty v-if="!clusters.length" :description="t('k8s.emptyClusters')" :image-size="76">
+          <el-button v-if="auth.canWrite" type="primary" @click="openCreate">{{ t('k8s.addFirstCluster') }}</el-button>
+        </el-empty>
+        <div v-else-if="!filteredClusters.length" class="empty tiny">{{ t('k8s.noMatch') }}</div>
+      </div>
+
+      <aside class="cluster-panel" v-loading="summaryFetching">
+        <template v-if="activeCluster">
+          <div class="panel-head">
+            <div class="panel-head-copy">
+              <span class="tiny muted">{{ t('k8s.selectedCluster') }}</span>
+              <strong class="panel-cluster-name">{{ activeCluster.name }}</strong>
+            </div>
+            <el-tag
+              effect="plain"
+              :type="activeCluster.lastStatus === 'ok' ? 'success' : activeCluster.lastStatus === 'failed' ? 'danger' : 'info'"
+            >{{ clusterStatusLabel(activeCluster.lastStatus) }}</el-tag>
+          </div>
+
+          <el-alert v-if="summaryErrorText" type="error" :closable="false" show-icon class="panel-alert" :title="summaryErrorText" />
+
+          <div class="capacity-title">{{ t('k8s.capacity') }}</div>
+          <div class="capacity-cards">
+            <div class="capacity-card">
+              <span class="capacity-label">{{ t('k8s.cpuCapacity') }}</span>
+              <strong class="capacity-value">{{ capacity.cpu }}<i>{{ t('k8s.cores') }}</i></strong>
+            </div>
+            <div class="capacity-card">
+              <span class="capacity-label">{{ t('k8s.memoryCapacity') }}</span>
+              <strong class="capacity-value">{{ capacity.memoryText }}</strong>
+            </div>
+          </div>
+
+          <div class="capacity-meter">
+            <div class="meter-head">
+              <span>{{ t('k8s.nodesReady') }}</span>
+              <span class="mono">{{ capacity.nodesReady }} / {{ capacity.nodes }}</span>
+            </div>
+            <div class="meter"><i class="ok" :style="{ width: capacity.nodesPercent + '%' }"></i></div>
+          </div>
+          <div class="capacity-meter">
+            <div class="meter-head">
+              <span>{{ t('k8s.podsRunning') }}</span>
+              <span class="mono">{{ capacity.podsRunning }} / {{ capacity.pods }}</span>
+            </div>
+            <div class="meter"><i class="brand" :style="{ width: capacity.podsPercent + '%' }"></i></div>
+          </div>
+
+          <div class="stat-mini-grid">
+            <div class="stat-mini">
+              <span>{{ t('k8s.workloadsReady') }}</span>
+              <strong>{{ capacity.deploymentsReady }}<i>/{{ capacity.deployments }}</i></strong>
+            </div>
+            <div class="stat-mini">
+              <span>{{ t('k8s.namespacesCount') }}</span>
+              <strong>{{ capacity.namespaces }}</strong>
+            </div>
+          </div>
+
+          <el-alert
+            v-if="summary?.warnings?.length"
+            type="warning"
+            :closable="false"
+            show-icon
+            class="panel-alert"
+          >
+            <template #title>{{ t('k8s.warnLimited') }}{{ t('k8s.warnCount', { n: summary?.warnings?.length ?? 0 }) }}</template>
+            <template #default>
+              <div v-for="(w, i) in summary?.warnings ?? []" :key="i" class="tiny">{{ w }}</div>
+            </template>
+          </el-alert>
+
+          <dl class="panel-meta">
+            <div><dt>API Server</dt><dd class="mono" :title="activeCluster.apiServer">{{ activeCluster.apiServer || t('k8s.kubeconfigAddr') }}</dd></div>
+            <div><dt>{{ t('k8s.defaultNamespace') }}</dt><dd>{{ activeCluster.defaultNamespace }}</dd></div>
+            <div><dt>{{ t('k8s.clusterDescription') }}</dt><dd>{{ activeCluster.description || t('k8s.noDescription') }}</dd></div>
+            <div><dt>{{ t('k8s.authType') }}</dt><dd>{{ activeCluster.authType }}</dd></div>
+          </dl>
+        </template>
+        <el-empty v-else :description="t('k8s.noClusterSelected')" :image-size="70" />
+      </aside>
+    </section>
+
+    <!-- 资源标签页：工作负载 / 网络 / 存储 / 配置 / 集群资源 -->
+    <section v-else-if="activeCluster" class="panel resource-shell">
+      <div class="resource-toolbar">
+        <el-select v-model="activeId" class="cluster-select">
+          <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
-        <el-select v-model="namespace" clearable filterable :placeholder="t('k8s.allNamespaces')" class="ns-select">
+        <el-select
+          v-if="activeKind?.namespaced"
+          v-model="namespace"
+          clearable
+          filterable
+          :placeholder="t('k8s.allNamespaces')"
+          class="ns-select"
+        >
           <el-option v-for="ns in namespaces" :key="ns" :label="ns" :value="ns" />
         </el-select>
-        <el-input v-model="search" size="default" clearable :placeholder="t('k8s.resourceSearch')" class="resource-search">
+        <el-input v-model="search" clearable :placeholder="t('k8s.resourceSearch')" class="resource-search">
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
         <div class="toolbar-right">
@@ -1010,73 +1346,36 @@ async function copyText(text: string, successKey: string) {
         </div>
       </div>
 
-      <div v-if="!activeCluster" class="browser-empty">
-        <el-icon :size="30"><Grid /></el-icon>
-        <div class="empty-title">{{ t('k8s.noClusterSelected') }}</div>
-        <div class="tiny muted">{{ t('k8s.emptyClusters') }}</div>
-        <el-button v-if="auth.canWrite" type="primary" size="small" @click="openCreate">{{ t('k8s.addCluster') }}</el-button>
+      <div v-if="tabKinds.length > 1" class="subtabs">
+        <button
+          v-for="k in tabKinds"
+          :key="k.key"
+          type="button"
+          class="subtab-btn"
+          :class="{ active: activeKey === k.key }"
+          @click="selectKindInTab(k.key)"
+        >
+          {{ kindLabel(k) }}
+          <span v-if="activeKey === k.key" class="subtab-count">{{ filteredItems.length }}</span>
+        </button>
       </div>
 
-      <div v-else class="browser-body" :class="{ 'rail-collapsed': railCollapsed }">
-        <aside v-show="!railCollapsed" class="kind-rail" v-loading="kindsFetching">
-          <div class="rail-head">
-            <span class="rail-title">{{ t('k8s.resourceTypes') }}</span>
-            <el-button text size="small" class="rail-toggle" :title="t('k8s.collapseRail')" @click="toggleRail">
-              <el-icon><Fold /></el-icon>
-            </el-button>
-          </div>
-          <div
-            v-for="group in groupedKinds"
-            :key="group.key"
-            class="kind-group"
-          >
-            <button
-              class="kind-group-title"
-              :style="groupStyle(group.key)"
-              :title="t('k8s.toggleGroup')"
-              @click="toggleGroup(group.key)"
-            >
-              <span class="group-dot"></span>
-              <span class="group-label">{{ categoryLabel(group.key) }}</span>
-              <span class="group-count">{{ group.kinds.length }}</span>
-              <el-icon class="group-caret" :class="{ folded: isFolded(group.key) }"><ArrowRight /></el-icon>
-            </button>
-            <div v-show="!isFolded(group.key)" class="kind-list">
-              <button
-                v-for="k in group.kinds"
-                :key="k.key"
-                class="kind-item"
-                :class="{ active: activeKey === k.key }"
-                @click="selectKind(k.key)"
-              >
-                <span class="kind-name">{{ kindLabel(k) }}</span>
-                <span class="kind-api mono">{{ k.apiVersion }}</span>
-              </button>
-            </div>
-          </div>
-          <div v-if="!groupedKinds.length" class="kind-empty tiny muted">{{ t('k8s.noClusterSelected') }}</div>
-        </aside>
+      <div v-if="!tabKinds.length" class="resource-body">
+        <el-alert v-if="kindsErrorMessage" type="error" :title="kindsErrorMessage" :closable="false" show-icon class="resource-alert" />
+        <el-empty :description="t('k8s.kindsUnavailable')" :image-size="80">
+          <el-button :loading="kindsFetching" @click="refetchKinds()">{{ t('k8s.refresh') }}</el-button>
+        </el-empty>
+      </div>
 
-        <section class="resource-main">
-          <div class="resource-head">
-            <div class="resource-title">
-              <el-button v-if="railCollapsed" text size="small" class="rail-open" :title="t('k8s.expandRail')" @click="toggleRail">
-                <el-icon><Expand /></el-icon>
-              </el-button>
-              <strong>{{ activeKind ? kindLabel(activeKind) : '' }}</strong>
-              <span class="tiny muted mono">{{ activeKind?.apiVersion }}</span>
-              <el-tag size="small" effect="plain" type="info">{{ t('k8s.itemsCount', { n: filteredItems.length }) }}</el-tag>
-            </div>
-          </div>
-
-          <el-alert v-if="kindsErrorMessage" type="error" :title="kindsErrorMessage" :closable="false" show-icon class="resource-alert" />
-          <el-alert v-if="kindsWarnings.length" type="warning" :closable="false" show-icon class="resource-alert">
-            <template #title>{{ t('k8s.resourceWarnings') }}</template>
-            <template #default>
-              <div v-for="(w, i) in kindsWarnings" :key="i" class="tiny">{{ w }}</div>
-            </template>
-          </el-alert>
-          <el-alert v-if="listErrorMessage" type="error" :title="listErrorMessage" :closable="false" show-icon class="resource-alert" />
+      <div v-else class="resource-body">
+        <el-alert v-if="kindsErrorMessage" type="error" :title="kindsErrorMessage" :closable="false" show-icon class="resource-alert" />
+        <el-alert v-if="kindsWarnings.length" type="warning" :closable="false" show-icon class="resource-alert">
+          <template #title>{{ t('k8s.resourceWarnings') }}</template>
+          <template #default>
+            <div v-for="(w, i) in kindsWarnings" :key="i" class="tiny">{{ w }}</div>
+          </template>
+        </el-alert>
+        <el-alert v-if="listErrorMessage" type="error" :title="listErrorMessage" :closable="false" show-icon class="resource-alert" />
 
           <el-table
             :data="filteredItems"
@@ -1141,9 +1440,10 @@ async function copyText(text: string, successKey: string) {
             </el-table-column>
             <template #empty><div class="empty tiny">{{ t('k8s.resourceEmpty') }}</div></template>
           </el-table>
-        </section>
       </div>
     </section>
+
+    <el-empty v-else :description="t('k8s.noClusterSelected')" :image-size="80" />
 
     <!-- 详情抽屉 -->
     <el-drawer v-model="drawerVisible" size="820px" :with-header="true" destroy-on-close>
@@ -1600,36 +1900,6 @@ async function copyText(text: string, successKey: string) {
       </template>
     </el-dialog>
 
-    <!-- 集群管理 -->
-    <el-dialog v-model="manageVisible" :title="t('k8s.manageClusters')" width="820px" top="6vh">
-      <div class="manage-toolbar">
-        <span class="tiny muted">{{ t('k8s.clusterList') }} · {{ clusters.length }}</span>
-        <el-button v-if="auth.canWrite" size="small" type="primary" @click="openCreate">
-          <el-icon><Plus /></el-icon>{{ t('k8s.addCluster') }}
-        </el-button>
-      </div>
-      <div class="manage-list" v-loading="clustersLoading">
-        <div v-for="c in clusters" :key="c.id" class="manage-item">
-          <div class="manage-main">
-            <div class="manage-name">
-              <span class="dot" :class="c.lastStatus === 'ok' ? 'dot-ok' : c.lastStatus === 'failed' ? 'dot-bad' : 'dot-idle'"></span>
-              <span>{{ c.name }}</span>
-              <el-tag size="small" effect="plain">{{ c.authType }}</el-tag>
-              <el-tag size="small" :type="c.enabled ? 'success' : 'info'" effect="plain">{{ c.enabled ? t('k8s.enabled') : t('k8s.disabled') }}</el-tag>
-            </div>
-            <div class="tiny muted mono">{{ c.apiServer || t('k8s.kubeconfigAddr') }}</div>
-            <div v-if="c.lastError" class="tiny err-text">{{ c.lastError }}</div>
-          </div>
-          <div class="manage-ops">
-            <el-button size="small" text type="primary" :loading="testingId === c.id" @click="testCluster(c)">{{ t('k8s.test') }}</el-button>
-            <el-button size="small" text @click="openEdit(c)">{{ t('k8s.edit') }}</el-button>
-            <el-button v-if="auth.canWrite" size="small" text type="danger" @click="removeCluster(c)">{{ t('k8s.delete') }}</el-button>
-          </div>
-        </div>
-        <div v-if="!clusters.length" class="empty">{{ t('k8s.emptyClusters') }}</div>
-      </div>
-    </el-dialog>
-
     <!-- 集群录入 / 编辑 -->
     <el-dialog v-model="dialogVisible" :title="editingId ? t('k8s.editCluster') : t('k8s.addClusterTitle')" width="600px" destroy-on-close>
       <el-form label-position="top">
@@ -1642,6 +1912,9 @@ async function copyText(text: string, successKey: string) {
             </el-select>
           </el-form-item>
         </div>
+        <el-form-item :label="t('k8s.clusterDescription')">
+          <el-input v-model="form.description" :placeholder="t('k8s.clusterDescriptionPlaceholder')" maxlength="200" />
+        </el-form-item>
         <el-form-item v-if="form.authType === 'token'" :label="t('k8s.apiServer')">
           <el-input v-model="form.apiServer" placeholder="https://10.0.0.1:6443" />
         </el-form-item>
@@ -1758,7 +2031,7 @@ async function copyText(text: string, successKey: string) {
   border-right: 1px solid var(--line);
   overflow-y: auto;
   padding: 10px 8px 16px;
-  background: linear-gradient(180deg, #fffdf5 0, #fffefa 140px, #fff 100%);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.07) 0, var(--surface) 140px, var(--surface) 100%);
 }
 
 .rail-head {
@@ -1804,7 +2077,7 @@ async function copyText(text: string, successKey: string) {
   transition: background 0.12s;
 }
 
-.kind-group-title:hover { background: var(--group-bg, #eef4ff); }
+.kind-group-title:hover { background: var(--group-bg, var(--brand-soft)); }
 
 .group-dot {
   width: 7px;
@@ -1854,7 +2127,7 @@ async function copyText(text: string, successKey: string) {
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 
-.kind-item:hover { background: #fff9e8; }
+.kind-item:hover { background: rgba(245, 158, 11, 0.12); }
 
 .kind-item.active {
   background: #fdf3d6;
@@ -1946,9 +2219,9 @@ async function copyText(text: string, successKey: string) {
 .row-actions :deep(.op-btn + .op-btn) { margin-left: 0; }
 .action-cell :deep(.cell) { padding-left: 6px; padding-right: 6px; overflow: visible; }
 
-.row-actions :deep(.btn-detail) { color: #2563eb; border-color: #bfd2f8; background: #f1f6ff; }
-.row-actions :deep(.btn-detail:hover) { color: #1d4ed8; border-color: #8fb0f0; background: #e5efff; }
-.row-actions :deep(.btn-more) { color: var(--ink-2); border-color: var(--line); background: #fff; padding: 0 7px; }
+.row-actions :deep(.btn-detail) { color: var(--brand); border-color: rgba(75, 139, 255, 0.35); background: var(--brand-soft); }
+.row-actions :deep(.btn-detail:hover) { color: var(--brand); border-color: rgba(75, 139, 255, 0.6); background: rgba(47, 111, 237, 0.2); }
+.row-actions :deep(.btn-more) { color: var(--ink-2); border-color: var(--line); background: var(--surface); padding: 0 7px; }
 .row-actions :deep(.btn-more:hover) { border-color: #a9c4f5; color: var(--brand); }
 
 .danger-text { color: #d03050; display: inline-flex; align-items: center; gap: 5px; }

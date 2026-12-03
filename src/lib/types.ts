@@ -36,7 +36,7 @@ export interface Host {
   id: string
   name: string
   ip: string
-  env: 'prod' | 'staging' | 'test'
+  env: string
   group: string
   os: string
   cpuCores: number
@@ -301,7 +301,7 @@ export interface TerminalTicket {
 
 export interface Integration {
   id: string
-  kind: 'jenkins' | 'gitlab'
+  kind: 'jenkins' | 'gitlab' | 'gitee'
   name: string
   baseUrl: string
   username: string
@@ -344,6 +344,7 @@ export interface GitLabBranch {
 export interface Datasource {
   id: string
   name: string
+  kind: string
   baseUrl: string
   authType: string
   username: string
@@ -425,6 +426,7 @@ export interface BigScreen {
 export interface K8sCluster {
   id: string
   name: string
+  description: string
   apiServer: string
   authType: string
   hasCredential: boolean
@@ -517,6 +519,8 @@ export interface Finding {
 }
 
 export interface AiopsRun {
+  categories?: string[]
+  hostServices?: { host: string; ip: string; source: string; services: string[] }[]
   engine: string
   scanned: number
   newCount: number
@@ -643,4 +647,104 @@ export interface SettingGroup {
 
 export interface SettingsView {
   groups: SettingGroup[]
+}
+
+
+// ── Docker 环境 ─────────────────────────────────────────────
+
+export interface DockerHost {
+  id: string
+  name: string
+  ipAddress: string
+  sshPort: number
+  sshUser: string
+  hasCredential: boolean
+  dockerVersion: string
+  description: string
+  status: string
+  lastCheckedAt: string | null
+  lastError: string
+  createdAt: string
+}
+
+export interface DockerTestResult {
+  ok: boolean
+  version: string
+  message: string
+  latencyMs: number
+  checkedAt: string
+}
+
+export interface DockerSummary {
+  serverVersion: string
+  apiVersion: string
+  os: string
+  architecture: string
+  kernel: string
+  storageDriver: string
+  rootDir: string
+  containers: number
+  containersRunning: number
+  containersPaused: number
+  containersStopped: number
+  images: number
+  cpus: number
+  memoryBytes: number
+}
+
+export interface DockerContainer {
+  id: string
+  name: string
+  image: string
+  state: string
+  status: string
+  ports: string
+  command: string
+  createdAt: string
+  runningFor: string
+}
+
+export interface DockerImage {
+  id: string
+  repository: string
+  tag: string
+  digest: string
+  size: string
+  createdAt: string
+  createdSince: string
+  dangling: boolean
+}
+
+
+// ── 智能助手 ───────────────────────────────────────────────
+
+export interface AssistantStatus {
+  configured: boolean
+  model: string
+  name: string
+  source: string
+  error?: string
+}
+
+export interface AssistantModel {
+  id: string
+  name: string
+  model: string
+  isDefault: boolean
+}
+
+export interface AssistantToolTrace {
+  name: string
+  summary: string
+}
+
+export interface AssistantReply {
+  answer: string
+  model: string
+  source: string
+  tools: AssistantToolTrace[]
+}
+
+export interface AssistantChatResponse {
+  reply: AssistantReply
 }

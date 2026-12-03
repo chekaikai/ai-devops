@@ -7,6 +7,7 @@ import { request } from '@/lib/api'
 import type { Host, HostOverview, HostProbe } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 import HostTerminal from '@/components/HostTerminal.vue'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -19,6 +20,12 @@ const { data, isLoading, isFetching, refetch } = useQuery({
   queryKey: ['hosts'],
   queryFn: () => request<HostOverview>('/api/hosts'),
   refetchInterval: 30_000,
+})
+
+const envOptions = computed(() => {
+  const set = new Set<string>()
+  for (const h of data.value?.items ?? []) if (h.env) set.add(h.env)
+  return [...set].sort()
 })
 
 const hosts = computed(() => {
@@ -53,11 +60,8 @@ const saving = ref(false)
 const blankForm = () => ({
   name: '',
   ip: '',
-  env: 'prod',
-  group: '',
+  env: '',
   os: 'Ubuntu 22.04',
-  cpuCores: 4,
-  memMb: 8192,
   agentVersion: 'v1.4.0',
   status: 'online',
   sshUser: 'root',
@@ -79,10 +83,7 @@ function openEdit(host: Host) {
     name: host.name,
     ip: host.ip,
     env: host.env,
-    group: host.group,
     os: host.os,
-    cpuCores: host.cpuCores,
-    memMb: host.memMb,
     agentVersion: host.agentVersion,
     status: host.status === 'degraded' ? 'online' : host.status,
     sshUser: host.ssh.user || 'root',
@@ -104,7 +105,7 @@ const updateMutation = useMutation({
 })
 
 async function save() {
-  if (!form.name || !form.ip || !form.group) {
+  if (!form.name || !form.ip) {
     ElMessage.warning(t('hosts.hostRequired'))
     return
   }
@@ -124,7 +125,7 @@ async function save() {
     }
     dialogVisible.value = false
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('hosts.saveFailed'))
+    toastError(e, t('hosts.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -150,7 +151,7 @@ async function remove(host: Host) {
     ElMessage.success(t('hosts.deleted'))
     queryClient.invalidateQueries({ queryKey: ['hosts'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('hosts.deleteFailed'))
+    toastError(e, t('hosts.deleteFailed'))
   }
 }
 
@@ -170,7 +171,7 @@ async function probe(host: Host) {
       ElMessage.warning(t('hosts.probeUnreachable'))
     }
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('hosts.probeFailed'))
+    toastError(e, t('hosts.probeFailed'))
   } finally {
     probing.value = null
   }
@@ -225,9 +226,7 @@ function barColor(value: number) {
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
         <el-select v-model="envFilter" :placeholder="t('hosts.allEnv')" clearable style="width: 120px">
-          <el-option label="prod" value="prod" />
-          <el-option label="staging" value="staging" />
-          <el-option label="test" value="test" />
+          <el-option v-for="e in envOptions" :key="e" :label="e" :value="e" />
         </el-select>
         <el-button :loading="isFetching" @click="refetch()">
           <el-icon><Refresh /></el-icon>
@@ -349,20 +348,9 @@ function barColor(value: number) {
             <el-input v-model="form.ip" placeholder="10.20.1.11" />
           </el-form-item>
           <el-form-item :label="t('hosts.env')">
-            <el-select v-model="form.env" style="width: 100%">
-              <el-option label="prod" value="prod" />
-              <el-option label="staging" value="staging" />
-              <el-option label="test" value="test" />
+            <el-select v-model="form.env" filterable allow-create default-first-option style="width: 100%" placeholder="prd / dev / staging">
+              <el-option v-for="e in envOptions" :key="e" :label="e" :value="e" />
             </el-select>
-          </el-form-item>
-          <el-form-item :label="t('hosts.ansibleGroup')">
-            <el-input v-model="form.group" placeholder="web" />
-          </el-form-item>
-          <el-form-item :label="t('hosts.cpuCores')">
-            <el-input-number v-model="form.cpuCores" :min="1" :max="256" style="width: 100%" />
-          </el-form-item>
-          <el-form-item :label="t('hosts.memory')">
-            <el-input-number v-model="form.memMb" :min="512" :max="1048576" :step="1024" style="width: 100%" />
           </el-form-item>
         </div>
 

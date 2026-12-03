@@ -7,8 +7,11 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '@/lib/api'
 import type { Release, Service } from '@/lib/types'
 import PublishDialog from '@/components/PublishDialog.vue'
+import QuickReleaseDialog from '@/components/QuickReleaseDialog.vue'
+import RollbackDialog from '@/components/RollbackDialog.vue'
 import ServiceBuildDialog from '@/components/ServiceBuildDialog.vue'
 import { useAuthStore } from '@/stores/auth'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -27,9 +30,49 @@ const quickVisible = ref(false)
 const quickService = ref<Service | null>(null)
 const quickEnv = ref('')
 
-function openQuick(svc: Service) {
+// 服务目录的「发布」= 选分支 + 选命名空间，镜像由平台自动构建：
+//   - 有 K8s 发布历史 → 打开快速发布弹窗（沿用集群/命名空间/工作负载，只改分支）；
+//   - 没有 K8s 历史（或虚拟机服务）→ 打开完整发布表单，先完成首次发布。
+const quickReleaseVisible = ref(false)
+const quickReleaseService = ref<Service | null>(null)
+const quickReleaseEnv = ref('')
+
+// 回滚：选一个历史成功版本，默认上一个版本。
+const rollbackVisible = ref(false)
+const rollbackService = ref<Service | null>(null)
+
+function openRollback(svc: Service) {
+  rollbackService.value = svc
+  rollbackVisible.value = true
+}
+
+async function findK8sEnv(svc: Service): Promise<string> {
+  const envs = svc.targets.map((target) => target.env)
+  const preferred = envs[0] ?? ''
+  const candidates = [preferred, ...envs.filter((env) => env !== preferred)]
+  for (const env of candidates) {
+    try {
+      const res = await request<{ release: Release }>(
+        `/api/releases/latest?serviceId=${encodeURIComponent(svc.id)}&env=${encodeURIComponent(env)}`,
+      )
+      if (res.release.targetType === 'k8s') return env
+    } catch {
+      // 该环境没有历史发布，继续看下一个环境。
+    }
+  }
+  return ''
+}
+
+async function openQuick(svc: Service) {
+  const historyEnv = await findK8sEnv(svc)
+  if (historyEnv) {
+    quickReleaseService.value = svc
+    quickReleaseEnv.value = historyEnv
+    quickReleaseVisible.value = true
+    return
+  }
   quickService.value = svc
-  quickEnv.value = svc.targets[0]?.env ?? 'prod'
+  quickEnv.value = svc.targets[0]?.env ?? ''
   quickVisible.value = true
 }
 
@@ -68,7 +111,7 @@ async function removeService(svc: Service) {
     void queryClient.invalidateQueries({ queryKey: ['services'] })
     void queryClient.invalidateQueries({ queryKey: ['publish-services'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('services.deleteFailed'))
+    toastError(e, t('services.deleteFailed'))
   }
 }
 
@@ -125,6 +168,13 @@ function artifactLabel(type: string) {
             plain
             @click="openQuick(svc)"
           >{{ t('services.publish') }}</el-button>
+          <el-button
+            v-if="auth.canWrite"
+            size="small"
+            type="warning"
+            plain
+            @click="openRollback(svc)"
+          >{{ t('services.rollback') }}</el-button>
           <div class="foot-right">
             <el-button
               v-if="auth.canWrite"
@@ -153,6 +203,19 @@ function artifactLabel(type: string) {
       v-model="quickVisible"
       :service-id="quickService?.id"
       :env="quickEnv"
+      @deployed="onQuickDeployed"
+    />
+
+    <QuickReleaseDialog
+      v-model="quickReleaseVisible"
+      :service="quickReleaseService"
+      :initial-env="quickReleaseEnv"
+      @deployed="onQuickDeployed"
+    />
+
+    <RollbackDialog
+      v-model="rollbackVisible"
+      :service="rollbackService"
       @deployed="onQuickDeployed"
     />
 

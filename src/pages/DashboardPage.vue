@@ -4,16 +4,44 @@ import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
-import type { OverviewResponse, Release } from '@/lib/types'
+import type { OverviewResponse, Release, Service, Approval, Finding } from '@/lib/types'
+import { useAuthStore } from '@/stores/auth'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 
 const { t } = useI18n()
 const router = useRouter()
+const auth = useAuthStore()
 
-const { data, isLoading, refetch, isFetching } = useQuery({
+const { data, isLoading } = useQuery({
   queryKey: ['dashboard'],
   queryFn: () => request<OverviewResponse>('/api/dashboard/overview'),
   refetchInterval: 20_000,
+})
+
+const { data: releaseData } = useQuery({
+  queryKey: ['dashboard-releases'],
+  queryFn: () => request<{ items: Release[] }>('/api/releases?limit=200'),
+  refetchInterval: 60_000,
+})
+const { data: serviceData } = useQuery({
+  queryKey: ['dashboard-services'],
+  queryFn: () => request<{ items: Service[] }>('/api/services'),
+  refetchInterval: 60_000,
+})
+const { data: approvalData } = useQuery({
+  queryKey: ['dashboard-approvals'],
+  queryFn: () => request<{ items: Approval[] }>('/api/approvals?status=pending'),
+  refetchInterval: 30_000,
+})
+const { data: aiopsStats } = useQuery({
+  queryKey: ['dashboard-aiops-stats'],
+  queryFn: () => request<{ stats: Record<string, number> }>('/api/aiops/stats'),
+  refetchInterval: 30_000,
+})
+const { data: findingData } = useQuery({
+  queryKey: ['dashboard-findings'],
+  queryFn: () => request<{ items: Finding[] }>('/api/aiops/findings?status=open&limit=5'),
+  refetchInterval: 30_000,
 })
 
 const sourceLabel = computed(() => {
@@ -46,95 +74,204 @@ const hostBar = computed(() => {
   if (!h || h.total === 0) return 0
   return Math.round((h.online / h.total) * 100)
 })
+
+/** 最近 14 天发布趋势：成功 / 失败按天聚合。 */
+const trend = computed(() => {
+  const map = new Map<string, { success: number; failed: number }>()
+  const days: { key: string; label: string; success: number; failed: number }[] = []
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date()
+    d.setDate(d.getDate() - i)
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    map.set(key, { success: 0, failed: 0 })
+    days.push({ key, label: `${d.getMonth() + 1}/${d.getDate()}`, success: 0, failed: 0 })
+  }
+  for (const r of releaseData.value?.items ?? []) {
+    const key = (r.createdAt || '').slice(0, 10)
+    const bucket = map.get(key)
+    if (!bucket) continue
+    if (r.status === 'success') bucket.success++
+    else if (r.status === 'failed') bucket.failed++
+  }
+  for (const day of days) {
+    const b = map.get(day.key)
+    if (b) { day.success = b.success; day.failed = b.failed }
+  }
+  return days
+})
+const trendMax = computed(() => Math.max(1, ...trend.value.map((d) => d.success + d.failed)))
+
+const trendBar = (day: { success: number; failed: number }, index: number) => {
+  const total = day.success + day.failed
+  const w = 300 / 14
+  return { x: 6 + index * w + 2, w: Math.max(2, w - 5), h: (total / trendMax.value) * 70 }
+}
+const barX = (index: number) => 6 + index * (300 / 14) + 2
+const barH = (value: number) => (value / trendMax.value) * 70
+const envPct = (count: number) => Math.round((count / envMax.value) * 100)
+
+const envCounts = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const svc of serviceData.value?.items ?? []) {
+    for (const target of svc.targets ?? []) {
+      const env = target.env
+      if (env in counts) counts[env]++
+      else counts[env] = (counts[env] ?? 0) + 1
+    }
+  }
+  return counts
+})
+const envMax = computed(() => Math.max(1, ...Object.values(envCounts.value)))
+
+const pendingApprovals = computed(() => (approvalData.value?.items ?? []).slice(0, 4))
+const topFindings = computed(() => (findingData.value?.items ?? []).slice(0, 4))
+const serviceCount = computed(() => serviceData.value?.items?.length ?? 0)
+
+/** 欢迎语：展示用户名。 */
+const userName = computed(() => auth.user?.name || auth.user?.email || '')
 </script>
 
 <template>
   <div class="page" v-loading="isLoading">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">{{ t('dashboard.title') }}</h1>
-        <p class="page-desc">
-          {{ t('dashboard.desc') }}
-          <el-tag :type="sourceType" size="small" effect="light" class="src-tag">{{ sourceLabel }}</el-tag>
-        </p>
+    <div class="dash-top">
+      <div class="dash-hero">
+        <div class="dash-hello">
+          <h1 class="dash-greet">{{ t('dashboard.welcome') }}<span v-if="userName">，{{ userName }}</span></h1>
+          <p class="dash-sub">{{ t('dashboard.desc') }}</p>
+        </div>
       </div>
-      <div class="page-actions">
-        <el-button :loading="isFetching" @click="refetch()">
-          <el-icon><Refresh /></el-icon>
-          <span>{{ t('dashboard.refresh') }}</span>
-        </el-button>
-      </div>
-    </div>
 
-    <div class="quick-grid">
-      <button class="quick" @click="router.push({ name: 'releases', query: { create: '1' } })">
-        <span class="quick-icon"><el-icon><Promotion /></el-icon></span>
-        <span class="quick-body">
-          <strong>{{ t('dashboard.quickRelease') }}</strong>
-          <small>{{ t('dashboard.quickReleaseSub') }}</small>
-        </span>
-        <el-icon class="quick-arrow"><ArrowRight /></el-icon>
-      </button>
-      <button class="quick" @click="router.push('/monitor')">
-        <span class="quick-icon"><el-icon><DataLine /></el-icon></span>
-        <span class="quick-body">
-          <strong>{{ t('dashboard.quickMonitor') }}</strong>
-          <small>{{ t('dashboard.quickMonitorSub') }}</small>
-        </span>
-        <el-icon class="quick-arrow"><ArrowRight /></el-icon>
-      </button>
-      <button class="quick" @click="router.push('/k8s')">
-        <span class="quick-icon"><el-icon><Connection /></el-icon></span>
-        <span class="quick-body">
-          <strong>{{ t('dashboard.quickK8s') }}</strong>
-          <small>{{ t('dashboard.quickK8sSub') }}</small>
-        </span>
-        <el-icon class="quick-arrow"><ArrowRight /></el-icon>
-      </button>
-      <button class="quick" @click="router.push('/aiops')">
-        <span class="quick-icon"><el-icon><MagicStick /></el-icon></span>
-        <span class="quick-body">
-          <strong>{{ t('dashboard.quickAiops') }}</strong>
-          <small>{{ t('dashboard.quickAiopsSub') }}</small>
-        </span>
-        <el-icon class="quick-arrow"><ArrowRight /></el-icon>
-      </button>
+      <div class="panel quick-panel">
+        <div class="panel-title"><span>{{ t('dashboard.quickTitle') }}</span></div>
+        <div class="quick-entry">
+          <button class="qentry" type="button" @click="router.push({ name: 'releases', query: { create: '1' } })">
+            <span class="qentry-icon qi-blue"><el-icon :size="18"><Promotion /></el-icon></span>
+            <span>{{ t('dashboard.quickRelease') }}</span>
+          </button>
+          <button class="qentry" type="button" @click="router.push('/monitor')">
+            <span class="qentry-icon qi-green"><el-icon :size="18"><DataLine /></el-icon></span>
+            <span>{{ t('dashboard.quickMonitor') }}</span>
+          </button>
+          <button class="qentry" type="button" @click="router.push('/k8s')">
+            <span class="qentry-icon qi-orange"><el-icon :size="18"><Connection /></el-icon></span>
+            <span>{{ t('dashboard.quickK8s') }}</span>
+          </button>
+          <button class="qentry" type="button" @click="router.push('/aiops')">
+            <span class="qentry-icon qi-purple"><el-icon :size="18"><MagicStick /></el-icon></span>
+            <span>{{ t('dashboard.quickAiops') }}</span>
+          </button>
+          <button class="qentry" type="button" @click="router.push('/approvals')">
+            <span class="qentry-icon qi-cyan"><el-icon :size="18"><Stamp /></el-icon></span>
+            <span>{{ t('dashboard.myApprovals') }}</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <div class="stat-grid">
       <div class="stat">
-        <div class="stat-label"><el-icon><Monitor /></el-icon> {{ t('dashboard.managedHosts') }}</div>
-        <div class="stat-value">{{ data?.hosts.total ?? 0 }}</div>
-        <div class="stat-foot">
-          <span class="dot dot-ok"></span>{{ t('dashboard.online') }} {{ data?.hosts.online ?? 0 }}
-          <span class="sep">·</span>
-          <span class="dot dot-bad"></span>{{ t('dashboard.offline') }} {{ data?.hosts.offline ?? 0 }}
-        </div>
-        <el-progress :percentage="hostBar" :show-text="false" :stroke-width="4" class="bar" color="#2f6fed" />
-      </div>
-
-      <div class="stat">
-        <div class="stat-label"><el-icon><Promotion /></el-icon> {{ t('dashboard.totalReleases') }}</div>
-        <div class="stat-value">{{ data?.releases.total ?? 0 }}</div>
-        <div class="stat-foot">
-          {{ t('dashboard.successRate') }}
-          <strong :class="(data?.releases.successRate ?? 0) >= 90 ? 'ok' : 'warn'">
-            {{ (data?.releases.successRate ?? 0).toFixed(1) }}%
-          </strong>
+        <span class="stat-ic si-blue"><el-icon :size="18"><Promotion /></el-icon></span>
+        <div class="stat-body">
+          <div class="stat-label">{{ t('dashboard.totalReleases') }}</div>
+          <div class="stat-value">{{ data?.releases.total ?? 0 }}</div>
+          <div class="stat-foot">
+            {{ t('dashboard.successRate') }}
+            <strong :class="(data?.releases.successRate ?? 0) >= 90 ? 'ok' : 'warn'">
+              ↑ {{ (data?.releases.successRate ?? 0).toFixed(1) }}%
+            </strong>
+          </div>
         </div>
       </div>
 
       <div class="stat">
-        <div class="stat-label"><el-icon><Loading /></el-icon> {{ t('dashboard.running') }}</div>
-        <div class="stat-value">{{ data?.releases.running ?? 0 }}</div>
-        <div class="stat-foot">{{ t('dashboard.pendingApprovals') }} {{ data?.releases.pending ?? 0 }} {{ t('dashboard.pendingUnit') }}</div>
+        <span class="stat-ic si-green"><el-icon :size="18"><Monitor /></el-icon></span>
+        <div class="stat-body">
+          <div class="stat-label">{{ t('dashboard.managedHosts') }}</div>
+          <div class="stat-value">{{ data?.hosts.total ?? 0 }}</div>
+          <div class="stat-foot">
+            <span class="dot dot-ok"></span>{{ t('dashboard.online') }} {{ data?.hosts.online ?? 0 }}
+            <span class="sep">·</span>
+            <span class="dot dot-bad"></span>{{ t('dashboard.offline') }} {{ data?.hosts.offline ?? 0 }}
+          </div>
+        </div>
       </div>
 
       <div class="stat">
-        <div class="stat-label"><el-icon><Stamp /></el-icon> {{ t('dashboard.myApprovals') }}</div>
-        <div class="stat-value">{{ data?.approvals.pending ?? 0 }}</div>
-        <div class="stat-foot">
-          <el-link type="primary" :underline="false" @click="router.push('/approvals')">{{ t('dashboard.goHandle') }}</el-link>
+        <span class="stat-ic si-orange"><el-icon :size="18"><Loading /></el-icon></span>
+        <div class="stat-body">
+          <div class="stat-label">{{ t('dashboard.running') }}</div>
+          <div class="stat-value">{{ data?.releases.running ?? 0 }}</div>
+          <div class="stat-foot">{{ t('dashboard.pendingApprovals') }} {{ data?.releases.pending ?? 0 }} {{ t('dashboard.pendingUnit') }}</div>
+        </div>
+      </div>
+
+      <div class="stat">
+        <span class="stat-ic si-purple"><el-icon :size="18"><Stamp /></el-icon></span>
+        <div class="stat-body">
+          <div class="stat-label">{{ t('dashboard.myApprovals') }}</div>
+          <div class="stat-value">{{ data?.approvals.pending ?? 0 }}</div>
+          <div class="stat-foot">
+            <el-link type="primary" :underline="false" @click="router.push('/approvals')">{{ t('dashboard.goHandle') }}</el-link>
+          </div>
+        </div>
+      </div>
+
+      <div class="stat">
+        <span class="stat-ic si-cyan"><el-icon :size="18"><Box /></el-icon></span>
+        <div class="stat-body">
+          <div class="stat-label">{{ t('dashboard.statServices') }}</div>
+          <div class="stat-value">{{ serviceCount }}</div>
+          <div class="stat-foot">{{ t('dashboard.statServicesSub') }}</div>
+        </div>
+      </div>
+
+      <div class="stat">
+        <span class="stat-ic si-blue"><el-icon :size="18"><Warning /></el-icon></span>
+        <div class="stat-body">
+          <div class="stat-label">{{ t('dashboard.statFindings') }}</div>
+          <div class="stat-value">{{ aiopsStats?.stats.open ?? 0 }}</div>
+          <div class="stat-foot">
+            <el-link type="primary" :underline="false" @click="router.push('/aiops')">{{ t('dashboard.viewAiops') }}</el-link>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="insight-grid">
+      <div class="panel">
+        <div class="panel-title">
+          <span>{{ t('dashboard.trendTitle') }}</span>
+          <span class="trend-legend">
+            <span><i class="ok"></i>{{ t('dashboard.trendSuccess') }}</span>
+            <span><i class="bad"></i>{{ t('dashboard.trendFailed') }}</span>
+          </span>
+        </div>
+        <div class="panel-pad">
+          <svg class="trend" viewBox="0 0 320 88" preserveAspectRatio="none">
+            <line v-for="n in 4" :key="n" x1="6" x2="314" :y1="82 - n * 17.5" :y2="82 - n * 17.5" class="trend-grid" />
+            <g v-for="(d, i) in trend" :key="d.key">
+              <rect :x="barX(i)" :y="82 - barH(d.success)" :width="Math.max(2, 300 / 14 - 5)" :height="barH(d.success)" fill="var(--ok)" rx="1" />
+              <rect :x="barX(i)" :y="82 - barH(d.success) - barH(d.failed)" :width="Math.max(2, 300 / 14 - 5)" :height="barH(d.failed)" fill="var(--danger)" rx="1" />
+            </g>
+          </svg>
+          <div class="trend-x">
+            <span v-for="(d, i) in trend" :key="'x' + d.key">{{ i % 3 === 0 || i === trend.length - 1 ? d.label : '' }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>{{ t('dashboard.envTitle') }}</span>
+          <span class="tiny muted">{{ t('dashboard.envSub') }}</span>
+        </div>
+        <div class="panel-pad">
+          <div v-for="(count, env) in envCounts" :key="env" class="env-row">
+            <span class="env-name">{{ env }}</span>
+            <div class="env-bar"><i :style="{ width: envPct(count) + '%' }"></i></div>
+            <b>{{ count }}</b>
+          </div>
+          <div class="env-tip">{{ t('dashboard.envTip') }}</div>
         </div>
       </div>
     </div>
@@ -227,15 +364,48 @@ const hostBar = computed(() => {
         </div>
       </div>
     </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-title">
+          <span>{{ t('dashboard.approvalsTitle') }}</span>
+          <el-link type="primary" :underline="false" class="tiny" @click="router.push('/approvals')">{{ t('dashboard.viewAll') }}</el-link>
+        </div>
+        <div class="list-pad">
+          <div v-for="a in pendingApprovals" :key="a.id" class="list-row" @click="router.push('/approvals')">
+            <span class="env-tag">{{ a.env }}</span>
+            <div class="list-main">
+              <strong>{{ a.serviceName }}</strong>
+              <small>{{ a.version }} · {{ a.requestedByName }}</small>
+            </div>
+            <span class="list-time">{{ shortTime(a.createdAt) }}</span>
+          </div>
+          <div v-if="!pendingApprovals.length" class="list-empty">{{ t('dashboard.noApprovals') }}</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>{{ t('dashboard.findingsTitle') }}</span>
+          <el-link type="primary" :underline="false" class="tiny" @click="router.push('/aiops')">{{ t('dashboard.viewAll') }}</el-link>
+        </div>
+        <div class="list-pad">
+          <div v-for="f in topFindings" :key="f.id" class="list-row" @click="router.push('/aiops')">
+            <i class="sev" :class="f.severity"></i>
+            <div class="list-main">
+              <strong>{{ f.title }}</strong>
+              <small>{{ f.target }} · {{ f.metric }}</small>
+            </div>
+            <span class="list-time">{{ f.severity }}</span>
+          </div>
+          <div v-if="!topFindings.length" class="list-empty">{{ t('dashboard.noFindings') }}</div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.src-tag {
-  margin-left: 8px;
-  vertical-align: 1px;
-}
-
 .sep {
   margin: 0 6px;
   color: var(--line);
@@ -252,6 +422,40 @@ const hostBar = computed(() => {
 .warn {
   color: var(--warn);
 }
+
+.insight-grid {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+@media (max-width: 1100px) { .insight-grid { grid-template-columns: 1fr; } }
+.trend { width: 100%; height: 120px; }
+.trend-grid { stroke: var(--line); stroke-dasharray: 2 3; stroke-width: 1; }
+.trend-x { display: flex; justify-content: space-between; font-size: 10px; color: var(--ink-3); margin-top: 2px; }
+.trend-x span { flex: 1; text-align: center; }
+.trend-legend { margin-left: auto; display: flex; gap: 12px; font-size: 11px; color: var(--ink-3); }
+.trend-legend i, .list-row .sev { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; }
+.trend-legend i.ok { background: var(--ok); }
+.trend-legend i.bad { background: var(--danger); }
+.env-row { display: grid; grid-template-columns: 42px 1fr 32px; align-items: center; gap: 10px; margin: 12px 0; font-size: 12px; }
+.env-name { color: var(--ink-2); font-weight: 600; }
+.env-bar { height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.env-bar i { display: block; height: 100%; border-radius: 4px; background: var(--brand); }
+.env-row b { text-align: right; font-variant-numeric: tabular-nums; }
+.env-tip { margin-top: 14px; font-size: 11px; color: var(--ink-3); }
+.list-pad { padding: 4px 16px 12px; }
+.list-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.list-row:last-child { border-bottom: 0; }
+.list-main { display: flex; flex-direction: column; min-width: 0; }
+.list-main strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-main small { font-size: 11px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-time { margin-left: auto; font-size: 10px; color: var(--ink-3); white-space: nowrap; }
+.env-tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--brand-soft); color: var(--brand); }
+.list-empty { padding: 16px 0; text-align: center; font-size: 12px; color: var(--ink-3); }
+.list-row .sev.critical { background: var(--danger); }
+.list-row .sev.warning { background: var(--warn); }
+.list-row .sev.info { background: var(--info, #3b82f6); }
 
 .grid-2 {
   display: grid;
@@ -294,72 +498,135 @@ const hostBar = computed(() => {
   margin-top: 4px;
 }
 
-.quick-grid {
+/* ── 首屏两栏：欢迎横幅（左） + 快捷入口（右） ── */
+.dash-top {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  margin-bottom: 16px;
+  grid-template-columns: 1.9fr 1fr;
+  gap: 14px;
+  margin-bottom: 14px;
 }
 
-.quick {
+/* ── 欢迎横幅：浅蓝渐变（参考企业后台风格） ── */
+.dash-hero {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 11px;
-  text-align: left;
-  padding: 13px 14px;
-  border: 1px solid var(--line);
+  padding: 26px 28px;
+  border-radius: var(--radius);
+  background:
+    radial-gradient(420px 160px at 88% 20%, rgba(255, 255, 255, 0.22), transparent 65%),
+    linear-gradient(112deg, #2f6fed 0%, #4f8bff 55%, #6aa6ff 100%);
+  box-shadow: 0 10px 26px rgba(47, 111, 237, 0.22);
+}
+
+.dash-greet {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #fff;
+}
+
+.dash-sub {
+  margin: 7px 0 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.src-tag {
+  background: rgba(255, 255, 255, 0.16) !important;
+  border-color: rgba(255, 255, 255, 0.3) !important;
+  color: #fff !important;
+}
+
+/* ── 快捷入口：白卡 + 彩色圆角图标块 ── */
+.quick-panel {
+  padding: 14px 16px 12px;
+}
+
+.quick-entry {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.qentry {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 4px 9px;
+  border: 1px solid transparent;
   border-radius: 10px;
-  background: var(--surface);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 550;
   cursor: pointer;
-  transition: transform 0.12s ease, box-shadow 0.12s ease;
+  transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
-.quick:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 20px rgba(15, 35, 70, 0.09);
+.qentry:hover {
+  background: var(--brand-soft);
+  color: var(--brand);
+  transform: translateY(-1px);
 }
 
-.quick-icon {
-  width: 34px;
-  height: 34px;
-  flex: 0 0 34px;
-  border-radius: 9px;
+.qentry-icon {
+  width: 36px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--brand-soft);
-  color: var(--brand);
-  font-size: 17px;
+  border-radius: 10px;
+  color: #fff;
 }
 
-.quick-body {
+.qi-blue { background: linear-gradient(135deg, #4f8bff, #2f6fed); }
+.qi-green { background: linear-gradient(135deg, #34d399, #059669); }
+.qi-orange { background: linear-gradient(135deg, #fbbf24, #ea8a0c); }
+.qi-purple { background: linear-gradient(135deg, #a78bfa, #7c3aed); }
+.qi-cyan { background: linear-gradient(135deg, #22d3ee, #0891b2); }
+
+/* ── 统计卡：白底 + 左侧彩色图标块 ── */
+.stat {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.stat-ic {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 11px;
+  color: #fff;
+  margin-top: 2px;
+}
+
+.si-blue { background: linear-gradient(135deg, #4f8bff, #2f6fed); }
+.si-green { background: linear-gradient(135deg, #34d399, #059669); }
+.si-orange { background: linear-gradient(135deg, #fbbf24, #ea8a0c); }
+.si-purple { background: linear-gradient(135deg, #a78bfa, #7c3aed); }
+.si-cyan { background: linear-gradient(135deg, #22d3ee, #0891b2); }
+
+.stat-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
-.quick-body strong {
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.quick-body small {
-  font-size: 11px;
-  opacity: 0.72;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.quick-arrow {
-  margin-left: auto;
-  opacity: 0.55;
-}
-
 @media (max-width: 1100px) {
-  .quick-grid {
-    grid-template-columns: repeat(2, 1fr);
+  .dash-top {
+    grid-template-columns: 1fr;
+  }
+
+  .quick-entry {
+    grid-template-columns: repeat(3, 1fr);
   }
 }
 </style>

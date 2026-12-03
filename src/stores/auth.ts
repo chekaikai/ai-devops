@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { setAccessToken, refreshAuthSession } from '@/lib/api'
+import { setAccessToken, refreshAuthSession, API_BASE } from '@/lib/api'
 import { i18n } from '@/i18n'
 import type { User } from '@/lib/types'
 
@@ -47,7 +47,7 @@ export const useAuthStore = defineStore('auth', {
     },
 
     async login(account: string, password: string) {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(`${API_BASE}/api/auth/login`, {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
@@ -64,7 +64,7 @@ export const useAuthStore = defineStore('auth', {
 
     async logout() {
       try {
-        await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' })
+        await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' })
       } catch {
         // 登出失败不影响本地清理：用户点了退出就必须退出。
       }

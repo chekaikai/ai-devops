@@ -40,7 +40,7 @@ export function hasAccessToken() {
   return Boolean(accessToken)
 }
 
-const BASE = import.meta.env.VITE_API_BASE ?? ''
+export const API_BASE = import.meta.env.VITE_API_BASE ?? ''
 
 type Options = {
   method?: string
@@ -69,7 +69,7 @@ async function refreshSession(): Promise<RefreshResult> {
 
   refreshing = (async (): Promise<RefreshResult> => {
     try {
-      const res = await fetch(`${BASE}/api/auth/refresh`, {
+      const res = await fetch(`${API_BASE}/api/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
       })
@@ -103,7 +103,7 @@ export async function request<T>(path: string, options: Options = {}): Promise<T
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`
 
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${API_BASE}${path}`, {
     method,
     headers,
     credentials: 'include',
@@ -136,6 +136,47 @@ function safeParse(text: string): unknown {
   }
 }
 
+/**
+ * 带鉴权下载文件并触发浏览器保存。
+ *
+ * 不能直接用 <a href> 指向下载接口：接口需要 Authorization 头，
+ * 而令牌不能进 URL（会落到浏览器历史、Nginx 访问日志和 Referer）。
+ * 这里用 fetch 取 blob，401 时与普通请求一样先刷新会话再重试一次。
+ */
+export async function downloadFile(path: string, filename: string, retried = false): Promise<void> {
+  const headers: Record<string, string> = {}
+  if (accessToken) headers.Authorization = `Bearer ${accessToken}`
+
+  const res = await fetch(`${API_BASE}${path}`, { headers, credentials: 'include' })
+
+  if (res.status === 401 && !retried) {
+    const refreshed = await refreshSession()
+    if (refreshed.ok) {
+      return downloadFile(path, filename, true)
+    }
+  }
+
+  if (!res.ok) {
+    const text = await res.text()
+    const payload = text ? safeParse(text) : null
+    const err = (payload as { error?: ApiErrorBody } | null)?.error
+    throw new RequestError(
+      res.status,
+      err ?? { code: 'DOWNLOAD_FAILED', message: i18n.global.t('common.requestFailedHttp', { status: res.status }) },
+    )
+  }
+
+  const blob = await res.blob()
+  const objectURL = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = objectURL
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(objectURL)
+}
+
 // ── SSE ─────────────────────────────────────────────────────
 
 export interface StreamEvent {
@@ -161,7 +202,7 @@ export async function openStream(
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`
   if (options.lastEventId) headers['Last-Event-ID'] = String(options.lastEventId)
 
-  const res = await fetch(`${BASE}${path}`, { headers, credentials: 'include', signal: options.signal })
+  const res = await fetch(`${API_BASE}${path}`, { headers, credentials: 'include', signal: options.signal })
   if (!res.ok || !res.body) {
     throw new RequestError(res.status, { code: 'STREAM_FAILED', message: i18n.global.t('common.streamFailed', { status: res.status }) })
   }

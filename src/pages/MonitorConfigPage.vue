@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Datasource, MonitorPanel, MetricSeries } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -20,7 +21,7 @@ const editingPanel = ref('')
 const saving = ref(false)
 const testingId = ref('')
 
-const dsForm = reactive({ name: '', baseUrl: '', authType: 'none', username: '', secret: '', isDefault: true, enabled: true })
+const dsForm = reactive({ name: '', kind: 'prometheus', baseUrl: '', authType: 'none', username: '', secret: '', isDefault: true, enabled: true })
 const panelForm = reactive({ datasourceId: '', title: '', query: '', unit: '', kind: 'line', span: 1, sort: 0, warn: 0, crit: 0 })
 
 const { data: dsData, isLoading, refetch } = useQuery({
@@ -60,8 +61,8 @@ async function runQuery() {
 function openDs(row?: Datasource) {
   editingDs.value = row?.id ?? ''
   Object.assign(dsForm, row
-    ? { name: row.name, baseUrl: row.baseUrl, authType: row.authType, username: row.username, secret: '', isDefault: row.isDefault, enabled: row.enabled }
-    : { name: '', baseUrl: '', authType: 'none', username: '', secret: '', isDefault: true, enabled: true })
+    ? { name: row.name, kind: row.kind || 'prometheus', baseUrl: row.baseUrl, authType: row.authType, username: row.username, secret: '', isDefault: row.isDefault, enabled: row.enabled }
+    : { name: '', kind: 'prometheus', baseUrl: '', authType: 'none', username: '', secret: '', isDefault: true, enabled: true })
   dsVisible.value = true
 }
 
@@ -80,7 +81,7 @@ async function saveDs() {
     qc.invalidateQueries({ queryKey: ['prom-datasources'] })
     refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.saveFailed'))
+    toastError(e, t('monitorConfig.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -93,7 +94,7 @@ async function testDs(row: Datasource) {
     res.result.ok ? ElMessage.success(res.result.message) : ElMessage.warning(res.result.message)
     refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.testFailed'))
+    toastError(e, t('monitorConfig.testFailed'))
   } finally {
     testingId.value = ''
   }
@@ -109,7 +110,7 @@ async function removeDs(row: Datasource) {
     qc.invalidateQueries({ queryKey: ['prom-datasources'] })
     qc.invalidateQueries({ queryKey: ['monitor-panels'] })
     refetch()
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.deleteFailed')) }
+  } catch (e) { toastError(e, t('monitorConfig.deleteFailed')) }
 }
 
 function openPanel(row?: MonitorPanel) {
@@ -141,7 +142,7 @@ async function savePanel() {
     ElMessage.success(t('monitorConfig.panelSaved'))
     panelVisible.value = false
     qc.invalidateQueries({ queryKey: ['monitor-panels'] })
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.saveFailed')) }
+  } catch (e) { toastError(e, t('monitorConfig.saveFailed')) }
   finally { saving.value = false }
 }
 
@@ -150,7 +151,7 @@ async function removePanel(row: MonitorPanel) {
     await request(`/api/monitoring/panels/${row.id}`, { method: 'DELETE' })
     ElMessage.success(t('monitorConfig.deleted'))
     qc.invalidateQueries({ queryKey: ['monitor-panels'] })
-  } catch (e) { ElMessage.error(e instanceof Error ? e.message : t('monitorConfig.deleteFailed')) }
+  } catch (e) { toastError(e, t('monitorConfig.deleteFailed')) }
 }
 
 const dsName = (id: string) => dsData.value?.items.find((d) => d.id === id)?.name ?? '—'
@@ -290,7 +291,7 @@ const previewPoints = computed(() => tryResult.value?.[0]?.points ?? [])
           <el-form-item :label="t('monitorConfig.unit')"><el-input v-model="panelForm.unit" placeholder="% / MB / req/s" /></el-form-item>
           <el-form-item :label="t('monitorConfig.chartType')">
             <el-select v-model="panelForm.kind" style="width: 100%">
-              <el-option :label="t('monitorConfig.chartLine')" value="line" /><el-option :label="t('monitorConfig.chartStat')" value="stat" /><el-option :label="t('monitorConfig.chartGauge')" value="gauge" />
+              <el-option :label="t('monitorConfig.chartLine')" value="line" /><el-option :label="t('monitorConfig.chartBar')" value="bar" /><el-option :label="t('monitorConfig.chartStat')" value="stat" /><el-option :label="t('monitorConfig.chartGauge')" value="gauge" />
             </el-select>
           </el-form-item>
         </div>

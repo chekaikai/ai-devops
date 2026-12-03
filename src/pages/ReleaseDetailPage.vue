@@ -5,11 +5,14 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { openStream, request } from '@/lib/api'
-import type { Approval, ApprovalList, Release } from '@/lib/types'
+import type { Approval, ApprovalList, Release, Service } from '@/lib/types'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 import PipelineStages from '@/components/PipelineStages.vue'
 import PublishDialog from '@/components/PublishDialog.vue'
+import QuickReleaseDialog from '@/components/QuickReleaseDialog.vue'
 import { useAuthStore } from '@/stores/auth'
+import { formatDateTime } from '@/lib/format'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -70,11 +73,13 @@ function duration(start: string | null, end: string | null) {
 interface LogLine {
   seq: number
   line: string
-  kind: 'info' | 'dim' | 'err'
+  kind: 'info' | 'dim' | 'err' | 'ok'
 }
 
 const logs = ref<LogLine[]>([])
 const streaming = ref(false)
+// 终态只追加一次结论行，避免 SSE 重连/状态刷新重复打印。
+const finalLogged = ref(false)
 const lastEventId = ref(0)
 const logBox = ref<HTMLElement | null>(null)
 
@@ -83,7 +88,13 @@ let reconnectTimer: number | null = null
 let manualStop = false
 
 function pushLog(seq: number, line: string) {
-  const kind = /^(ERROR|fatal|failed)/i.test(line) ? 'err' : line.startsWith('==>') ? 'info' : 'dim'
+  const kind = line.startsWith('SUCCESS')
+    ? 'ok'
+    : /^(ERROR|fatal|failed|FAILED)/i.test(line)
+      ? 'err'
+      : line.startsWith('==>')
+        ? 'info'
+        : 'dim'
   logs.value.push({ seq, line, kind })
   // 日志可能上千行，超出后裁掉老的，避免 DOM 越来越大。
   if (logs.value.length > 1200) logs.value.splice(0, logs.value.length - 1200)
@@ -113,10 +124,35 @@ function handleEvent(payload: Record<string, unknown>) {
     return
   }
 
-  if (type === 'release.updated' || type === 'release.finished') {
+  if (type === 'release.finished') {
+    appendFinal(String(payload.status ?? release.value?.status ?? ''), String(payload.failureReason ?? ''))
+    void refetch()
+    void queryClient.invalidateQueries({ queryKey: ['releases'] })
+    return
+  }
+
+  if (type === 'release.updated') {
     void refetch()
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
   }
+}
+
+/** 在日志末尾追加终态结论：SUCCESS / 发布成功，或失败、取消。 */
+function appendFinal(status: string, reason = '') {
+  if (finalLogged.value) return
+  if (status === 'success') {
+    finalLogged.value = true
+    pushLog(Date.now(), `SUCCESS  ${t('releaseDetail.releaseSuccess')}`)
+  } else if (status === 'failed') {
+    finalLogged.value = true
+    pushLog(Date.now(), `FAILED  ${t('releaseDetail.releaseFailed')}${reason ? '：' + reason : ''}`)
+  } else if (status === 'cancelled') {
+    finalLogged.value = true
+    pushLog(Date.now(), `CANCELLED  ${t('releaseDetail.releaseCancelled')}`)
+  } else {
+    return
+  }
+  void scrollToEnd()
 }
 
 async function startStream() {
@@ -148,6 +184,13 @@ async function startStream() {
     }
   } finally {
     streaming.value = false
+    // 流结束后再补终态结论，保证它一定排在所有历史日志之后。
+    if (!manualStop) {
+      const status = release.value?.status
+      if (status === 'success' || status === 'failed' || status === 'cancelled') {
+        appendFinal(status, release.value?.failureReason ?? '')
+      }
+    }
   }
 }
 
@@ -179,6 +222,7 @@ onBeforeUnmount(() => {
 watch(releaseId, () => {
   stopStream()
   logs.value = []
+  finalLogged.value = false
   lastEventId.value = 0
   void startStream()
 })
@@ -189,6 +233,10 @@ watch(
     // 从「待审批」被批准后，流水线才会开始产生事件。
     if ((status === 'approved' || status === 'deploying') && !streaming.value) {
       void startStream()
+    }
+    // 页面刷新且不在流式接收时，补一行终态结论；流还在回放就等 finally。
+    if ((status === 'success' || status === 'failed' || status === 'cancelled') && !streaming.value) {
+      void nextTick().then(() => appendFinal(status, release.value?.failureReason ?? ''))
     }
   },
 )
@@ -214,7 +262,7 @@ async function approve() {
     void refetch()
     void startStream()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.approveFailed'))
+    toastError(e, t('releaseDetail.approveFailed'))
   }
 }
 
@@ -233,7 +281,7 @@ async function reject() {
     ElMessage.success(t('releaseDetail.rejectSuccess'))
     void refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.rejectFailed'))
+    toastError(e, t('releaseDetail.rejectFailed'))
   }
 }
 
@@ -246,16 +294,36 @@ async function retry() {
     void refetch()
     void startStream()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.retryFailed'))
+    toastError(e, t('releaseDetail.retryFailed'))
   }
 }
 
-/** 立即发布：以当前这条终态发布单为模板，改完参数直接执行。 */
+/** 立即发布：K8s 目标走快速发布（只选分支/命名空间），虚拟机仍用完整表单。 */
 const quickVisible = ref(false)
+const quickK8sVisible = ref(false)
+const quickK8sService = ref<Service | null>(null)
+const quickK8sEnv = ref('')
+const quickK8sBranch = ref('')
+const quickK8sClusterId = ref('')
+const quickK8sNamespace = ref('')
 
-function quickDeploy() {
+async function quickDeploy() {
   if (!release.value) return
-  quickVisible.value = true
+  if (release.value.targetType !== 'k8s') {
+    quickVisible.value = true
+    return
+  }
+  try {
+    const res = await request<{ service: Service }>(`/api/services/${release.value.serviceId}`)
+    quickK8sService.value = res.service
+    quickK8sEnv.value = release.value.env
+    quickK8sBranch.value = release.value.branch
+    quickK8sClusterId.value = release.value.target?.clusterId ?? ''
+    quickK8sNamespace.value = release.value.target?.namespace ?? ''
+    quickK8sVisible.value = true
+  } catch (e) {
+    toastError(e, t('releaseDetail.rollbackFailed'))
+  }
 }
 
 function onQuickDeployed(created: Release) {
@@ -279,7 +347,7 @@ async function cancel() {
     ElMessage.success(t('releaseDetail.cancelRequested'))
     void refetch()
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.cancelFailed'))
+    toastError(e, t('releaseDetail.cancelFailed'))
   }
 }
 
@@ -301,7 +369,7 @@ async function removeRelease() {
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
     void router.push('/releases')
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.deleteFailed'))
+    toastError(e, t('releaseDetail.deleteFailed'))
   }
 }
 
@@ -336,7 +404,7 @@ async function rollback() {
     rollbackVersions.value = versions
     if (versions.length) rollbackToVersion.value = versions[0].version
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.loadVersionsFailed'))
+    toastError(e, t('releaseDetail.loadVersionsFailed'))
     rollbackVisible.value = false
   } finally {
     rollbackLoading.value = false
@@ -357,7 +425,7 @@ async function confirmRollback() {
     void queryClient.invalidateQueries({ queryKey: ['releases'] })
     void queryClient.invalidateQueries({ queryKey: ['release', releaseId.value] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('releaseDetail.rollbackFailed'))
+    toastError(e, t('releaseDetail.rollbackFailed'))
   } finally {
     rollbackSubmitting.value = false
   }
@@ -366,7 +434,7 @@ async function confirmRollback() {
 function fmt(value: string | null) {
   if (!value) return '—'
   const d = new Date(value)
-  return d.toLocaleString('zh-CN', { hour12: false })
+  return formatDateTime(d)
 }
 </script>
 
@@ -539,6 +607,16 @@ function fmt(value: string | null) {
     <PublishDialog
       v-model="quickVisible"
       :release-id="release?.id"
+      @deployed="onQuickDeployed"
+    />
+
+    <QuickReleaseDialog
+      v-model="quickK8sVisible"
+      :service="quickK8sService"
+      :initial-env="quickK8sEnv"
+      :initial-branch="quickK8sBranch"
+      :initial-cluster-id="quickK8sClusterId"
+      :initial-namespace="quickK8sNamespace"
       @deployed="onQuickDeployed"
     />
 

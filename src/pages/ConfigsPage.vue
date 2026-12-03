@@ -6,6 +6,8 @@ import { useI18n } from 'vue-i18n'
 import { openStream, request } from '@/lib/api'
 import type { ConfigDetail, ConfigItem, Service } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
+import { formatDateTime } from '@/lib/format'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -49,7 +51,7 @@ async function openEditor(item: ConfigItem) {
     detail.value = result.config
     content.value = result.config.content
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('configs.readFailed'))
+    toastError(e, t('configs.readFailed'))
   } finally {
     loadingDetail.value = false
   }
@@ -67,7 +69,7 @@ async function save() {
     ElMessage.success(t('configs.saved', { n: result.config.version }))
     void queryClient.invalidateQueries({ queryKey: ['configs'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('configs.saveFailed'))
+    toastError(e, t('configs.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -77,11 +79,11 @@ async function save() {
 
 const createVisible = ref(false)
 const creating = ref(false)
-const form = reactive({ serviceId: '', env: 'prod', name: '', format: 'yaml', content: '' })
+const form = reactive({ serviceId: '', env: '', name: '', format: 'yaml', content: '' })
 
 function openCreate() {
   form.serviceId = services.value?.items[0]?.id ?? ''
-  form.env = 'prod'
+  form.env = availableEnvs.value[0] ?? ''
   form.name = ''
   form.format = 'yaml'
   form.content = ''
@@ -89,7 +91,15 @@ function openCreate() {
 }
 
 const selectedService = computed(() => services.value?.items.find((s) => s.id === form.serviceId) ?? null)
-const availableEnvs = computed(() => selectedService.value?.targets.map((t) => t.env) ?? ['prod', 'staging', 'test'])
+const envOptions = computed(() => {
+  const set = new Set<string>()
+  for (const svc of services.value?.items ?? []) for (const t of svc.targets ?? []) if (t.env) set.add(t.env)
+  return [...set].sort()
+})
+const availableEnvs = computed(() => {
+  const own = selectedService.value?.targets.map((t) => t.env).filter(Boolean) ?? []
+  return own.length ? [...new Set(own)] : envOptions.value
+})
 
 async function create() {
   if (!form.name.trim()) {
@@ -103,7 +113,7 @@ async function create() {
     createVisible.value = false
     void queryClient.invalidateQueries({ queryKey: ['configs'] })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('configs.createFailed'))
+    toastError(e, t('configs.createFailed'))
   } finally {
     creating.value = false
   }
@@ -149,7 +159,7 @@ async function deploy(item: ConfigItem) {
 
 function fmt(value: string | null) {
   if (!value) return '—'
-  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+  return formatDateTime(value)
 }
 
 function statusType(status?: string) {
@@ -184,9 +194,7 @@ function statusText(status?: string) {
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
         <el-select v-model="envFilter" :placeholder="t('configs.allEnv')" clearable style="width: 120px">
-          <el-option label="prod" value="prod" />
-          <el-option label="staging" value="staging" />
-          <el-option label="test" value="test" />
+          <el-option v-for="e in envOptions" :key="e" :label="e" :value="e" />
         </el-select>
         <el-button :loading="isFetching" @click="refetch()">
           <el-icon><Refresh /></el-icon>
@@ -315,7 +323,7 @@ function statusText(status?: string) {
 
         <div class="form-grid">
           <el-form-item :label="t('configs.env')">
-            <el-select v-model="form.env" style="width: 100%">
+            <el-select v-model="form.env" filterable allow-create default-first-option style="width: 100%">
               <el-option v-for="env in availableEnvs" :key="env" :label="env" :value="env" />
             </el-select>
           </el-form-item>

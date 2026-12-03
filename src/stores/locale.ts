@@ -18,7 +18,7 @@ export const useLocaleStore = defineStore('locale', () => {
   function loadInitial(): Locale {
     try {
       const saved = localStorage.getItem(STORAGE_KEY)
-      if (saved === 'zh' || saved === 'en') return saved
+      if (saved === 'zh' || saved === 'zh-TW' || saved === 'en') return saved
     } catch {
       // localStorage 不可用（隐私模式等），退回中文。
     }
@@ -36,7 +36,8 @@ export const useLocaleStore = defineStore('locale', () => {
 
   /** 从后端 settings 的 language 字段（「中文」/「English」）同步语言。 */
   function applyFromSetting(value: string) {
-    const mapped: Locale = value === 'English' ? 'en' : 'zh'
+    const mapped: Locale =
+      value === 'English' ? 'en' : (value === '繁體中文' || value === '繁体中文' ? 'zh-TW' : 'zh')
     setLocale(mapped)
   }
 

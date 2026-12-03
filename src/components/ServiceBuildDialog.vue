@@ -17,6 +17,7 @@ import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
 import type { Service } from '@/lib/types'
+import { toastError } from '@/lib/toast'
 
 const { t } = useI18n()
 
@@ -79,7 +80,7 @@ async function save() {
     emit('saved', service)
     visible.value = false
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : t('serviceBuild.saveFailed'))
+    toastError(err, t('serviceBuild.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -97,7 +98,7 @@ async function clearCredential() {
     form.gitCredential = ''
     emit('saved', service)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : t('serviceBuild.clearFailed'))
+    toastError(err, t('serviceBuild.clearFailed'))
   } finally {
     saving.value = false
   }
