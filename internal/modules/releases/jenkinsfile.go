@@ -56,7 +56,7 @@ func Script(in ScriptInput) string {
 	serviceKey := firstNonEmpty(strings.TrimSpace(in.ServiceKey), "service")
 	serviceName := firstNonEmpty(strings.TrimSpace(in.ServiceName), serviceKey)
 	version := firstNonEmpty(strings.TrimSpace(in.Version), "v0.0.0")
-	env := firstNonEmpty(strings.TrimSpace(in.Env), "prod")
+	env := firstNonEmpty(strings.TrimSpace(in.Env), "prd")
 	branch := firstNonEmpty(strings.TrimSpace(in.Branch), "master")
 	image := strings.TrimSpace(in.Image)
 	if image == "" {

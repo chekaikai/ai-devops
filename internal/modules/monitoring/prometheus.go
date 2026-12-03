@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -120,6 +121,29 @@ func (p *PromClient) Query(ctx context.Context, expr string) ([]Series, error) {
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// LabelValues 读取某个标签的全部取值，例如 host=mac-1/mac-2，
+// 供自定义监控的主机下拉框使用。
+func (p *PromClient) LabelValues(ctx context.Context, label string) ([]string, error) {
+	resp, err := p.http.Get(ctx, "/api/v1/label/"+url.PathEscape(label)+"/values")
+	if err != nil {
+		return nil, err
+	}
+	if err := resp.EnsureOK("查询标签值"); err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Status string   `json:"status"`
+		Data   []string `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body, &payload); err != nil {
+		return nil, fmt.Errorf("解析标签值失败: %w", err)
+	}
+	if payload.Data == nil {
+		payload.Data = []string{}
+	}
+	return payload.Data, nil
 }
 
 // QueryRange 拉取一段时间窗口，step 默认 60s，最多 240 个点防止前端画图卡死。

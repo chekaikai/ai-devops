@@ -119,6 +119,8 @@ type AIOpsConfig struct {
 	LLMAPIKey  string
 	LLMModel   string
 	Timeout    time.Duration
+	// ScanInterval 是自动巡检间隔；0 表示关闭自动巡检。
+	ScanInterval time.Duration
 }
 
 // Config 是校验后的完整配置，其它包只读不改。

@@ -138,7 +138,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	if !row.SkipBuild && r.resolveJenkins != nil {
 		resolved, err := r.resolveJenkins(dbctx, row.ServiceID)
 		if err != nil {
-			r.fail(dbctx, releaseID, steps, fmt.Errorf("解析服务绑定的 Jenkins 失败：%w", err))
+			r.fail(dbctx, releaseID, steps, fmt.Errorf("解析构建配置失败：%w", err))
 			return err
 		}
 		if resolved != nil {
@@ -190,7 +190,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	r.log.Info("发布启动", "releaseId", releaseID, "target", target.Summary(), "mode", mode, "image", deployReq.Image)
 
 	for i := range steps {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || r.alreadyCancelled(dbctx, releaseID) {
 			r.cancelRemaining(dbctx, releaseID, steps[i:])
 			return ctx.Err()
 		}
@@ -201,6 +201,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			jenkinsJob:     row.JenkinsJob,
 			version:        row.Version,
 			env:            row.Env,
+			branch:         row.Branch,
 			ansibleGroup:   targetGroup,
 			healthCheckURL: service.HealthCheckURL,
 			mock:           mock,
@@ -211,11 +212,20 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			registryID:     row.RegistryID,
 			buildSpec:      buildSpec,
 		}); err != nil {
+			// 取消导致的失败不能记成 failed，否则会把 Cancel 已经落好的 cancelled 覆盖掉。
+			if ctx.Err() != nil || r.alreadyCancelled(dbctx, releaseID) {
+				r.cancelRemaining(dbctx, releaseID, steps[i:])
+				return err
+			}
 			r.fail(dbctx, releaseID, steps, err)
 			return err
 		}
 	}
 
+	if r.alreadyCancelled(dbctx, releaseID) {
+		// 构建/部署刚好在取消后完成：保持 cancelled，不改回 success。
+		return nil
+	}
 	r.finish(dbctx, releaseID, StatusSuccess, "")
 	r.log.Info("发布成功", "releaseId", releaseID, "service", service.Key, "version", row.Version, "env", row.Env)
 	return nil
@@ -273,6 +283,7 @@ type stepEnv struct {
 	jenkinsJob     string
 	version        string
 	env            string
+	branch         string
 	ansibleGroup   string
 	healthCheckURL string
 	mock           bool
@@ -356,6 +367,14 @@ func (r *Runner) runStep(ctx context.Context, dbctx context.Context, row Row, st
 
 // ── 五个步骤 ────────────────────────────────────────────────
 
+var ciBrandWord = regexp.MustCompile(`(?i)jenkins`)
+
+// sanitizeCILog 把 CI 控制台里带 Jenkins 的路径/脚本名替换成中性的 ci，
+// 避免发布日志出现具体 CI 产品的名字。
+func sanitizeCILog(line string) string {
+	return ciBrandWord.ReplaceAllString(line, "ci")
+}
+
 func (r *Runner) stepArtifact(ctx context.Context, env stepEnv, write func(string)) error {
 	write(fmt.Sprintf("校验版本号：%s", env.version))
 	if !versionPattern.MatchString(env.version) {
@@ -389,7 +408,7 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 		case ports.BuildMethodDocker:
 			write("CI 来源：平台内构建（本机 docker build，供虚拟机部署）")
 		default:
-			write("CI 来源：平台内构建（Kaniko 构建 Pod，不依赖外部 Jenkins）")
+			write("CI 来源：平台内构建（Kaniko 构建 Pod）")
 		}
 		write(fmt.Sprintf("构建镜像：%s", env.buildSpec.Destination))
 		if err := r.bundle.Build.Run(ctx, *env.buildSpec, write); err != nil {
@@ -400,12 +419,13 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 		return nil
 	}
 
-	if env.boundJenkins {
-		write("CI 来源：服务绑定的外部 Jenkins 集成（真实构建）")
-	} else {
-		write("CI 来源：平台内置适配器（未绑定外部 Jenkins）")
+	// 绑定外部 Jenkins 时，实时日志直接使用 Jenkins 原始控制台：
+	// 不再插入平台的「CI 来源 / 触发任务 / 已入队」包装行，
+	// 用户看到的就和 Jenkins 控制台一致（Started by user … / Finished: SUCCESS）。
+	if !env.boundJenkins {
+		write("CI 来源：平台内置适配器")
+		write(fmt.Sprintf("触发构建任务：%s", env.jenkinsJob))
 	}
-	write(fmt.Sprintf("触发 Jenkins 任务：%s", env.jenkinsJob))
 
 	ci := env.jenkins
 	if ci == nil {
@@ -414,6 +434,8 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 	ref, err := ci.TriggerBuild(ctx, env.jenkinsJob, map[string]string{
 		"VERSION": env.version,
 		"ENV":     env.env,
+		// 把平台发布单上的分支传给 Jenkins，任务里的 BRANCH 参数才能真正生效。
+		"BRANCH": env.branch,
 	})
 	if err != nil {
 		return err
@@ -423,7 +445,9 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 		buildNo := ref.BuildNo
 		_ = r.repo.Update(dbctx, releaseID, Patch{JenkinsBuildNo: &buildNo})
 	}
-	write(fmt.Sprintf("已入队（queue=%s），构建号 #%d", ref.QueueID, ref.BuildNo))
+	if !env.boundJenkins {
+		write(fmt.Sprintf("已入队（queue=%s），构建号 #%d", ref.QueueID, ref.BuildNo))
+	}
 
 	printed := 0
 	deadline := time.Now().Add(3 * time.Minute)
@@ -439,20 +463,24 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 		lines := strings.Split(status.Log, "\n")
 		for _, line := range lines[min(printed, len(lines)):] {
 			if strings.TrimSpace(line) != "" {
-				write(line)
+				// 对外日志统一去掉 Jenkins 字样（工作目录、临时脚本名等）。
+				write(sanitizeCILog(line))
 			}
 		}
 		printed = len(lines)
 
 		if !status.Building {
 			if status.Result != "SUCCESS" {
-				return fmt.Errorf("Jenkins 构建 #%d 结果为 %s", ref.BuildNo, status.Result)
+				return fmt.Errorf("构建 #%d 结果为 %s", ref.BuildNo, status.Result)
 			}
-			write("构建成功，制品已上传制品库")
+			// 原始控制台已经以 Finished: SUCCESS 结尾，这里不再追加平台文案。
+			if !env.boundJenkins {
+				write("构建成功，制品已上传制品库")
+			}
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("Jenkins 构建超时（180s）")
+			return fmt.Errorf("构建超时（180s）")
 		}
 		if err := sleepCtx(ctx, 800*time.Millisecond); err != nil {
 			return err
@@ -467,7 +495,7 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 // 根本不存在的镜像写进 K8s Deployment，现场表现为 ImagePullBackOff。
 // 预演与演示仓库只打印、不阻断，保证没有外部仓库时流水线仍可完整走查。
 func (r *Runner) stepReuse(ctx context.Context, env stepEnv, write func(string)) error {
-	write("代码仓库已是最新：跳过 Jenkins 构建，直接复用镜像仓库中的制品")
+	write("代码仓库已是最新：跳过构建，直接复用镜像仓库中的制品")
 	write(fmt.Sprintf("目标镜像：%s", env.deployReq.Image))
 	if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
 		return err
@@ -501,6 +529,16 @@ func (r *Runner) stepReuse(ctx context.Context, env stepEnv, write func(string))
 }
 
 // ── 收尾 ────────────────────────────────────────────────────
+
+// alreadyCancelled 在收尾前确认发布单是否已被取消：
+// 取消是用户显式意图，任何执行器都不该把它覆盖成 success / failed。
+func (r *Runner) alreadyCancelled(ctx context.Context, releaseID string) bool {
+	row, err := r.repo.FindByID(ctx, releaseID)
+	if err != nil || row == nil {
+		return false
+	}
+	return row.Status == StatusCancelled
+}
 
 func (r *Runner) fail(ctx context.Context, releaseID string, steps []StepRow, cause error) {
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")

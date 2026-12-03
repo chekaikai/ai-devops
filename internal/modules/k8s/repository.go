@@ -17,6 +17,7 @@ import (
 type ClusterRow struct {
 	ID               string
 	Name             string
+	Description      string
 	APIServer        string
 	AuthType         string
 	Token            string
@@ -36,7 +37,7 @@ type Repository struct{ db *store.DB }
 
 func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 
-const columns = `id, name, api_server, auth_type, token, kubeconfig, ca_cert, skip_tls_verify,
+const columns = `id, name, description, api_server, auth_type, token, kubeconfig, ca_cert, skip_tls_verify,
 	default_namespace, enabled, last_status, last_checked_at, last_error, created_at, updated_at`
 
 func (r *Repository) List(ctx context.Context) ([]ClusterRow, error) {
@@ -70,19 +71,19 @@ func (r *Repository) FindByID(ctx context.Context, id string) (*ClusterRow, erro
 func (r *Repository) Insert(ctx context.Context, row ClusterRow) error {
 	now := clock.Now()
 	const q = `INSERT INTO k8s_clusters
-		(id, name, api_server, auth_type, token, kubeconfig, ca_cert, skip_tls_verify,
+		(id, name, description, api_server, auth_type, token, kubeconfig, ca_cert, skip_tls_verify,
 		 default_namespace, enabled, last_status, last_checked_at, last_error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', ?, ?)`
-	_, err := r.db.ExecContext(ctx, q, row.ID, row.Name, row.APIServer, row.AuthType,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', ?, ?)`
+	_, err := r.db.ExecContext(ctx, q, row.ID, row.Name, row.Description, row.APIServer, row.AuthType,
 		row.Token, row.Kubeconfig, row.CACert, boolInt(row.SkipTLSVerify),
 		row.DefaultNamespace, boolInt(row.Enabled), now, now)
 	return err
 }
 
 func (r *Repository) Update(ctx context.Context, row ClusterRow) error {
-	const q = `UPDATE k8s_clusters SET name=?, api_server=?, auth_type=?, token=?, kubeconfig=?,
+	const q = `UPDATE k8s_clusters SET name=?, description=?, api_server=?, auth_type=?, token=?, kubeconfig=?,
 		ca_cert=?, skip_tls_verify=?, default_namespace=?, enabled=?, updated_at=? WHERE id=?`
-	res, err := r.db.ExecContext(ctx, q, row.Name, row.APIServer, row.AuthType, row.Token,
+	res, err := r.db.ExecContext(ctx, q, row.Name, row.Description, row.APIServer, row.AuthType, row.Token,
 		row.Kubeconfig, row.CACert, boolInt(row.SkipTLSVerify), row.DefaultNamespace,
 		boolInt(row.Enabled), clock.Now(), row.ID)
 	if err != nil {
@@ -113,7 +114,7 @@ func scan(s interface{ Scan(...any) error }) (ClusterRow, error) {
 		enabled       int
 		lastCheckedAt sql.NullString
 	)
-	err := s.Scan(&row.ID, &row.Name, &row.APIServer, &row.AuthType, &row.Token,
+	err := s.Scan(&row.ID, &row.Name, &row.Description, &row.APIServer, &row.AuthType, &row.Token,
 		&row.Kubeconfig, &row.CACert, &skipTLS, &row.DefaultNamespace, &enabled,
 		&row.LastStatus, &lastCheckedAt, &row.LastError, &row.CreatedAt, &row.UpdatedAt)
 	if err != nil {

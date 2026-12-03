@@ -69,6 +69,9 @@ func run() error {
 		Addr:              fmt.Sprintf(":%d", cfg.Port),
 		Handler:           application.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// 读完整个请求（含 body）的上限，避免慢速连接长期占用 goroutine。
+		// SSE 只写不读，请求 body 在开始推流前已读完，不受此限制。
+		ReadTimeout: 30 * time.Second,
 		// 不设 WriteTimeout：SSE 与 WebSocket 是长连接，
 		// 由各 handler 自己用 context 控制生命周期。
 		IdleTimeout: 120 * time.Second,

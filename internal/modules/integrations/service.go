@@ -63,10 +63,10 @@ type UpdateInput struct {
 }
 
 type Service struct {
-	repo  *Repository
-	audit *audit.Repository
+	repo   *Repository
+	audit  *audit.Repository
 	cipher *cryptox.Cipher
-	log   *slog.Logger
+	log    *slog.Logger
 }
 
 func NewService(repo *Repository, cipher *cryptox.Cipher, auditRepo *audit.Repository, log *slog.Logger) *Service {
@@ -74,8 +74,8 @@ func NewService(repo *Repository, cipher *cryptox.Cipher, auditRepo *audit.Repos
 }
 
 func (s *Service) List(ctx context.Context, kind string) ([]View, error) {
-	if kind != "" && kind != KindJenkins && kind != KindGitLab {
-		return nil, apperr.Validation("kind 只能是 jenkins 或 gitlab", nil)
+	if kind != "" && kind != KindJenkins && kind != KindGitLab && kind != KindGitee {
+		return nil, apperr.Validation("kind 只能是 jenkins、gitlab 或 gitee", nil)
 	}
 	rows, err := s.repo.List(ctx, kind)
 	if err != nil {
@@ -100,8 +100,8 @@ func (s *Service) Detail(ctx context.Context, id string) (View, error) {
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput, actor identity.User) (View, error) {
-	if in.Kind != KindJenkins && in.Kind != KindGitLab {
-		return View{}, apperr.Validation("集成类型只能是 jenkins 或 gitlab", nil)
+	if in.Kind != KindJenkins && in.Kind != KindGitLab && in.Kind != KindGitee {
+		return View{}, apperr.Validation("集成类型只能是 jenkins、gitlab 或 gitee", nil)
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		return View{}, apperr.Validation("集成名称不能为空", nil)
@@ -111,8 +111,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor identity.Use
 	}
 	if strings.TrimSpace(in.Secret) == "" {
 		field := "API Token"
-		if in.Kind == KindGitLab {
+		switch in.Kind {
+		case KindGitLab:
 			field = "Personal Access Token"
+		case KindGitee:
+			field = "Gitee Access Token"
 		}
 		return View{}, apperr.Validation(field+" 不能为空", nil)
 	}
@@ -246,6 +249,8 @@ func (s *Service) Test(ctx context.Context, id string) (TestResult, error) {
 	}
 
 	_ = s.repo.MarkProbe(ctx, id, "ok", "")
+	// 把 token 对应的账号名回填到列表，运维不用再猜「这个 token 是谁的」。
+	_ = s.repo.SetUsernameIfEmpty(ctx, id, result.Identity)
 	result.OK = true
 	return result, nil
 }
@@ -266,8 +271,8 @@ func (s *Service) probe(ctx context.Context, row Row) (TestResult, error) {
 			Identity: row.Username,
 			Version:  info.Version,
 		}, nil
-	case KindGitLab:
-		client, err := s.gitlabClient(row)
+	case KindGitLab, KindGitee:
+		client, err := s.repoClient(row)
 		if err != nil {
 			return TestResult{}, err
 		}
@@ -275,8 +280,12 @@ func (s *Service) probe(ctx context.Context, row Row) (TestResult, error) {
 		if err != nil {
 			return TestResult{}, err
 		}
+		label := "GitLab"
+		if row.Kind == KindGitee {
+			label = "Gitee"
+		}
 		return TestResult{
-			Message:  fmt.Sprintf("GitLab 连接正常，当前账号 %s（%s）", user.Username, user.Name),
+			Message:  fmt.Sprintf("%s 连接正常，当前账号 %s（%s）", label, user.Username, user.Name),
 			Identity: user.Username,
 		}, nil
 	}
@@ -301,11 +310,11 @@ func (s *Service) JenkinsJobs(ctx context.Context, id string) ([]JenkinsJob, err
 }
 
 func (s *Service) GitLabProjects(ctx context.Context, id, search string) ([]GitLabProject, error) {
-	row, err := s.requireKind(ctx, id, KindGitLab)
+	row, err := s.requireRepo(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	client, err := s.gitlabClient(*row)
+	client, err := s.repoClient(*row)
 	if err != nil {
 		return nil, err
 	}
@@ -317,11 +326,11 @@ func (s *Service) GitLabProjects(ctx context.Context, id, search string) ([]GitL
 }
 
 func (s *Service) GitLabBranches(ctx context.Context, id, project string) ([]GitLabBranch, error) {
-	row, err := s.requireKind(ctx, id, KindGitLab)
+	row, err := s.requireRepo(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	client, err := s.gitlabClient(*row)
+	client, err := s.repoClient(*row)
 	if err != nil {
 		return nil, err
 	}
@@ -333,11 +342,11 @@ func (s *Service) GitLabBranches(ctx context.Context, id, project string) ([]Git
 }
 
 func (s *Service) GitLabCommits(ctx context.Context, id, project, branch string) ([]GitLabCommit, error) {
-	row, err := s.requireKind(ctx, id, KindGitLab)
+	row, err := s.requireRepo(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	client, err := s.gitlabClient(*row)
+	client, err := s.repoClient(*row)
 	if err != nil {
 		return nil, err
 	}
@@ -431,6 +440,54 @@ func (s *Service) jenkinsClient(row Row) (*Jenkins, error) {
 	client, err := NewJenkins(row.BaseURL, row.Username, token, row.VerifySSL)
 	if err != nil {
 		return nil, apperr.Validation("Jenkins 地址不合法: "+err.Error(), nil)
+	}
+	return client, nil
+}
+
+// repoHost 是 GitLab / Gitee 的共同能力，发布模块只依赖这组只读查询。
+type repoHost interface {
+	Ping(ctx context.Context) (GitLabUser, error)
+	Projects(ctx context.Context, search string, limit int) ([]GitLabProject, error)
+	Branches(ctx context.Context, project string, limit int) ([]GitLabBranch, error)
+	Commits(ctx context.Context, project, branch string, limit int) ([]GitLabCommit, error)
+}
+
+// requireRepo 取出「代码仓库类」集成（GitLab 或 Gitee）并检查启用状态。
+func (s *Service) requireRepo(ctx context.Context, id string) (*Row, error) {
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, apperr.NotFound("集成")
+	}
+	if row.Kind != KindGitLab && row.Kind != KindGitee {
+		return nil, apperr.Validation(fmt.Sprintf("集成 %q 不是代码仓库类型", row.Name), nil)
+	}
+	if !row.Enabled {
+		return nil, apperr.StateInvalid(fmt.Sprintf("集成 %q 已停用", row.Name))
+	}
+	return row, nil
+}
+
+func (s *Service) repoClient(row Row) (repoHost, error) {
+	switch row.Kind {
+	case KindGitLab:
+		return s.gitlabClient(row)
+	case KindGitee:
+		return s.giteeClient(row)
+	}
+	return nil, apperr.Validation("不支持的代码仓库类型："+row.Kind, nil)
+}
+
+func (s *Service) giteeClient(row Row) (*Gitee, error) {
+	token, err := s.cipher.Decrypt(row.Secret)
+	if err != nil {
+		return nil, apperr.Internal("解密 Gitee Token 失败，请重新录入", err)
+	}
+	client, err := NewGitee(row.BaseURL, token, row.VerifySSL)
+	if err != nil {
+		return nil, apperr.Validation("Gitee 地址不合法: "+err.Error(), nil)
 	}
 	return client, nil
 }

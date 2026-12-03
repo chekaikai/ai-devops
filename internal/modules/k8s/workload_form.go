@@ -147,7 +147,7 @@ func workloadPodSpec(obj map[string]any, kindKey string) (map[string]any, error)
 	case "pods":
 		spec, ok := obj["spec"].(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("Pod 缺少 spec 字段")
+			return nil, fmt.Errorf("pod 缺少 spec 字段")
 		}
 		return spec, nil
 	case "cronjobs":

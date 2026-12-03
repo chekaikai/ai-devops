@@ -2,6 +2,7 @@ package aiops
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -90,7 +91,11 @@ func (h *Handler) lastRun(w http.ResponseWriter, r *http.Request) error {
 
 func (h *Handler) run(w http.ResponseWriter, r *http.Request) error {
 	useLLM := r.URL.Query().Get("llm") != "false"
-	result, err := h.svc.Run(r.Context(), useLLM)
+	var categories []string
+	if raw := r.URL.Query().Get("categories"); raw != "" {
+		categories = strings.Split(raw, ",")
+	}
+	result, err := h.svc.Run(r.Context(), useLLM, categories)
 	if err != nil {
 		return err
 	}
@@ -174,10 +179,7 @@ func (h *Handler) createModel(w http.ResponseWriter, r *http.Request) error {
 	if err := httpapi.DecodeJSON(r, &req); err != nil {
 		return err
 	}
-	item, err := h.agents.CreateModel(r.Context(), modelInput{
-		Name: req.Name, BaseURL: req.BaseURL, APIKey: req.APIKey, Model: req.Model,
-		TimeoutMS: req.TimeoutMS, IsDefault: req.IsDefault, Enabled: req.Enabled,
-	})
+	item, err := h.agents.CreateModel(r.Context(), modelInput(req))
 	if err != nil {
 		return err
 	}
@@ -190,10 +192,7 @@ func (h *Handler) updateModel(w http.ResponseWriter, r *http.Request) error {
 	if err := httpapi.DecodeJSON(r, &req); err != nil {
 		return err
 	}
-	item, err := h.agents.UpdateModel(r.Context(), chi.URLParam(r, "modelID"), modelInput{
-		Name: req.Name, BaseURL: req.BaseURL, APIKey: req.APIKey, Model: req.Model,
-		TimeoutMS: req.TimeoutMS, IsDefault: req.IsDefault, Enabled: req.Enabled,
-	})
+	item, err := h.agents.UpdateModel(r.Context(), chi.URLParam(r, "modelID"), modelInput(req))
 	if err != nil {
 		return err
 	}
@@ -232,10 +231,7 @@ func (h *Handler) createAgent(w http.ResponseWriter, r *http.Request) error {
 	if err := httpapi.DecodeJSON(r, &req); err != nil {
 		return err
 	}
-	item, err := h.agents.CreateAgent(r.Context(), agentInput{
-		Name: req.Name, Transport: req.Transport, URL: req.URL, Token: req.Token,
-		Description: req.Description, Enabled: req.Enabled,
-	})
+	item, err := h.agents.CreateAgent(r.Context(), agentInput(req))
 	if err != nil {
 		return err
 	}
@@ -248,10 +244,7 @@ func (h *Handler) updateAgent(w http.ResponseWriter, r *http.Request) error {
 	if err := httpapi.DecodeJSON(r, &req); err != nil {
 		return err
 	}
-	item, err := h.agents.UpdateAgent(r.Context(), chi.URLParam(r, "agentID"), agentInput{
-		Name: req.Name, Transport: req.Transport, URL: req.URL, Token: req.Token,
-		Description: req.Description, Enabled: req.Enabled,
-	})
+	item, err := h.agents.UpdateAgent(r.Context(), chi.URLParam(r, "agentID"), agentInput(req))
 	if err != nil {
 		return err
 	}

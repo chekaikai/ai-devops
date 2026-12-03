@@ -59,7 +59,7 @@ func parseChallenge(header string) (challenge, error) {
 		return out, nil
 	case "bearer":
 		if out.Realm == "" {
-			return challenge{}, fmt.Errorf("Bearer 鉴权响应缺少 realm，无法换取 token")
+			return challenge{}, fmt.Errorf("bearer 鉴权响应缺少 realm，无法换取 token")
 		}
 		return out, nil
 	default:
@@ -279,7 +279,7 @@ func (c *Client) Images(ctx context.Context) ([]ImageItem, error) {
 		if v2err == nil {
 			return v2items, nil
 		}
-		return nil, fmt.Errorf("Harbor 项目 API 读取失败（%v）；Registry V2 回落也失败（%v）", err, v2err)
+		return nil, fmt.Errorf("读取 Harbor 项目 API 失败（%v）；Registry V2 回落也失败（%v）", err, v2err)
 	}
 	return c.v2Images(ctx)
 }

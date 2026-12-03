@@ -22,9 +22,9 @@ import (
 // 必须在启动阶段就失败，而不是等第一次发布时才发现——那时用户已经在等结果了。
 func NewBundle(cfg config.Config, log *slog.Logger) (ports.Bundle, error) {
 	bundle := ports.Bundle{
-		Mode:     cfg.Adapters.Mode,
-		Metrics:  NewMetricsSource(cfg, log),
-		Jenkins:  jenkins.NewMock(),
+		Mode:       cfg.Adapters.Mode,
+		Metrics:    NewMetricsSource(cfg, log),
+		Jenkins:    jenkins.NewMock(),
 		Automation: ansible.NewMock(),
 	}
 

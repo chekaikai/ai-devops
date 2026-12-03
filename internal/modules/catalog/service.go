@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -221,7 +222,11 @@ type TargetInput struct {
 	Replicas     int    `json:"replicas"`
 }
 
-var serviceEnvs = map[string]bool{"prod": true, "staging": true, "test": true}
+var envPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func validEnv(env string) bool {
+	return envPattern.MatchString(strings.ToLower(strings.TrimSpace(env)))
+}
 
 // SetTargets 覆盖服务的环境目标。空列表表示清空。
 func (s *Service) SetTargets(ctx context.Context, id string, in []TargetInput) (ServiceView, error) {
@@ -232,7 +237,7 @@ func (s *Service) SetTargets(ctx context.Context, id string, in []TargetInput) (
 	rows := make([]TargetRow, 0, len(in))
 	for _, t := range in {
 		env := strings.TrimSpace(t.Env)
-		if !serviceEnvs[env] {
+		if !validEnv(env) {
 			return ServiceView{}, apperr.Validation("环境只能是 prod / staging / test", nil)
 		}
 		if seen[env] {

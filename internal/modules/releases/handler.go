@@ -2,6 +2,7 @@ package releases
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -14,7 +15,11 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/approvals"
 )
 
-var validEnvs = map[string]bool{"prod": true, "staging": true, "test": true}
+var envPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func validEnv(env string) bool {
+	return envPattern.MatchString(strings.ToLower(strings.TrimSpace(env)))
+}
 
 // maxPipelineLen 限制存档的 Jenkinsfile 长度，防止把超大文本塞进发布单。
 const maxPipelineLen = 64 * 1024
@@ -164,7 +169,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	if strings.TrimSpace(req.ServiceID) == "" {
 		problems = append(problems, "请选择服务")
 	}
-	if !validEnvs[req.Env] {
+	if !validEnv(req.Env) {
 		problems = append(problems, "环境只能是 prod / staging / test")
 	}
 	// 版本号可以留空：源码构建发布由平台按提交时间自动生成镜像 tag，
@@ -250,7 +255,7 @@ func (h *Handler) pipelineScript(w http.ResponseWriter, r *http.Request) error {
 	if serviceID == "" && serviceKey == "" {
 		return apperr.Validation("serviceId 不能为空", nil)
 	}
-	if !validEnvs[env] {
+	if !validEnv(env) {
 		return apperr.Validation("环境只能是 prod / staging / test", nil)
 	}
 	version := strings.TrimSpace(q.Get("version"))
@@ -290,7 +295,7 @@ func (h *Handler) latest(w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()
 	serviceID := strings.TrimSpace(q.Get("serviceId"))
 	env := strings.TrimSpace(q.Get("env"))
-	if serviceID == "" || !validEnvs[env] {
+	if serviceID == "" || !validEnv(env) {
 		return apperr.Validation("serviceId 与合法 env（prod / staging / test）为必填", nil)
 	}
 	view, err := h.svc.Latest(r.Context(), serviceID, env)
@@ -355,7 +360,7 @@ func (h *Handler) redeployByService(w http.ResponseWriter, r *http.Request) erro
 	}
 	serviceID := strings.TrimSpace(req.ServiceID)
 	env := strings.TrimSpace(req.Env)
-	if serviceID == "" || !validEnvs[env] {
+	if serviceID == "" || !validEnv(env) {
 		return apperr.Validation("serviceId 与合法 env（prod / staging / test）为必填", nil)
 	}
 	actor, _ := httpapi.UserFrom(r.Context())

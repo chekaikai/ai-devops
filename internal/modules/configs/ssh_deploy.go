@@ -24,7 +24,6 @@ type SSHPush struct {
 	targetDir string
 	reloadCmd string
 	timeout   time.Duration
-	log       func(string) // 预留：逐行回传日志（与 SSE 对齐），暂未接入
 }
 
 // NewSSHPush 构造 SSH 直连下发器。

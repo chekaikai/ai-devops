@@ -19,6 +19,7 @@ import (
 type ClusterView struct {
 	ID               string  `json:"id"`
 	Name             string  `json:"name"`
+	Description      string  `json:"description"`
 	APIServer        string  `json:"apiServer"`
 	AuthType         string  `json:"authType"`
 	HasCredential    bool    `json:"hasCredential"`
@@ -41,6 +42,7 @@ type TestResult struct {
 
 type ClusterInput struct {
 	Name             string
+	Description      string
 	APIServer        string
 	AuthType         string
 	Token            string
@@ -67,6 +69,12 @@ type Service struct {
 	// 每次都去列一遍 CRD 会让页面明显变慢。
 	kindCacheMu sync.Mutex
 	kindCache   map[string]kindCacheEntry
+
+	// 按集群复用 Client：Client 内部持有 http.Transport 连接池，
+	// 每次请求新建会让 TLS 握手与连接复用全部失效。
+	// 缓存项带指纹，集群配置变更后自动重建。
+	clientMu    sync.Mutex
+	clientCache map[string]k8sClientEntry
 }
 
 func NewService(repo *Repository, cipher *cryptox.Cipher, auditRepo *audit.Repository, log *slog.Logger) *Service {
@@ -75,6 +83,31 @@ func NewService(repo *Repository, cipher *cryptox.Cipher, auditRepo *audit.Repos
 		execTickets: newExecTicketStore(),
 		execActive:  make(map[string]int),
 		kindCache:   make(map[string]kindCacheEntry),
+		clientCache: make(map[string]k8sClientEntry),
+	}
+}
+
+// k8sClientFingerprint 只包含决定连接方式的字段，配置未变时直接复用连接池。
+type k8sClientFingerprint struct {
+	apiServer        string
+	authType         string
+	token            string
+	kubeconfig       string
+	caCert           string
+	skipTLS          bool
+	defaultNamespace string
+}
+
+type k8sClientEntry struct {
+	fingerprint k8sClientFingerprint
+	client      *Client
+}
+
+func fingerprintOf(row ClusterRow) k8sClientFingerprint {
+	return k8sClientFingerprint{
+		apiServer: row.APIServer, authType: row.AuthType,
+		token: row.Token, kubeconfig: row.Kubeconfig, caCert: row.CACert,
+		skipTLS: row.SkipTLSVerify, defaultNamespace: row.DefaultNamespace,
 	}
 }
 
@@ -119,7 +152,8 @@ func (s *Service) Create(ctx context.Context, in ClusterInput, actor identity.Us
 		return ClusterView{}, apperr.Internal("加密 kubeconfig 失败", err)
 	}
 	row := ClusterRow{
-		ID: uuid.NewString(), Name: in.Name, APIServer: in.APIServer, AuthType: in.AuthType,
+		ID: uuid.NewString(), Name: in.Name, Description: strings.TrimSpace(in.Description),
+		APIServer: in.APIServer, AuthType: in.AuthType,
 		Token: token, Kubeconfig: kubeconfig, CACert: in.CACert,
 		SkipTLSVerify: in.SkipTLSVerify, DefaultNamespace: defaultString(in.DefaultNamespace, "default"),
 		Enabled: in.Enabled,
@@ -154,6 +188,7 @@ func (s *Service) Update(ctx context.Context, id string, in ClusterInput, actor 
 		return ClusterView{}, apperr.NotFound("集群")
 	}
 	row.Name = strings.TrimSpace(in.Name)
+	row.Description = strings.TrimSpace(in.Description)
 	row.APIServer = strings.TrimRight(strings.TrimSpace(in.APIServer), "/")
 	row.AuthType = defaultString(in.AuthType, row.AuthType)
 	row.CACert = in.CACert
@@ -198,6 +233,7 @@ func (s *Service) Delete(ctx context.Context, id string, actor identity.User) er
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return err
 	}
+	s.dropClient(id)
 	s.record(ctx, actor, "k8s.cluster.delete", id, row.Name)
 	return nil
 }
@@ -458,6 +494,16 @@ func (s *Service) clientFor(ctx context.Context, id string) (*Client, error) {
 }
 
 func (s *Service) client(row ClusterRow) (*Client, error) {
+	fingerprint := fingerprintOf(row)
+	if row.ID != "" {
+		s.clientMu.Lock()
+		entry, ok := s.clientCache[row.ID]
+		s.clientMu.Unlock()
+		if ok && entry.fingerprint == fingerprint {
+			return entry.client, nil
+		}
+	}
+
 	token, err := s.cipher.Decrypt(row.Token)
 	if err != nil {
 		return nil, apperr.Internal("解密集群 Token 失败，请重新录入", err)
@@ -471,7 +517,18 @@ func (s *Service) client(row ClusterRow) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if row.ID != "" {
+		s.clientMu.Lock()
+		s.clientCache[row.ID] = k8sClientEntry{fingerprint: fingerprint, client: client}
+		s.clientMu.Unlock()
+	}
 	return client, nil
+}
+
+func (s *Service) dropClient(id string) {
+	s.clientMu.Lock()
+	delete(s.clientCache, id)
+	s.clientMu.Unlock()
 }
 
 // podExecAudit 描述一次 Pod 终端会话：谁、在哪个集群/命名空间/Pod 上打开的。
@@ -494,7 +551,7 @@ func (s *Service) record(ctx context.Context, actor identity.User, action, targe
 
 func toView(r ClusterRow) ClusterView {
 	return ClusterView{
-		ID: r.ID, Name: r.Name, APIServer: r.APIServer, AuthType: r.AuthType,
+		ID: r.ID, Name: r.Name, Description: r.Description, APIServer: r.APIServer, AuthType: r.AuthType,
 		HasCredential: r.Token != "" || r.Kubeconfig != "",
 		SkipTLSVerify: r.SkipTLSVerify, DefaultNamespace: r.DefaultNamespace,
 		Enabled: r.Enabled, LastStatus: r.LastStatus, LastCheckedAt: r.LastCheckedAt,

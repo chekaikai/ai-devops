@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,12 +31,14 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/aiops"
 	"github.com/pcxx/ops-platform/internal/modules/approvals"
 	"github.com/pcxx/ops-platform/internal/modules/artifacts"
+	"github.com/pcxx/ops-platform/internal/modules/assistant"
 	"github.com/pcxx/ops-platform/internal/modules/audit"
 	"github.com/pcxx/ops-platform/internal/modules/auth"
 	"github.com/pcxx/ops-platform/internal/modules/catalog"
 	"github.com/pcxx/ops-platform/internal/modules/configs"
 	"github.com/pcxx/ops-platform/internal/modules/connectivity"
 	"github.com/pcxx/ops-platform/internal/modules/dashboard"
+	"github.com/pcxx/ops-platform/internal/modules/docker"
 	"github.com/pcxx/ops-platform/internal/modules/hosts"
 	"github.com/pcxx/ops-platform/internal/modules/hosts/terminal"
 	"github.com/pcxx/ops-platform/internal/modules/integrations"
@@ -76,6 +79,7 @@ type App struct {
 	integrationRepo *integrations.Repository
 	monitorRepo     *monitoring.Repository
 	k8sRepo         *k8s.Repository
+	dockerRepo      *docker.Repository
 	aiopsRepo       *aiops.Repository
 	userRepo        *users.Repository
 	registryRepo    *registries.Repository
@@ -83,6 +87,10 @@ type App struct {
 
 	// ── 任务队列 ────────────────────────────────────────────
 	dispatcher *jobs.Dispatcher
+
+	// AIOps 自动巡检的停止信号：Close 时取消正在进行的巡检并等待 goroutine 退出。
+	aiopsCancel context.CancelFunc
+	aiopsDone   chan struct{}
 
 	// ── 服务层 ──────────────────────────────────────────────
 	metricsSvc      *metrics.Service
@@ -96,8 +104,10 @@ type App struct {
 	integrationSvc  *integrations.Service
 	monitorSvc      *monitoring.Service
 	k8sSvc          *k8s.Service
+	dockerSvc       *docker.Service
 	aiopsSvc        *aiops.Service
 	aiopsAgentSvc   *aiops.AgentService
+	assistantSvc    *assistant.Service
 	userService     *users.Service
 	registrySvc     *registries.Service
 	settingsSvc     *settings.Service
@@ -113,7 +123,9 @@ type App struct {
 	integrationHandler *integrations.Handler
 	monitorHandler     *monitoring.Handler
 	k8sHandler         *k8s.Handler
+	dockerHandler      *docker.Handler
 	aiopsHandler       *aiops.Handler
+	assistantHandler   *assistant.Handler
 	userHandler        *users.Handler
 	registryHandler    *registries.Handler
 	settingsHandler    *settings.Handler
@@ -154,6 +166,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.integrationRepo = integrations.NewRepository(db)
 	a.monitorRepo = monitoring.NewRepository(db)
 	a.k8sRepo = k8s.NewRepository(db)
+	a.dockerRepo = docker.NewRepository(db)
 	a.aiopsRepo = aiops.NewRepository(db)
 	a.userRepo = users.NewRepository(db)
 	a.registryRepo = registries.NewRepository(db)
@@ -169,6 +182,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.approvalService = approvals.NewService(a.approvalRepo)
 	a.integrationSvc = integrations.NewService(a.integrationRepo, cipher, a.auditRepo, log)
 	a.k8sSvc = k8s.NewService(a.k8sRepo, cipher, a.auditRepo, log)
+	a.dockerSvc = docker.NewService(a.dockerRepo, cipher, a.auditRepo, cfg.Adapters.Metrics.SSH, log)
 	a.monitorSvc = monitoring.NewService(a.monitorRepo, cipher, a.auditRepo, a.hostSnapshots, log)
 	a.registrySvc = registries.NewService(a.registryRepo, cipher, a.auditRepo, log)
 	a.settingsSvc = settings.NewService(a.settingsRepo, log)
@@ -184,9 +198,8 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	// 否则 bundle.Build 保持 nil，发布流水线回落原有 Jenkins / mock 路径。
 	// 两种引擎并存：K8s 目标走 Kaniko 构建 Pod，虚拟机目标走本机 docker build。
 	if cfg.Adapters.Build.Mode == "kaniko" {
-		var kanikoEngine *buildadapter.Kaniko
 		// K8s 部署目标需要 Kaniko：优先独立构建集群，回落到目标集群本身。
-		kanikoEngine = buildadapter.NewKaniko(
+		kanikoEngine := buildadapter.NewKaniko(
 			func(ctx context.Context, clusterID string) (*k8s.Client, string, error) {
 				if conn, ok := a.buildClusterConn(cfg); ok {
 					client, err := k8s.NewClientFromRaw(conn)
@@ -289,7 +302,9 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 		if row.TargetType == deploy.TypeK8s || row.Target.Type == deploy.TypeK8s {
 			method = ports.BuildMethodKaniko
 			clusterID = row.Target.ClusterID
-			buildNS = row.Target.Namespace
+			// 构建 Job 不落在业务命名空间：否则 K8s 页面上会多出一个 build-xxx Pod，
+			// 看起来像「服务又被起了一个实例」。统一用 BUILD_NAMESPACE（默认 default）。
+			buildNS = ""
 		} else if row.Target.ArtifactType == deploy.ArtifactJar || row.Target.ArtifactType == deploy.ArtifactWar {
 			// jar/war 部署：构建完成后从镜像里导出制品，落到制品库并生成签名下载 URL。
 			artifactPath = deriveArtifactPath(row.Target.ArtifactType, row.Target.Artifact, service.Key, row.Version)
@@ -411,12 +426,19 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("初始化 AIOps 失败: %w", err)
 	}
+	a.aiopsSvc.SetHostServicesProvider(a.hostServiceInventory)
 	a.aiopsAgentSvc = aiops.NewAgentService(db, cipher)
 	// 让巡检引擎能动态采用「智能体配置」里添加的自定义模型（数据库优先，.env 兜底）。
 	a.aiopsSvc.SetAgentService(a.aiopsAgentSvc)
 
+	// 对话助手：与 AIOps 共用「自定义模型」配置，只读查询平台数据。
+	a.assistantSvc = assistant.NewService(cfg.AIOps, a.aiopsAgentSvc,
+		a.hostService, a.releaseService, a.approvalService, a.k8sSvc, a.dockerSvc, a.auditRepo, log)
+
 	// 告警通知：复用上面的 notifier，巡检产生「新增告警」时自动推送。
 	a.aiopsSvc.SetNotifier(aiopsNotifyAdapter{notifier})
+	// 定时自动巡检：发现新增/恢复的告警时，通知器会自动推送邮件/飞书等。
+	a.startAIOpsScheduler()
 
 	a.userService = users.NewService(a.userRepo, a.auditRepo, log)
 
@@ -439,7 +461,9 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.integrationHandler = integrations.NewHandler(a.integrationSvc)
 	a.monitorHandler = monitoring.NewHandler(a.monitorSvc)
 	a.k8sHandler = k8s.NewHandler(a.k8sSvc)
+	a.dockerHandler = docker.NewHandler(a.dockerSvc)
 	a.aiopsHandler = aiops.NewHandler(a.aiopsSvc, a.aiopsAgentSvc)
+	a.assistantHandler = assistant.NewHandler(a.assistantSvc)
 	a.userHandler = users.NewHandler(a.userService)
 	a.registryHandler = registries.NewHandler(a.registrySvc)
 	a.settingsHandler = settings.NewHandler(a.settingsSvc)
@@ -472,6 +496,11 @@ func (a *App) Bootstrap(ctx context.Context) error {
 
 // Close 停止后台任务，等待在途任务收尾。由 main 在退出时调用。
 func (a *App) Close() {
+	// 先停自动巡检：它可能正在执行一次长达 3 分钟的扫描。
+	if a.aiopsCancel != nil {
+		a.aiopsCancel()
+		<-a.aiopsDone
+	}
 	if a.dispatcher != nil {
 		a.dispatcher.Stop()
 	}
@@ -511,6 +540,75 @@ func (a *App) hostSnapshots(ctx context.Context) ([]monitoring.HostSnapshot, err
 
 // clusterIssues 巡检所有启用集群，把 «不可用的工作负载 / 异常 Pod / 未就绪节点»
 // 收敛成 aiops 能直接展示的发现项。单个集群查询失败只作为 warning 返回，不中断整轮巡检。
+// hostServiceInventory 汇总「每台主机上部署了哪些服务」：
+// Docker 主机取运行中的容器；K8s 节点按 Pod 聚合。
+func (a *App) hostServiceInventory(ctx context.Context) ([]aiops.HostService, error) {
+	out := []aiops.HostService{}
+	seen := map[string]bool{}
+	if a.dockerSvc != nil {
+		if hosts, err := a.dockerSvc.List(ctx); err == nil {
+			for _, h := range hosts {
+				cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				containers, err := a.dockerSvc.Containers(cctx, h.ID)
+				cancel()
+				if err != nil {
+					continue
+				}
+				names := make([]string, 0, len(containers))
+				for _, c := range containers {
+					if c.State == "running" {
+						names = append(names, c.Name)
+					}
+				}
+				if len(names) == 0 {
+					continue
+				}
+				key := "docker/" + h.Name
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				out = append(out, aiops.HostService{Host: h.Name, IP: h.IPAddress, Source: "docker", Services: names})
+			}
+		}
+	}
+	if a.k8sSvc != nil {
+		if clusters, err := a.k8sSvc.List(ctx); err == nil {
+			for _, cl := range clusters {
+				if !cl.Enabled {
+					continue
+				}
+				cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				summary, err := a.k8sSvc.Summary(cctx, cl.ID, "")
+				cancel()
+				if err != nil {
+					continue
+				}
+				ips := map[string]string{}
+				for _, n := range summary.Nodes {
+					ips[n.Name] = n.InternalIP
+				}
+				byNode := map[string][]string{}
+				for _, p := range summary.Pods {
+					if p.Node == "" {
+						continue
+					}
+					byNode[p.Node] = append(byNode[p.Node], p.Namespace+"/"+p.Name)
+				}
+				for node, list := range byNode {
+					key := "k8s/" + node
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					out = append(out, aiops.HostService{Host: node, IP: ips[node], Source: "k8s/" + cl.Name, Services: list})
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
 func (a *App) clusterIssues(ctx context.Context) ([]aiops.ClusterIssue, error) {
 	clusters, err := a.k8sSvc.List(ctx)
 	if err != nil {
@@ -574,11 +672,97 @@ func (a aiopsNotifyAdapter) SendEvent(ctx context.Context, ev aiops.Event) {
 	})
 }
 
+func (a aiopsNotifyAdapter) SendReport(ctx context.Context, rep aiops.Report) {
+	events := make([]notify.Event, 0, len(rep.Findings))
+	for _, ev := range rep.Findings {
+		events = append(events, notify.Event{
+			Title: ev.Title, Severity: ev.Severity, Target: ev.Target,
+			Evidence: ev.Evidence, Suggestion: ev.Suggestion,
+		})
+	}
+	a.n.SendReport(ctx, notify.Report{
+		GeneratedAt: rep.GeneratedAt, Engine: rep.Engine, Scanned: rep.Scanned,
+		NewCount: rep.NewCount, Resolved: rep.Resolved, DurationMS: rep.DurationMS,
+		Findings: events,
+	})
+}
+
+// startAIOpsScheduler 按「通知设置 → 自动巡检」里的间隔执行巡检。
+// 默认 5 分钟、默认开启；间隔为 0 时关闭。每 30 秒重新读一次配置，修改无需重启。
+//
+// 巡检 goroutine 必须能被 Close 停掉：以前它用 for range ticker.C 无限循环，
+// 进程退出时这个 goroutine 还在跑，正在进行的扫描也不会被取消。
+func (a *App) startAIOpsScheduler() {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.aiopsCancel = cancel
+	a.aiopsDone = make(chan struct{})
+
+	go func() {
+		defer close(a.aiopsDone)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		last := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			minutes := a.aiopsScanIntervalMinutes()
+			if minutes <= 0 || time.Since(last) < time.Duration(minutes)*time.Minute {
+				continue
+			}
+			last = time.Now()
+			// 挂到可取消的父 ctx 上：Close 时正在跑的巡检会立刻中断。
+			runCtx, cancelRun := context.WithTimeout(ctx, 3*time.Minute)
+			res, err := a.aiopsSvc.Run(runCtx, false, nil)
+			cancelRun()
+			if err != nil {
+				if ctx.Err() == nil {
+					a.log.Warn("AIOps 自动巡检失败", "reason", err)
+				}
+				continue
+			}
+			if res.NewCount > 0 || res.Resolved > 0 {
+				a.log.Info("AIOps 自动巡检完成", "new", res.NewCount, "resolved", res.Resolved)
+			}
+		}
+	}()
+}
+
+// aiopsScanIntervalMinutes 从全局设置读取自动巡检间隔（分钟）；缺省 5 分钟。
+func (a *App) aiopsScanIntervalMinutes() int {
+	view, err := a.settingsSvc.Get(context.Background())
+	if err != nil {
+		return 5
+	}
+	enabled := true
+	minutes := 5
+	for _, g := range view.Groups {
+		for _, f := range g.Fields {
+			switch f.Key {
+			case settings.KeyAIOpsAutoEnabled:
+				enabled = strings.EqualFold(strings.TrimSpace(f.Value), "true")
+			case settings.KeyAIOpsScanInterval:
+				if n, err := strconv.Atoi(strings.TrimSpace(f.Value)); err == nil && n > 0 {
+					minutes = n
+				}
+			}
+		}
+	}
+	if !enabled {
+		return 0
+	}
+	return minutes
+}
+
 func (a *App) buildRouter() http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(httpapi.RequestContext)
 	r.Use(httpapi.Recoverer)
+	r.Use(httpapi.SecurityHeaders(a.cfg.IsProduction()))
 	r.Use(httpapi.CORS(a.cfg.CORSOrigins))
 	r.Use(accessLog(a.log))
 
@@ -614,6 +798,8 @@ func (a *App) buildRouter() http.Handler {
 		api.Get("/terminal", a.terminalService.HandleWS)
 		// Pod 终端同理：票据由 /api/k8s/{id}/pods/{pod}/exec-ticket 签发。
 		api.Get("/k8s-terminal", a.k8sHandler.HandleExecWS)
+		// 容器终端：票据由 /api/docker/hosts/{id}/containers/{cid}/exec-ticket 签发。
+		api.Get("/docker-terminal", a.dockerSvc.HandleExecWS)
 
 		// 制品下载：虚拟机部署时匿名拉取（curl），不能走 JWT。
 		// 安全性由 URL 里的 HMAC 签名 + 过期时间保证。
@@ -636,7 +822,9 @@ func (a *App) buildRouter() http.Handler {
 			protected.Mount("/integrations", a.integrationHandler.Routes())
 			protected.Mount("/monitoring", a.monitorHandler.Routes())
 			protected.Mount("/k8s", a.k8sHandler.Routes())
+			protected.Mount("/docker", a.dockerHandler.Routes())
 			protected.Mount("/aiops", a.aiopsHandler.Routes())
+			protected.Mount("/assistant", a.assistantHandler.Routes())
 			protected.Mount("/users", a.userHandler.Routes())
 			protected.Mount("/registries", a.registryHandler.Routes())
 			protected.Mount("/settings", a.settingsHandler.Routes())
@@ -645,6 +833,17 @@ func (a *App) buildRouter() http.Handler {
 				user, _ := httpapi.UserFrom(r.Context())
 				httpapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user})
 			})
+
+			// API 文档：返回实际注册的路由表，路由变了文档自动同步。
+			protected.Get("/api-docs", httpapi.NewAPIDocsHandler(r).List)
+
+			// 下载中心：登录后浏览并下载平台构建产物（jar/war）。
+			// 与 /api/artifacts/{path} 的匿名签名 URL 分开，避免签名过期后按钮失效。
+			if a.artifactStore != nil {
+				downloads := artifacts.NewHandler(a.artifactStore)
+				protected.Get("/downloads", downloads.List)
+				protected.Get("/downloads/file", downloads.File)
+			}
 		})
 	})
 

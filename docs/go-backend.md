@@ -111,7 +111,7 @@ msg="HTTP 服务已启动" addr=:8081
 | GET | `/api/hosts/{id}/probe` | TCP + SSH 连通性探测 |
 | POST | `/api/hosts/{id}/terminal-ticket` | 换取一次性终端票据（60 秒、单次） |
 | WS | `/api/terminal?ticket=` | 交互式终端（每用户并发 3 个） |
-| GET/POST | `/api/services` `/{id}` | 服务目录（POST 供发布表单直接输入新服务名时建实体，并预置 prod/staging/test 环境目标） |
+| GET/POST | `/api/services` `/{id}` | 服务目录（POST 供发布表单直接输入新服务名时建实体，并预置 prd/dev/qas 环境目标） |
 | PUT | `/api/services/{id}/targets` | 维护服务的环境目标（主机组 / 端口 / 副本数） |
 | GET/POST | `/api/releases` | 列表 / 创建（同服务同环境只允许一个进行中） |
 | GET | `/api/releases/{id}` | 详情（含 5 阶段流水线与目标配置） |

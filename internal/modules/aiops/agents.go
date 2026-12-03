@@ -35,16 +35,16 @@ type ModelRow struct {
 
 // ModelView 是模型的对外表示，绝不回传明文 API Key。
 type ModelView struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	BaseURL      string `json:"baseUrl"`
-	HasAPIKey    bool   `json:"hasApiKey"`
-	Model        string `json:"model"`
-	TimeoutMS    int    `json:"timeoutMs"`
-	IsDefault    bool   `json:"isDefault"`
-	Enabled      bool   `json:"enabled"`
-	CreatedAt    string `json:"createdAt"`
-	UpdatedAt    string `json:"updatedAt"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	BaseURL   string `json:"baseUrl"`
+	HasAPIKey bool   `json:"hasApiKey"`
+	Model     string `json:"model"`
+	TimeoutMS int    `json:"timeoutMs"`
+	IsDefault bool   `json:"isDefault"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt string `json:"createdAt"`
+	UpdatedAt string `json:"updatedAt"`
 }
 
 // MCPAgentRow 是一条自定义 MCP agent 配置。
@@ -391,7 +391,7 @@ func (s *AgentService) TestModel(ctx context.Context, id string) (string, error)
 	}
 	payload := map[string]any{
 		"model": row.Model, "temperature": 0,
-		"messages": []map[string]string{{"role": "user", "content": "ping"}},
+		"messages":   []map[string]string{{"role": "user", "content": "ping"}},
 		"max_tokens": 4,
 	}
 	resp, err := client.PostJSON(ctx, "/chat/completions", payload)
@@ -405,6 +405,55 @@ func (s *AgentService) TestModel(ctx context.Context, id string) (string, error)
 		return "", apperr.Upstream(fmt.Sprintf("模型连接失败：%v", err), err)
 	}
 	return fmt.Sprintf("模型 %s（%s）连接正常", row.Name, row.Model), nil
+}
+
+// ActiveModelInfo 是跨模块读取当前模型配置的只读快照。
+//
+// 对话助手（assistant）与巡检引擎共用同一份「自定义模型」配置，
+// 但 callableModel 是非导出类型，跨包无法声明。这里补一个导出快照，
+// 避免 assistant 为了一个字段去重复实现模型的读取与解密。
+type ActiveModelInfo struct {
+	Name    string
+	BaseURL string
+	APIKey  string // 明文，仅在进程内存中使用
+	Model   string
+	Timeout time.Duration
+}
+
+// ActiveModelInfo 返回当前启用的自定义模型；没有任何启用模型时返回 (nil, nil)。
+func (s *AgentService) ActiveModelInfo(ctx context.Context) (*ActiveModelInfo, error) {
+	m, err := s.ActiveModel(ctx)
+	if err != nil || m == nil {
+		return nil, err
+	}
+	return &ActiveModelInfo{
+		Name: m.Name, BaseURL: m.BaseURL, APIKey: m.APIKey,
+		Model: m.Model, Timeout: m.Timeout,
+	}, nil
+}
+
+// EnabledModelByID 按 ID 返回一个已启用的模型配置；不存在或已停用时返回 (nil, nil)。
+// 供对话助手在多个模型之间切换时使用。
+func (s *AgentService) EnabledModelByID(ctx context.Context, id string) (*ActiveModelInfo, error) {
+	row, err := s.repo.FindModel(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil || !row.Enabled {
+		return nil, nil
+	}
+	key, err := s.decrypt(row.APIKey)
+	if err != nil {
+		return nil, fmt.Errorf("解密模型 API Key 失败: %w", err)
+	}
+	timeout := time.Duration(row.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	return &ActiveModelInfo{
+		Name: row.Name, BaseURL: row.BaseURL, APIKey: key,
+		Model: row.Model, Timeout: timeout,
+	}, nil
 }
 
 // callableModel 是「可被巡检引擎直接调用」的模型配置，包含解密后的明文 Key。

@@ -53,7 +53,9 @@ func newError(status int, code Code, message string) *Error {
 	return &Error{Status: status, Code: code, Message: message}
 }
 
-func NotFound(what string) *Error { return newError(http.StatusNotFound, CodeNotFound, what+"不存在") }
+func NotFound(what string) *Error {
+	return newError(http.StatusNotFound, CodeNotFound, what+"不存在")
+}
 
 func Conflict(message string) *Error { return newError(http.StatusConflict, CodeConflict, message) }
 
@@ -85,6 +87,13 @@ func Upstream(message string, cause error) *Error {
 
 func RateLimited(message string) *Error {
 	return newError(http.StatusTooManyRequests, CodeRateLimited, message)
+}
+
+// PayloadTooLarge 表示请求体超过服务端上限（当前 1MB）。
+// 复用 CodeValidation：前端对这类错误本来就走「请求参数有问题」的提示分支，
+// 真正需要区分的是 413 这个状态码，而不是新增一个前端还不认识的错误码。
+func PayloadTooLarge(message string) *Error {
+	return newError(http.StatusRequestEntityTooLarge, CodeValidation, message)
 }
 
 func Internal(message string, cause error) *Error {

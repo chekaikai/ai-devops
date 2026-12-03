@@ -24,7 +24,11 @@ func DecodeJSON(r *http.Request, dst any) error {
 		}
 		var syntaxErr *json.SyntaxError
 		var typeErr *json.UnmarshalTypeError
+		var maxBytesErr *http.MaxBytesError
 		switch {
+		case errors.As(err, &maxBytesErr):
+			// 超过上限不是「参数格式不对」，返回 413 让前端/网关能区分处理。
+			return PayloadTooLarge(fmt.Sprintf("请求体超过 %d 字节上限", maxBytesErr.Limit))
 		case errors.As(err, &syntaxErr):
 			return Validation(fmt.Sprintf("请求体不是合法 JSON（位置 %d）", syntaxErr.Offset), nil)
 		case errors.As(err, &typeErr):

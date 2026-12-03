@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus:9090"]
+
+  - job_name: grafana
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  # 平台后端（本机 8081）没有暴露 /metrics 时这里会显示 down，
+  # 属于正常现象；需要时把接口补上再启用。
+  - job_name: ops-platform
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8081"]
+
+  # 本机 macOS：node_exporter 跑在宿主机 9100 端口。
+  - job_name: mac-host
+    static_configs:
+      - targets: ["host.docker.internal:9100"]
+        labels:
+          host: mac-1
+      # 第二台 Mac 示例：把下面的 IP 换成对方的局域网地址
+      # - targets: ["192.168.0.102:9100"]
+      #   labels:
+      #     host: mac-2

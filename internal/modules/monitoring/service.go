@@ -3,6 +3,8 @@ package monitoring
 import (
 	"context"
 	"log/slog"
+	"math"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 type DatasourceView struct {
 	ID            string  `json:"id"`
 	Name          string  `json:"name"`
+	Kind          string  `json:"kind"`
 	BaseURL       string  `json:"baseUrl"`
 	AuthType      string  `json:"authType"`
 	Username      string  `json:"username"`
@@ -56,6 +59,7 @@ type TestResult struct {
 
 type DatasourceInput struct {
 	Name      string
+	Kind      string
 	BaseURL   string
 	AuthType  string
 	Username  string
@@ -94,11 +98,11 @@ type HostsSnapshot func(ctx context.Context) ([]HostSnapshot, error)
 // PanelResult 是一个面板求值后的完整数据，前端直接渲染。
 type PanelResult struct {
 	PanelView
-	Datasource string  `json:"datasource"`
+	Datasource string   `json:"datasource"`
 	Series     []Series `json:"series"`
-	Value      float64 `json:"value"`
-	Level      string  `json:"level"`
-	Error      string  `json:"error,omitempty"`
+	Value      float64  `json:"value"`
+	Level      string   `json:"level"`
+	Error      string   `json:"error,omitempty"`
 }
 
 // ComponentHealth 是单个组件的健康度汇总，前端用它渲染「组件健康度」卡片。
@@ -165,8 +169,15 @@ func (s *Service) CreateDatasource(ctx context.Context, in DatasourceInput, acto
 	if strings.TrimSpace(in.Name) == "" {
 		return DatasourceView{}, apperr.Validation("数据源名称不能为空", nil)
 	}
+	in.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
+	if in.Kind == "" {
+		in.Kind = "prometheus"
+	}
+	if in.Kind != "prometheus" && in.Kind != "grafana" {
+		return DatasourceView{}, apperr.Validation("数据源类型只能是 prometheus 或 grafana", nil)
+	}
 	if strings.TrimSpace(in.BaseURL) == "" {
-		return DatasourceView{}, apperr.Validation("Prometheus 地址不能为空", nil)
+		return DatasourceView{}, apperr.Validation("数据源地址不能为空", nil)
 	}
 	switch in.AuthType {
 	case "", "none":
@@ -184,8 +195,8 @@ func (s *Service) CreateDatasource(ctx context.Context, in DatasourceInput, acto
 		return DatasourceView{}, apperr.Internal("加密凭据失败", err)
 	}
 	row := DatasourceRow{
-		ID: uuid.NewString(), Name: strings.TrimSpace(in.Name),
-		BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
+		ID: uuid.NewString(), Name: strings.TrimSpace(in.Name), Kind: in.Kind,
+		BaseURL:  strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
 		AuthType: in.AuthType, Username: strings.TrimSpace(in.Username), Secret: secret,
 		IsDefault: in.IsDefault, Enabled: in.Enabled,
 	}
@@ -216,6 +227,9 @@ func (s *Service) UpdateDatasource(ctx context.Context, id string, in Datasource
 		return DatasourceView{}, apperr.NotFound("数据源")
 	}
 	row.Name = strings.TrimSpace(in.Name)
+	if k := strings.ToLower(strings.TrimSpace(in.Kind)); k == "prometheus" || k == "grafana" {
+		row.Kind = k
+	}
 	row.BaseURL = strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 	row.AuthType = in.AuthType
 	row.Username = strings.TrimSpace(in.Username)
@@ -266,12 +280,19 @@ func (s *Service) TestDatasource(ctx context.Context, id string) (TestResult, er
 		return TestResult{}, apperr.NotFound("数据源")
 	}
 	start := time.Now()
-	client, err := s.client(*row)
 	result := TestResult{CheckedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
-	if err == nil {
+	if row.Kind == "grafana" {
 		var msg string
-		msg, err = client.Ping(ctx)
+		msg, err = s.pingGrafana(ctx, *row)
 		result.Message = msg
+	} else {
+		var client *PromClient
+		client, err = s.client(*row)
+		if err == nil {
+			var msg string
+			msg, err = client.Ping(ctx)
+			result.Message = msg
+		}
 	}
 	result.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
@@ -299,7 +320,7 @@ func (s *Service) QueryExpr(ctx context.Context, datasourceID, expr, rangeMode s
 		return nil, err
 	}
 	var (
-		series []Series
+		series   []Series
 		queryErr error
 	)
 	if rangeMode == "range" {
@@ -387,7 +408,7 @@ func (s *Service) DeletePanel(ctx context.Context, id string, actor identity.Use
 
 // BigScreenData 并发求值所有面板。单个数据源挂掉只影响它自己的面板，
 // 大屏其余部分照常展示 —— 监控大屏最忌讳「一个数据源超时整屏白板」。
-func (s *Service) BigScreenData(ctx context.Context) (BigScreen, error) {
+func (s *Service) BigScreenData(ctx context.Context, host string) (BigScreen, error) {
 	kpi, err := s.repo.KPI(ctx)
 	if err != nil {
 		return BigScreen{}, err
@@ -401,12 +422,13 @@ func (s *Service) BigScreenData(ctx context.Context) (BigScreen, error) {
 		return BigScreen{}, err
 	}
 
+	hostPattern := sanitizeHostPattern(host)
 	names := map[string]string{}
 	clients := map[string]*PromClient{}
 	rows, _ := s.repo.ListDatasources(ctx)
 	for _, row := range rows {
 		names[row.ID] = row.Name
-		if !row.Enabled {
+		if !row.Enabled || row.Kind == "grafana" {
 			continue
 		}
 		client, err := s.client(row)
@@ -426,20 +448,39 @@ func (s *Service) BigScreenData(ctx context.Context) (BigScreen, error) {
 		i, p := i, p
 		g.Go(func() error {
 			res := PanelResult{PanelView: toPanelView(p), Datasource: names[p.DatasourceID], Series: []Series{}, Level: "normal"}
+			// Grafana 嵌入面板：query 存的是仪表盘 URL，不需要走 PromQL 查询。
+			if p.Kind == "iframe" {
+				res.Datasource = "Grafana"
+				mu.Lock()
+				results[i] = res
+				mu.Unlock()
+				return nil
+			}
 			client, ok := clients[p.DatasourceID]
 			if !ok {
 				res.Error = "数据源不可用或未启用"
 				res.Level = "unknown"
 			} else {
-				series, err := client.QueryRange(gctx, p.Query, time.Now().Add(-time.Hour), time.Now(), time.Minute)
+				expr := strings.ReplaceAll(p.Query, "$host", hostPattern)
+				series, err := client.QueryRange(gctx, expr, time.Now().Add(-time.Hour), time.Now(), time.Minute)
 				if err != nil {
 					res.Error = err.Error()
 					res.Level = "unknown"
 				} else {
-					res.Series = series
+					// PromQL 里除以 0 之类会产生 NaN/Inf，直接跳过这些点，
+					// 否则 encoding/json 会整包报错，大屏直接空白。
+					clean := make([]Series, 0, len(series))
 					for _, item := range series {
+						if math.IsNaN(item.Value) || math.IsInf(item.Value, 0) {
+							continue
+						}
+						clean = append(clean, item)
 						res.Value += item.Value
 					}
+					if math.IsNaN(res.Value) || math.IsInf(res.Value, 0) {
+						res.Value = 0
+					}
+					res.Series = clean
 					res.Level = levelOf(res.Value, p.Warn, p.Crit)
 				}
 			}
@@ -498,8 +539,8 @@ func buildHealth(kpi PlatformKPI) []ComponentHealth {
 		},
 		{
 			Key: "services", Label: "业务服务",
-			Healthy:  kpi.Services,
-			Total:    kpi.Services,
+			Healthy: kpi.Services,
+			Total:   kpi.Services,
 		},
 		{
 			Key: "pipelines", Label: "发布流水线",
@@ -542,7 +583,69 @@ func (s *Service) resolveDatasource(ctx context.Context, id string) (*Datasource
 	return row, nil
 }
 
+// pingGrafana 用 /api/health 判断 Grafana 是否可达。
+func (s *Service) pingGrafana(ctx context.Context, row DatasourceRow) (string, error) {
+	secret, err := s.cipher.Decrypt(row.Secret)
+	if err != nil {
+		return "", apperr.Internal("解密数据源凭据失败，请重新录入", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, row.BaseURL+"/api/health", nil)
+	if err != nil {
+		return "", err
+	}
+	switch row.AuthType {
+	case "basic":
+		req.SetBasicAuth(row.Username, secret)
+	case "bearer":
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return "", apperr.Validation("Grafana 返回 HTTP "+resp.Status, nil)
+	}
+	return "Grafana 连接正常", nil
+}
+
+// HostValues 读取 Prometheus 的 host 标签，给自定义监控的主机下拉框用。
+func (s *Service) HostValues(ctx context.Context) ([]string, error) {
+	row, err := s.repo.FindDefaultDatasource(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil || !row.Enabled || row.Kind == "grafana" {
+		return []string{}, nil
+	}
+	client, err := s.client(*row)
+	if err != nil {
+		return nil, err
+	}
+	return client.LabelValues(ctx, "host")
+}
+
+// sanitizeHostPattern 只允许主机名/标签值，避免把用户输入直接拼进 PromQL。
+func sanitizeHostPattern(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "all" {
+		return ".*"
+	}
+	for _, r := range host {
+		if !(r == '.' || r == '-' || r == '_' || r == ':' || (r >= '0' && r <= '9') ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return ".*"
+		}
+	}
+	return host
+}
+
 func (s *Service) client(row DatasourceRow) (*PromClient, error) {
+	if row.Kind == "grafana" {
+		return nil, apperr.Validation("Grafana 数据源不支持 PromQL 查询，请使用 Grafana 嵌入面板", nil)
+	}
 	secret, err := s.cipher.Decrypt(row.Secret)
 	if err != nil {
 		return nil, apperr.Internal("解密数据源凭据失败，请重新录入", err)
@@ -566,7 +669,7 @@ func (s *Service) record(ctx context.Context, actor identity.User, action, targe
 
 func toDatasourceView(r DatasourceRow) DatasourceView {
 	return DatasourceView{
-		ID: r.ID, Name: r.Name, BaseURL: r.BaseURL, AuthType: r.AuthType,
+		ID: r.ID, Name: r.Name, Kind: r.Kind, BaseURL: r.BaseURL, AuthType: r.AuthType,
 		Username: r.Username, HasSecret: r.Secret != "", IsDefault: r.IsDefault,
 		Enabled: r.Enabled, LastStatus: r.LastStatus, LastCheckedAt: r.LastCheckedAt,
 		LastError: r.LastError, CreatedAt: r.CreatedAt,

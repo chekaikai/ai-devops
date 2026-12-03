@@ -114,10 +114,26 @@ func (h *Handler) bindings(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// bindingsRequest 允许前端顺带把 serviceId 放进 body（历史版本一直这么发）。
+// 服务 ID 以路径参数为准，这里只为兼容，避免因一个多余字段导致 400。
+type bindingsRequest struct {
+	ServiceID            string `json:"serviceId"`
+	JenkinsIntegrationID string `json:"jenkinsIntegrationId"`
+	GitLabIntegrationID  string `json:"gitlabIntegrationId"`
+	GitLabProject        string `json:"gitlabProject"`
+	DefaultBranch        string `json:"defaultBranch"`
+}
+
 func (h *Handler) updateBindings(w http.ResponseWriter, r *http.Request) error {
-	var b Bindings
-	if err := httpapi.DecodeJSON(r, &b); err != nil {
+	var req bindingsRequest
+	if err := httpapi.DecodeJSON(r, &req); err != nil {
 		return err
+	}
+	b := Bindings{
+		JenkinsIntegrationID: req.JenkinsIntegrationID,
+		GitLabIntegrationID:  req.GitLabIntegrationID,
+		GitLabProject:        req.GitLabProject,
+		DefaultBranch:        req.DefaultBranch,
 	}
 	actor, _ := httpapi.UserFrom(r.Context())
 	view, err := h.svc.UpdateBindings(r.Context(), chi.URLParam(r, "serviceID"), b, actor)

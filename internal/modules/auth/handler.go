@@ -1,7 +1,11 @@
 package auth
 
 import (
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,10 +22,11 @@ type Handler struct {
 	svc    *Service
 	cfg    config.Auth
 	secure bool
+	guard  *loginGuard
 }
 
 func NewHandler(svc *Service, cfg config.Auth, isProduction bool) *Handler {
-	return &Handler{svc: svc, cfg: cfg, secure: isProduction}
+	return &Handler{svc: svc, cfg: cfg, secure: isProduction, guard: newLoginGuard()}
 }
 
 // Routes 只挂载本模块路由。登录/刷新/登出是公开接口，
@@ -77,10 +82,29 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) error {
 		return apperr.Validation("请输入账号和密码", nil)
 	}
 
+	// 登录失败锁定：账号维度 5 次、IP 维度 30 次，窗口与锁定时长均为 15 分钟。
+	// 账号维度是主防线；IP 维度只是抬高批量撞库的成本。
+	now := time.Now()
+	accountKey := "account:" + strings.ToLower(account)
+	ipKey := "ip:" + clientIP(r)
+	if wait := h.guard.blocked([]string{accountKey, ipKey}, now); wait > 0 {
+		seconds := int(wait.Round(time.Second).Seconds())
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		return apperr.RateLimited(fmt.Sprintf("登录失败次数过多，请 %d 秒后再试", seconds))
+	}
+
 	session, err := h.svc.Login(r.Context(), account, req.Password)
 	if err != nil {
+		if isInvalidCredentials(err) {
+			h.guard.fail(accountKey, loginFailureLimit, loginFailureWindow, loginLockDuration, now)
+			h.guard.fail(ipKey, loginIPFailureLimit, loginFailureWindow, loginLockDuration, now)
+		}
 		return err
 	}
+	h.guard.reset(accountKey)
 
 	h.setRefreshCookie(w, session)
 	httpapi.WriteJSON(w, http.StatusOK, loginResponse{
@@ -200,6 +224,28 @@ func (h *Handler) clearRefreshCookie(w http.ResponseWriter) {
 			Expires:  time.Unix(0, 0),
 		})
 	}
+}
+
+// clientIP 取请求来源 IP。优先用 X-Forwarded-For 的第一跳——部署在可信反向代理
+// 之后时这才是真实客户端；即使头部被伪造，账号维度的锁定仍然生效。
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// isInvalidCredentials 只把「账号或口令错误」计入失败次数，
+// 数据库故障之类的内部错误不应把用户锁在外面。
+func isInvalidCredentials(err error) bool {
+	var appErr *apperr.Error
+	return errors.As(err, &appErr) && appErr.Code == apperr.CodeUnauthorized
 }
 
 func toPayload(u identity.User) userPayload {

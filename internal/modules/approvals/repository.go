@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/pcxx/ops-platform/internal/clock"
 	"github.com/pcxx/ops-platform/internal/store"
@@ -85,6 +86,57 @@ func (r *Repository) FindByRelease(ctx context.Context, releaseID string) (*Row,
 		decided_by, decided_by_name, comment, decided_at, created_at, seq, total, level_name
 		FROM approvals WHERE release_id = ? ORDER BY created_at DESC LIMIT 1`
 	return r.scanOne(r.db.QueryRowContext(ctx, q, releaseID))
+}
+
+// LatestByReleases 批量查询多个发布单各自最新的审批单。
+// 列表页需要每行的会签进度，逐行 FindByRelease 会造成 N+1 查询。
+func (r *Repository) LatestByReleases(ctx context.Context, releaseIDs []string) (map[string]*Row, error) {
+	out := make(map[string]*Row, len(releaseIDs))
+	if len(releaseIDs) == 0 {
+		return out, nil
+	}
+	// 分批查询，避免单条 SQL 的 IN 列表过长。
+	const batchSize = 200
+	for start := 0; start < len(releaseIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(releaseIDs) {
+			end = len(releaseIDs)
+		}
+		chunk := releaseIDs[start:end]
+		marks := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			marks[i] = "?"
+			args[i] = id
+		}
+		q := `SELECT id, release_id, status, requested_by, requested_by_name,
+			decided_by, decided_by_name, comment, decided_at, created_at, seq, total, level_name
+			FROM approvals WHERE release_id IN (` + strings.Join(marks, ",") + `)
+			ORDER BY created_at DESC`
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("批量查询审批单失败: %w", err)
+		}
+		for rows.Next() {
+			row, err := r.scanOne(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			// 结果按 created_at 倒序，每个发布单第一次出现的即最新一条。
+			if row != nil {
+				if _, ok := out[row.ReleaseID]; !ok {
+					out[row.ReleaseID] = row
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("批量查询审批单失败: %w", err)
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 func (r *Repository) scanOne(scanner interface{ Scan(...any) error }) (*Row, error) {

@@ -18,6 +18,8 @@ type KubeClient interface {
 	RolloutStatus(ctx context.Context, kind, namespace, deployment, container string) (k8s.RolloutStatus, error)
 	// DiagnoseWorkload 返回 Pod 未就绪的直接原因，用于把排障信息写进发布日志。
 	DiagnoseWorkload(ctx context.Context, kind, namespace, name string) (k8s.WorkloadDiagnosis, error)
+	// ScaleWorkload 修改工作负载的期望副本数：服务被缩到 0 后，发布要能重新拉起。
+	ScaleWorkload(ctx context.Context, kind, namespace, name string, replicas int) error
 }
 
 // ClusterResolver 按集群 ID 返回客户端与集群名。凭据解密发生在 k8s.Service 内。
@@ -76,6 +78,14 @@ func (d *K8sDeployer) Apply(ctx context.Context, req Request, log func(string)) 
 		log(fmt.Sprintf("%s %s/%s 不存在，已按本次配置创建，等待控制器拉起 Pod", kind, t.Namespace, t.Deployment))
 	} else {
 		log(fmt.Sprintf("镜像已更新为 %s，等待控制器收敛", req.Image))
+		// 服务此前可能被人为缩到 0 副本（相当于「关闭」）。发布语义是让它跑起来，
+		// 这里自动把期望副本数拉回 1，避免「发布成功但服务仍然是停的」。
+		if st, statusErr := client.RolloutStatus(ctx, kind, t.Namespace, t.Deployment, t.Container); statusErr == nil && st.SpecReplicas == 0 {
+			if scaleErr := client.ScaleWorkload(ctx, kind, t.Namespace, t.Deployment, 1); scaleErr != nil {
+				return fmt.Errorf("服务当前副本数为 0，重新拉起失败：%w", scaleErr)
+			}
+			log(fmt.Sprintf("%s %s/%s 当前副本数为 0（已停止），已重新拉起为 1 副本", kind, t.Namespace, t.Deployment))
+		}
 	}
 	return nil
 }

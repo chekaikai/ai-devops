@@ -61,9 +61,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	actor, _ := httpapi.UserFrom(r.Context())
-	view, err := h.svc.Create(r.Context(), CreateInput{
-		Email: in.Email, Name: in.Name, Password: in.Password, Role: in.Role,
-	}, actor)
+	view, err := h.svc.Create(r.Context(), CreateInput(in), actor)
 	if err != nil {
 		return err
 	}
@@ -78,7 +76,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) error {
 	}
 	actor, _ := httpapi.UserFrom(r.Context())
 	view, err := h.svc.Update(r.Context(), chi.URLParam(r, "userID"),
-		UpdateInput{Name: in.Name, Email: in.Email, Role: in.Role}, actor)
+		UpdateInput(in), actor)
 	if err != nil {
 		return err
 	}

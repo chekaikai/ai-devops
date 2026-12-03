@@ -56,56 +56,6 @@ func (c *mcpClient) initialize(ctx context.Context) (mcpServerInfo, error) {
 	return info.ServerInfo, nil
 }
 
-// listTools 返回 agent 暴露的工具名称列表。
-func (c *mcpClient) listTools(ctx context.Context) ([]string, error) {
-	req := mcpRequest{JSONRPC: "2.0", ID: 2, Method: "tools/list", Params: map[string]any{}}
-	resp, err := c.roundTrip(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	var out struct {
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(resp.Result, &out); err != nil {
-		return nil, fmt.Errorf("解析 tools/list 响应失败: %w", err)
-	}
-	names := make([]string, 0, len(out.Tools))
-	for _, t := range out.Tools {
-		names = append(names, t.Name)
-	}
-	return names, nil
-}
-
-// callTool 调用一个工具并返回其文本结果（不解析结构化 content，仅取文本）。
-func (c *mcpClient) callTool(ctx context.Context, name string, args map[string]any) (string, error) {
-	req := mcpRequest{
-		JSONRPC: "2.0", ID: 3, Method: "tools/call",
-		Params: map[string]any{"name": name, "arguments": args},
-	}
-	resp, err := c.roundTrip(ctx, req)
-	if err != nil {
-		return "", err
-	}
-	var out struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(resp.Result, &out); err != nil {
-		return "", fmt.Errorf("解析 tools/call 响应失败: %w", err)
-	}
-	var sb strings.Builder
-	for _, c := range out.Content {
-		if c.Type == "text" {
-			sb.WriteString(c.Text)
-		}
-	}
-	return sb.String(), nil
-}
-
 type mcpRequest struct {
 	JSONRPC string         `json:"jsonrpc"`
 	ID      int            `json:"id"`

@@ -196,6 +196,34 @@ func (r *Repository) FindDeployment(ctx context.Context, id string) (*Deployment
 	return &row, nil
 }
 
+// DeploymentExists 只判断下发记录是否存在，不读取 output。
+func (r *Repository) DeploymentExists(ctx context.Context, id string) (bool, error) {
+	var one int
+	err := r.db.QueryRowContext(ctx, `SELECT 1 FROM config_deployments WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("查询下发记录失败: %w", err)
+	}
+	return true, nil
+}
+
+// DeploymentOutputFrom 返回下发状态与从第 offset 个字符开始的输出片段（offset 从 0 开始）。
+// SSE 轮询用它只取新增日志，避免每 400ms 重读整份 output。
+func (r *Repository) DeploymentOutputFrom(ctx context.Context, id string, offset int) (string, string, bool, error) {
+	const q = `SELECT status, SUBSTRING(output, ?) FROM config_deployments WHERE id = ?`
+	var status, chunk string
+	err := r.db.QueryRowContext(ctx, q, offset+1, id).Scan(&status, &chunk)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, fmt.Errorf("查询下发日志失败: %w", err)
+	}
+	return status, chunk, true, nil
+}
+
 // ListDeployments 返回某配置项最近的下发记录。
 func (r *Repository) ListDeployments(ctx context.Context, configID string, limit int) ([]DeploymentRow, error) {
 	if limit <= 0 {

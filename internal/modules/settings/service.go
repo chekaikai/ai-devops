@@ -11,25 +11,11 @@ import (
 )
 
 // 配置键名常量。
+//
+// 只保留「真的会生效」的键：早年的 adapter_mode / metrics_backend /
+// access_token_ttl 等配置只是落库展示，运行时其实读的是环境变量，
+// 改了没有任何效果。这类「假开关」已经移除，避免运维误以为改了配置。
 const (
-	// 系统运行
-	KeyAdapterMode      = "adapter_mode"
-	KeyMetricsBackend   = "metrics_backend"
-	KeyConfigDeployMode = "config_deploy_backend"
-	KeyPlatformBuild    = "platform_build"
-
-	// 平台信息
-	KeyPlatformName = "platform_name"
-	KeyPlatformLogo = "platform_logo"
-	KeyDefaultEnv   = "default_env"
-	KeyLanguage     = "language"
-
-	// 安全 / 鉴权
-	KeyAccessTokenTTL      = "access_token_ttl"
-	KeyRefreshTokenTTLDays = "refresh_token_ttl_days"
-	KeyAllowRegistration   = "allow_registration"
-	KeyCORSOrigins         = "cors_origins"
-
 	// 通知 / 告警
 	KeyWebhookURL = "webhook_url"
 	KeySMTPHost   = "smtp_host"
@@ -39,6 +25,14 @@ const (
 	KeySMTPFrom   = "smtp_from"
 	KeySMTPTo     = "smtp_to"
 	KeyWecomBot   = "wecom_bot_key"
+	KeyWecomHook  = "wecom_webhook"
+	KeyDingHook   = "dingtalk_webhook"
+	KeyDingSecret = "dingtalk_secret"
+	KeyFeishuHook = "feishu_webhook"
+
+	// 自动巡检：开关 + 间隔（分钟）。
+	KeyAIOpsAutoEnabled  = "aiops_auto_enabled"
+	KeyAIOpsScanInterval = "aiops_scan_interval"
 )
 
 // Definition 描述一个配置项如何展示与校验。
@@ -59,50 +53,59 @@ type Group struct {
 	Fields []Definition `json:"fields"`
 }
 
-// Groups 定义四类配置的元数据。
+// Groups 定义当前仍然生效的配置分组。
+//
+// 界面语言已移到右上角账户菜单，设置页只保留通知渠道
+// （notify 模块每次发送前读这份配置）。
 var Groups = []Group{
 	{
-		Key:   "runtime",
-		Label: "系统运行",
+		Key:   "email",
+		Label: "邮件通知（QQ / 163 邮箱）",
 		Fields: []Definition{
-			{Key: KeyAdapterMode, Label: "适配器模式", Description: "mock 为模拟数据，real 为真实执行（需补齐外部系统配置）", Kind: "select", Options: []string{"mock", "real"}, Default: "mock"},
-			{Key: KeyMetricsBackend, Label: "指标数据源", Description: "auto 自动探测，可强制指定 mock / prometheus / ssh", Kind: "select", Options: []string{"auto", "mock", "prometheus", "ssh"}, Default: "auto"},
-			{Key: KeyConfigDeployMode, Label: "配置下发后端", Description: "ansible / ssh 直连 / mock 模拟", Kind: "select", Options: []string{"ansible", "ssh", "mock"}, Default: "mock"},
-			{Key: KeyPlatformBuild, Label: "平台内构建", Description: "kaniko 走平台级 CI/CD，off 回落 Jenkins/mock", Kind: "select", Options: []string{"off", "kaniko"}, Default: "off"},
-		},
-	},
-	{
-		Key:   "platform",
-		Label: "平台信息",
-		Fields: []Definition{
-			{Key: KeyPlatformName, Label: "平台名称", Description: "显示在登录页与侧边栏", Kind: "text", Default: "devops运维平台"},
-			{Key: KeyPlatformLogo, Label: "平台 Logo 文字", Description: "侧边栏 Logo 角标里的短文字", Kind: "text", Default: "OP"},
-			{Key: KeyDefaultEnv, Label: "默认环境", Description: "新建发布时预选的环境", Kind: "text", Default: "prod"},
-			{Key: KeyLanguage, Label: "界面语言", Description: "平台界面显示语言", Kind: "select", Options: []string{"中文", "English"}, Default: "中文"},
-		},
-	},
-	{
-		Key:   "security",
-		Label: "安全 / 鉴权",
-		Fields: []Definition{
-			{Key: KeyAccessTokenTTL, Label: "访问令牌有效期", Description: "Access Token 有效期，形如 15m / 1h", Kind: "text", Default: "15m"},
-			{Key: KeyRefreshTokenTTLDays, Label: "刷新令牌有效期(天)", Description: "Refresh Token 可续期的天数", Kind: "number", Default: "7"},
-			{Key: KeyAllowRegistration, Label: "允许注册", Description: "是否开放自助注册", Kind: "switch", Default: "false"},
-			{Key: KeyCORSOrigins, Label: "CORS 白名单", Description: "逗号分隔的允许来源", Kind: "text", Default: "http://localhost:8081,http://localhost:5174"},
-		},
-	},
-	{
-		Key:   "notify",
-		Label: "通知 / 告警",
-		Fields: []Definition{
-			{Key: KeyWebhookURL, Label: "Webhook 地址", Description: "发布/告警事件推送的 HTTP 回调", Kind: "text", Default: ""},
-			{Key: KeySMTPHost, Label: "SMTP 服务器", Description: "邮件告警的发件服务器", Kind: "text", Default: ""},
-			{Key: KeySMTPPort, Label: "SMTP 端口", Description: "通常 465(SSL) 或 587", Kind: "number", Default: "587"},
-			{Key: KeySMTPUser, Label: "SMTP 账号", Description: "发件账号", Kind: "text", Default: ""},
-			{Key: KeySMTPPass, Label: "SMTP 密码", Description: "发件密码（加密存储，不回传）", Kind: "password", Default: "", Secret: true},
-			{Key: KeySMTPFrom, Label: "发件人", Description: "告警邮件的 From 地址", Kind: "text", Default: ""},
+			{Key: KeySMTPHost, Label: "SMTP 服务器", Description: "QQ 邮箱填 smtp.qq.com；163 填 smtp.163.com", Kind: "text", Default: ""},
+			{Key: KeySMTPPort, Label: "SMTP 端口", Description: "QQ/163 邮箱通常 465(SSL)；也支持 587(STARTTLS)", Kind: "number", Default: "465"},
+			{Key: KeySMTPUser, Label: "SMTP 账号", Description: "完整邮箱地址，如 123456@qq.com", Kind: "text", Default: ""},
+			{Key: KeySMTPPass, Label: "SMTP 授权码", Description: "QQ/163 邮箱需使用「授权码」，不是登录密码（加密存储）", Kind: "password", Default: "", Secret: true},
+			{Key: KeySMTPFrom, Label: "发件人", Description: "告警邮件 From，一般与 SMTP 账号一致", Kind: "text", Default: ""},
 			{Key: KeySMTPTo, Label: "收件人", Description: "告警邮件接收地址，多个用逗号分隔", Kind: "text", Default: ""},
-			{Key: KeyWecomBot, Label: "企业微信机器人 Key", Description: "群机器人 Webhook 的 key 部分（加密存储）", Kind: "password", Default: "", Secret: true},
+		},
+	},
+	{
+		Key:   "wecom",
+		Label: "企业微信机器人",
+		Fields: []Definition{
+			{Key: KeyWecomHook, Label: "Webhook 地址", Description: "群机器人完整 Webhook（加密存储）", Kind: "password", Default: "", Secret: true},
+			{Key: KeyWecomBot, Label: "机器人 Key（兼容旧配置）", Description: "只填 key 也可，平台会拼成企业微信 Webhook", Kind: "password", Default: "", Secret: true},
+		},
+	},
+	{
+		Key:   "dingtalk",
+		Label: "钉钉机器人",
+		Fields: []Definition{
+			{Key: KeyDingHook, Label: "Webhook 地址", Description: "钉钉群机器人完整 Webhook（加密存储）", Kind: "password", Default: "", Secret: true},
+			{Key: KeyDingSecret, Label: "加签密钥", Description: "安全设置选「加签」时填写；不填则按关键词模式发送", Kind: "password", Default: "", Secret: true},
+		},
+	},
+	{
+		Key:   "feishu",
+		Label: "飞书机器人",
+		Fields: []Definition{
+			{Key: KeyFeishuHook, Label: "Webhook 地址", Description: "飞书群机器人完整 Webhook（加密存储）", Kind: "password", Default: "", Secret: true},
+		},
+	},
+	{
+		Key:   "inspection",
+		Label: "自动巡检",
+		Fields: []Definition{
+			{Key: KeyAIOpsAutoEnabled, Label: "自动巡检开关", Description: "打开后按下方间隔自动巡检并推送告警", Kind: "switch", Default: "true"},
+			{Key: KeyAIOpsScanInterval, Label: "巡检间隔（分钟）", Description: "平台每隔多少分钟自动巡检一次。修改后约 30 秒生效", Kind: "number", Default: "5"},
+		},
+	},
+	{
+		Key:   "webhook",
+		Label: "通用 Webhook",
+		Fields: []Definition{
+			{Key: KeyWebhookURL, Label: "Webhook 地址", Description: "发布/告警事件以 JSON POST 推送到该地址", Kind: "text", Default: ""},
 		},
 	},
 }

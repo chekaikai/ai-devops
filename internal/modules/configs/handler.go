@@ -3,8 +3,10 @@ package configs
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -13,7 +15,12 @@ import (
 	"github.com/pcxx/ops-platform/internal/identity"
 )
 
-var validEnvs = map[string]bool{"prod": true, "staging": true, "test": true}
+var envPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func validEnv(env string) bool {
+	return envPattern.MatchString(strings.ToLower(strings.TrimSpace(env)))
+}
+
 var validFormats = map[string]bool{"yaml": true, "env": true, "ini": true, "json": true}
 
 // Handler 是配置管理的 HTTP 入口。
@@ -67,7 +74,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 		Env:       strings.TrimSpace(q.Get("env")),
 		Keyword:   strings.TrimSpace(q.Get("keyword")),
 	}
-	if filter.Env != "" && !validEnvs[filter.Env] {
+	if filter.Env != "" && !validEnv(filter.Env) {
 		return apperr.Validation("env 只能是 prod / staging / test", nil)
 	}
 	if len(filter.Keyword) > 64 {
@@ -107,7 +114,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	if strings.TrimSpace(req.ServiceID) == "" {
 		problems = append(problems, "请选择服务")
 	}
-	if !validEnvs[req.Env] {
+	if !validEnv(req.Env) {
 		problems = append(problems, "环境只能是 prod / staging / test")
 	}
 	name := strings.TrimSpace(req.Name)
@@ -182,8 +189,12 @@ func (h *Handler) deploymentDetail(w http.ResponseWriter, r *http.Request) error
 // 并且不需要为配置下发再建一张事件表。
 func (h *Handler) deploymentStream(w http.ResponseWriter, r *http.Request) error {
 	deploymentID := chi.URLParam(r, "deploymentID")
-	if _, err := h.svc.DeploymentDetail(r.Context(), deploymentID); err != nil {
+	exists, err := h.svc.DeploymentExists(r.Context(), deploymentID)
+	if err != nil {
 		return err
+	}
+	if !exists {
+		return apperr.NotFound("下发记录")
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -200,7 +211,8 @@ func (h *Handler) deploymentStream(w http.ResponseWriter, r *http.Request) error
 	fmt.Fprint(w, "retry: 3000\n\n")
 	flusher.Flush()
 
-	sent := 0
+	sent := 0     // 已发送的字符数（对应 MySQL CHAR_LENGTH 的计数口径）
+	pending := "" // 尚未遇到换行的半行，留到下一轮拼接
 	poll := time.NewTicker(400 * time.Millisecond)
 	defer poll.Stop()
 	heartbeat := time.NewTicker(15 * time.Second)
@@ -216,24 +228,28 @@ func (h *Handler) deploymentStream(w http.ResponseWriter, r *http.Request) error
 			flusher.Flush()
 
 		case <-poll.C:
-			brief, err := h.svc.DeploymentDetail(r.Context(), deploymentID)
-			if err != nil {
+			status, chunk, found, err := h.svc.DeploymentOutputFrom(r.Context(), deploymentID, sent)
+			if err != nil || !found {
 				return nil
 			}
-
-			var lines []string
-			if brief.Output != "" {
-				lines = strings.Split(brief.Output, "\n")
+			if chunk != "" {
+				sent += utf8.RuneCountInString(chunk)
+				pending += chunk
+				lines := strings.Split(pending, "\n")
+				// 最后一段可能被截断，等下一轮补齐再发。
+				pending = lines[len(lines)-1]
+				for _, line := range lines[:len(lines)-1] {
+					fmt.Fprintf(w, "data: {\"type\":\"config.line\",\"deploymentId\":%q,\"line\":%q}\n\n", deploymentID, line)
+				}
+				flusher.Flush()
 			}
-			for _, line := range lines[min(sent, len(lines)):] {
-				fmt.Fprintf(w, "data: {\"type\":\"config.line\",\"deploymentId\":%q,\"line\":%q}\n\n", deploymentID, line)
-			}
-			sent = len(lines)
-			flusher.Flush()
 
-			if brief.Status == "success" || brief.Status == "failed" {
+			if status == "success" || status == "failed" {
+				if pending != "" {
+					fmt.Fprintf(w, "data: {\"type\":\"config.line\",\"deploymentId\":%q,\"line\":%q}\n\n", deploymentID, pending)
+				}
 				fmt.Fprintf(w, "data: {\"type\":\"config.finished\",\"deploymentId\":%q,\"status\":%q}\n\n",
-					deploymentID, brief.Status)
+					deploymentID, status)
 				flusher.Flush()
 				return nil
 			}

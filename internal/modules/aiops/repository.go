@@ -109,6 +109,19 @@ func (r *Repository) List(ctx context.Context, f Filter) ([]Finding, int, error)
 	return out, total, rows.Err()
 }
 
+// FindByID 查询单条发现项，不存在时返回 (nil, nil)。
+func (r *Repository) FindByID(ctx context.Context, id string) (*Finding, error) {
+	row := r.db.QueryRowContext(ctx, `SELECT `+columns+` FROM aiops_findings WHERE id = ?`, id)
+	item, err := scanFinding(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
 func (r *Repository) OpenFingerprints(ctx context.Context) (map[string]Finding, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+columns+` FROM aiops_findings WHERE status != ?`, StatusResolved)

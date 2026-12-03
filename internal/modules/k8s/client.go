@@ -563,6 +563,30 @@ func (c *Client) Events(ctx context.Context, namespace string) ([]EventView, err
 }
 
 // Scale 走 merge patch 改 replicas，是 K8s 官方 kubectl scale 的等价调用。
+// ScaleWorkload 按工作负载类型扩缩容（Deployment / StatefulSet 通用）。
+// 用 merge patch 直接改 spec.replicas，不依赖 scale 子资源的 RBAC。
+func (c *Client) ScaleWorkload(ctx context.Context, kind, namespace, name string, replicas int) error {
+	if replicas < 0 || replicas > 200 {
+		return fmt.Errorf("副本数必须在 0-200 之间")
+	}
+	path, err := workloadPath(kind, namespace, name)
+	if err != nil {
+		return err
+	}
+	body := map[string]any{"spec": map[string]any{"replicas": replicas}}
+	resp, err := c.http.DoWithContentType(ctx, "PATCH", path, body, "application/merge-patch+json")
+	if err != nil {
+		return err
+	}
+	if resp.Status == 403 {
+		return fmt.Errorf("RBAC 权限不足：当前 Token 不能 patch %s 的副本数", workloadKindLabel(kind))
+	}
+	if err := resp.EnsureOK("调整副本数"); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (c *Client) Scale(ctx context.Context, namespace, name string, replicas int) error {
 	if replicas < 0 || replicas > 200 {
 		return fmt.Errorf("副本数必须在 0-200 之间")
@@ -582,7 +606,9 @@ func (c *Client) Scale(ctx context.Context, namespace, name string, replicas int
 // RolloutStatus 是发布流水线判断「新版本是否已经接管流量」的依据。
 // 比只看 readyReplicas 更严格：还要确认控制器已观察到这次变更（observedGeneration）。
 type RolloutStatus struct {
-	Generation         int      `json:"generation"`
+	Generation int `json:"generation"`
+	// SpecReplicas 是 spec.replicas（期望副本数），用来识别「被缩到 0 的服务」。
+	SpecReplicas       int      `json:"specReplicas"`
 	ObservedGeneration int      `json:"observedGeneration"`
 	Replicas           int      `json:"replicas"`
 	UpdatedReplicas    int      `json:"updatedReplicas"`
@@ -683,6 +709,7 @@ func (c *Client) RolloutStatus(ctx context.Context, kind, namespace, name, conta
 	if err := resp.JSON(&payload); err != nil {
 		return RolloutStatus{}, err
 	}
+	specReplicas := payload.Spec.Replicas
 	image, first := "", ""
 	for _, ct := range payload.Spec.Template.Spec.Containers {
 		if first == "" {
@@ -706,7 +733,8 @@ func (c *Client) RolloutStatus(ctx context.Context, kind, namespace, name, conta
 	}
 	return RolloutStatus{
 		Generation: payload.Metadata.Generation, ObservedGeneration: payload.Status.ObservedGeneration,
-		Replicas: replicas, UpdatedReplicas: payload.Status.UpdatedReplicas,
+		SpecReplicas: specReplicas,
+		Replicas:     replicas, UpdatedReplicas: payload.Status.UpdatedReplicas,
 		ReadyReplicas: payload.Status.ReadyReplicas, AvailableReplicas: payload.Status.AvailableReplicas,
 		Image: image, Container: first, Conditions: conditions,
 	}, nil
@@ -1440,7 +1468,7 @@ func (c *Client) DeploymentYAML(ctx context.Context, namespace, name string) (st
 		return "", err
 	}
 	if resp.Status == 404 {
-		return "", fmt.Errorf("Deployment %s/%s 不存在", namespace, name)
+		return "", fmt.Errorf("deployment %s/%s 不存在", namespace, name)
 	}
 	if err := resp.EnsureOK("读取 Deployment YAML"); err != nil {
 		return "", err
@@ -1494,7 +1522,7 @@ func (c *Client) podLogs(ctx context.Context, namespace, pod, container string, 
 		return "", fmt.Errorf("读取日志失败：请确认 Pod 名称与容器名（多容器 Pod 必须指定容器）")
 	}
 	if resp.Status == 404 {
-		return "", fmt.Errorf("Pod %s/%s 不存在", namespace, pod)
+		return "", fmt.Errorf("pod %s/%s 不存在", namespace, pod)
 	}
 	if err := resp.EnsureOK("读取 Pod 日志"); err != nil {
 		return "", err
@@ -1595,7 +1623,7 @@ func (c *Client) CreateJob(ctx context.Context, spec JobSpec) error {
 		return fmt.Errorf("RBAC 权限不足：当前 Token 不能创建 Job（需要 create jobs 权限）")
 	}
 	if resp.Status == 409 {
-		return fmt.Errorf("Job %s 已存在（同名构建可能正在运行）", spec.Name)
+		return fmt.Errorf("job %s 已存在（同名构建可能正在运行）", spec.Name)
 	}
 	return resp.EnsureOK("创建构建 Job")
 }
@@ -1706,12 +1734,12 @@ func (c *Client) StreamLogs(ctx context.Context, namespace, pod, container strin
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == 404 {
-		return fmt.Errorf("Pod %s/%s 尚未就绪或不存在", namespace, pod)
+		return fmt.Errorf("pod %s/%s 尚未就绪或不存在", namespace, pod)
 	}
 	// 204 = 容器已创建但还没有输出（构建刚启动时很常见）。
 	// 必须当成「尚未就绪」让上层重试，否则一次 204 就会让整个构建判定为失败。
 	if resp.StatusCode == http.StatusNoContent {
-		return fmt.Errorf("Pod %s/%s 尚未就绪：容器还没有输出日志", namespace, pod)
+		return fmt.Errorf("pod %s/%s 尚未就绪：容器还没有输出日志", namespace, pod)
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))

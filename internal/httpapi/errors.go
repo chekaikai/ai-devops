@@ -23,15 +23,16 @@ const (
 )
 
 var (
-	NotFound     = apperr.NotFound
-	Conflict     = apperr.Conflict
-	Unauthorized = apperr.Unauthorized
-	TokenExpired = apperr.TokenExpired
-	Forbidden    = apperr.Forbidden
-	StateInvalid = apperr.StateInvalid
-	Validation   = apperr.Validation
-	Upstream     = apperr.Upstream
-	RateLimited  = apperr.RateLimited
-	Internal     = apperr.Internal
-	AsError      = apperr.AsError
+	NotFound        = apperr.NotFound
+	Conflict        = apperr.Conflict
+	Unauthorized    = apperr.Unauthorized
+	TokenExpired    = apperr.TokenExpired
+	Forbidden       = apperr.Forbidden
+	StateInvalid    = apperr.StateInvalid
+	Validation      = apperr.Validation
+	Upstream        = apperr.Upstream
+	RateLimited     = apperr.RateLimited
+	PayloadTooLarge = apperr.PayloadTooLarge
+	Internal        = apperr.Internal
+	AsError         = apperr.AsError
 )

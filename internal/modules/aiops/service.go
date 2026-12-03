@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/pcxx/ops-platform/internal/apperr"
@@ -14,18 +15,27 @@ import (
 )
 
 // RunResult 是一次巡检的摘要，界面上直接显示「本轮扫了多少、新增几条」。
+type HostService struct {
+	Host     string   `json:"host"`
+	IP       string   `json:"ip"`
+	Source   string   `json:"source"`
+	Services []string `json:"services"`
+}
+
 type RunResult struct {
-	Engine     string     `json:"engine"`
-	Scanned    int        `json:"scanned"`
-	NewCount   int        `json:"newCount"`
-	Resolved   int64      `json:"resolved"`
-	DurationMS int64      `json:"durationMs"`
-	Warnings   []string   `json:"warnings"`
-	Findings   []Finding  `json:"findings"`
-	Rules      Thresholds `json:"rules"`
-	LLMEnabled bool       `json:"llmEnabled"`
-	LLMModel   string     `json:"llmModel"`
-	LastRunAt  string     `json:"lastRunAt"`
+	Engine       string        `json:"engine"`
+	Categories   []string      `json:"categories"`
+	HostServices []HostService `json:"hostServices"`
+	Scanned      int           `json:"scanned"`
+	NewCount     int           `json:"newCount"`
+	Resolved     int64         `json:"resolved"`
+	DurationMS   int64         `json:"durationMs"`
+	Warnings     []string      `json:"warnings"`
+	Findings     []Finding     `json:"findings"`
+	Rules        Thresholds    `json:"rules"`
+	LLMEnabled   bool          `json:"llmEnabled"`
+	LLMModel     string        `json:"llmModel"`
+	LastRunAt    string        `json:"lastRunAt"`
 }
 
 type Service struct {
@@ -37,7 +47,8 @@ type Service struct {
 	audit  *audit.Repository
 	log    *slog.Logger
 
-	notifier Notifier
+	notifier     Notifier
+	hostServices func(ctx context.Context) ([]HostService, error)
 
 	lastRun *RunResult
 }
@@ -46,6 +57,22 @@ type Service struct {
 // 空实现时巡检仍正常工作，只是不推送通知。
 type Notifier interface {
 	SendEvent(ctx context.Context, ev Event)
+}
+
+// ReportNotifier 是可选能力：实现后，巡检结束会额外推送一份汇总报告。
+type ReportNotifier interface {
+	SendReport(ctx context.Context, rep Report)
+}
+
+// Report 是一次巡检的汇总，供邮件 / 飞书 / 企业微信 / 钉钉推送。
+type Report struct {
+	GeneratedAt string
+	Engine      string
+	Scanned     int
+	NewCount    int
+	Resolved    int64
+	DurationMS  int64
+	Findings    []Event
 }
 
 // Event 是一条告警通知事件。
@@ -74,6 +101,11 @@ func (s *Service) SetAgentService(agents *AgentService) {
 // SetNotifier 注入告警通知器。为空时巡检不推送通知。
 func (s *Service) SetNotifier(n Notifier) {
 	s.notifier = n
+}
+
+// SetHostServicesProvider 注入「主机上部署了哪些服务」的采集器。
+func (s *Service) SetHostServicesProvider(fn func(ctx context.Context) ([]HostService, error)) {
+	s.hostServices = fn
 }
 
 // resolveAnalyzer 决定本轮巡检用哪个 LLM：
@@ -134,10 +166,37 @@ func (s *Service) SetStatus(ctx context.Context, id, status string, actor identi
 	return Finding{}, apperr.NotFound("发现项")
 }
 
+var allCategories = map[string]bool{"host": true, "k8s": true, "release": true, "monitoring": true, "service": true}
+
+func normalizeCategories(in []string) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range in {
+		c = strings.ToLower(strings.TrimSpace(c))
+		if c == "" || c == "all" {
+			return map[string]bool{}
+		}
+		if allCategories[c] {
+			out[c] = true
+		}
+	}
+	return out
+}
+
+func categoryList(sel map[string]bool) []string {
+	if len(sel) == 0 {
+		return []string{"host", "k8s", "release", "monitoring", "service"}
+	}
+	out := make([]string, 0, len(sel))
+	for k := range sel {
+		out = append(out, k)
+	}
+	return out
+}
+
 // Run 执行一次完整巡检：采信号 → 规则判定 → 可选 LLM 增强 → 落库 → 收敛消失的告警。
 //
 // 幂等性由 fingerprint 保证：同一问题反复巡检只更新数值与时间，不会刷出一堆重复卡片。
-func (s *Service) Run(ctx context.Context, useLLM bool) (RunResult, error) {
+func (s *Service) Run(ctx context.Context, useLLM bool, categories []string) (RunResult, error) {
 	start := time.Now()
 
 	analyzer, llmModel := s.resolveAnalyzer(ctx)
@@ -153,6 +212,16 @@ func (s *Service) Run(ctx context.Context, useLLM bool) (RunResult, error) {
 	findings, warnings, err := s.engine.Evaluate(ctx, sig)
 	if err != nil {
 		return RunResult{}, err
+	}
+	selected := normalizeCategories(categories)
+	if len(selected) > 0 {
+		filtered := make([]Finding, 0, len(findings))
+		for _, f := range findings {
+			if selected[f.Category] {
+				filtered = append(filtered, f)
+			}
+		}
+		findings = filtered
 	}
 
 	if useLLM && analyzer != nil {
@@ -209,7 +278,7 @@ func (s *Service) Run(ctx context.Context, useLLM bool) (RunResult, error) {
 	}
 
 	result := RunResult{
-		Engine: engineName, Scanned: len(findings), NewCount: newCount,
+		Engine: engineName, Categories: categoryList(selected), Scanned: len(findings), NewCount: newCount,
 		Resolved: resolved, DurationMS: time.Since(start).Milliseconds(),
 		Warnings: warnings, Findings: findings, Rules: s.engine.Rules(),
 		LLMEnabled: analyzer != nil, LLMModel: llmModel,
@@ -218,7 +287,38 @@ func (s *Service) Run(ctx context.Context, useLLM bool) (RunResult, error) {
 	if !result.LLMEnabled {
 		result.LLMModel = ""
 	}
+	if s.hostServices != nil && (len(selected) == 0 || selected["service"]) {
+		invCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		if inv, err := s.hostServices(invCtx); err == nil {
+			result.HostServices = inv
+		} else {
+			result.Warnings = append(result.Warnings, "主机服务清单采集失败："+err.Error())
+		}
+		cancel()
+	}
 	s.lastRun = &result
+	// 巡检结束推送汇总报告：有新增或恢复时才发，避免每轮空巡检都打扰。
+	if s.notifier != nil && (newCount > 0 || resolved > 0) {
+		if rn, ok := s.notifier.(ReportNotifier); ok {
+			events := make([]Event, 0, len(findings))
+			for _, item := range findings {
+				events = append(events, Event{
+					Title: item.Title, Severity: item.Severity, Target: item.Target,
+					Evidence: item.Evidence, Suggestion: item.Suggestion,
+				})
+			}
+			rep := Report{
+				GeneratedAt: result.LastRunAt, Engine: engineName, Scanned: result.Scanned,
+				NewCount: result.NewCount, Resolved: result.Resolved,
+				DurationMS: result.DurationMS, Findings: events,
+			}
+			go func() {
+				rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				rn.SendReport(rctx, rep)
+			}()
+		}
+	}
 	return result, nil
 }
 
@@ -228,16 +328,9 @@ func (s *Service) AnalyzeOne(ctx context.Context, id string, actor identity.User
 	if analyzer == nil {
 		return Finding{}, apperr.StateInvalid("未配置自定义模型，也未配置 AIOPS_LLM_BASE_URL / AIOPS_LLM_API_KEY，当前仅提供规则引擎分析")
 	}
-	items, _, err := s.repo.List(ctx, Filter{Limit: 200})
+	target, err := s.repo.FindByID(ctx, id)
 	if err != nil {
 		return Finding{}, err
-	}
-	var target *Finding
-	for i := range items {
-		if items[i].ID == id {
-			target = &items[i]
-			break
-		}
 	}
 	if target == nil {
 		return Finding{}, apperr.NotFound("发现项")

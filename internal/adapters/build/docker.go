@@ -53,7 +53,7 @@ func (d *DockerBuilder) Run(ctx context.Context, spec ports.BuildSpec, sink func
 	buildCtx, cancel := context.WithTimeout(ctx, d.Timeout)
 	defer cancel()
 
-	sink(fmt.Sprintf("构建方式：本机 Docker（docker build，供虚拟机部署）"))
+	sink("构建方式：本机 Docker（docker build，供虚拟机部署）")
 	sink(fmt.Sprintf("代码源：%s（分支 %s）", redactURL(spec.RepoURL), orDefault(spec.Branch, "master")))
 
 	// 1. clone 代码到临时目录。

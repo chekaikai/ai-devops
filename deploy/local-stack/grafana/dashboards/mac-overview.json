@@ -1,0 +1,397 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "graphTooltip": 1,
+  "panels": [
+    {
+      "type": "stat",
+      "title": "CPU 使用率",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "100 - avg(rate(node_cpu_seconds_total{job=\"mac-host\",host=~\"$host\",mode=\"idle\"}[5m])) * 100",
+          "legendFormat": "CPU"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 90
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "内存使用率",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "(node_memory_active_bytes{job=\"mac-host\",host=~\"$host\"} + node_memory_internal_bytes{job=\"mac-host\",host=~\"$host\"} + node_memory_compressed_bytes{job=\"mac-host\",host=~\"$host\"}) / mac_memory_total_bytes{job=\"mac-host\",host=~\"$host\"} * 100",
+          "legendFormat": "Memory"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 75
+              },
+              {
+                "color": "red",
+                "value": 90
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "系统运行时长",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "time() - node_boot_time_seconds{job=\"mac-host\",host=~\"$host\"}",
+          "legendFormat": "uptime"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "1 分钟负载",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "node_load1{job=\"mac-host\",host=~\"$host\"}",
+          "legendFormat": "load1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "CPU 各模式使用率",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "avg by (mode) (rate(node_cpu_seconds_total{job=\"mac-host\",host=~\"$host\",mode!=\"idle\"}[5m])) * 100",
+          "legendFormat": "{{mode}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "负载（1/5/15 分钟）",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "node_load1{job=\"mac-host\",host=~\"$host\"}",
+          "legendFormat": "load1"
+        },
+        {
+          "expr": "node_load5{job=\"mac-host\",host=~\"$host\"}",
+          "legendFormat": "load5"
+        },
+        {
+          "expr": "node_load15{job=\"mac-host\",host=~\"$host\"}",
+          "legendFormat": "load15"
+        }
+      ]
+    },
+    {
+      "type": "bargauge",
+      "title": "磁盘使用率（按挂载点）",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "(1 - node_filesystem_avail_bytes{job=\"mac-host\",host=~\"$host\",fstype!~\"devfs|tmpfs\"} / node_filesystem_size_bytes{job=\"mac-host\",host=~\"$host\",fstype!~\"devfs|tmpfs\"}) * 100",
+          "legendFormat": "{{mountpoint}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "网络流量",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "rate(node_network_receive_bytes_total{job=\"mac-host\",host=~\"$host\",device!~\"lo0\"}[5m])",
+          "legendFormat": "rx {{device}}"
+        },
+        {
+          "expr": "rate(node_network_transmit_bytes_total{job=\"mac-host\",host=~\"$host\",device!~\"lo0\"}[5m])",
+          "legendFormat": "tx {{device}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "CPU 每核心使用率",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "100 - rate(node_cpu_seconds_total{job=\"mac-host\",host=~\"$host\",mode=\"idle\"}[5m]) * 100",
+          "legendFormat": "cpu {{cpu}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "磁盘 I/O",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "rate(node_disk_read_bytes_total{job=\"mac-host\",host=~\"$host\"}[5m])",
+          "legendFormat": "read {{device}}"
+        },
+        {
+          "expr": "rate(node_disk_written_bytes_total{job=\"mac-host\",host=~\"$host\"}[5m])",
+          "legendFormat": "write {{device}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Swap 使用率",
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 30
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "node_memory_swap_used_bytes{job=\"mac-host\",host=~\"$host\"} / node_memory_swap_total_bytes{job=\"mac-host\",host=~\"$host\"} * 100",
+          "legendFormat": "swap"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 30
+              },
+              {
+                "color": "red",
+                "value": 60
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "网络错误 / 丢弃",
+      "gridPos": {
+        "h": 6,
+        "w": 18,
+        "x": 6,
+        "y": 30
+      },
+      "datasource": null,
+      "targets": [
+        {
+          "expr": "rate(node_network_receive_errs_total{job=\"mac-host\",host=~\"$host\",device!~\"lo0\"}[5m])",
+          "legendFormat": "rx err {{device}}"
+        },
+        {
+          "expr": "rate(node_network_transmit_errs_total{job=\"mac-host\",host=~\"$host\",device!~\"lo0\"}[5m])",
+          "legendFormat": "tx err {{device}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps"
+        }
+      }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "mac",
+    "node-exporter"
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "host",
+        "label": "主机",
+        "type": "query",
+        "datasource": null,
+        "query": "label_values(up{job=\"mac-host\"}, host)",
+        "definition": "up{job=\"mac-host\"}",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": []
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "Mac 主机监控",
+  "uid": "mac-overview",
+  "version": 1
+}

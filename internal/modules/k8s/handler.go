@@ -56,6 +56,7 @@ func (h *Handler) Routes() chi.Router {
 
 type clusterRequest struct {
 	Name             string `json:"name"`
+	Description      string `json:"description"`
 	APIServer        string `json:"apiServer"`
 	AuthType         string `json:"authType"`
 	Token            string `json:"token"`
@@ -85,11 +86,7 @@ func decodeCluster(r *http.Request) (ClusterInput, error) {
 	if err := httpapi.DecodeJSON(r, &in); err != nil {
 		return ClusterInput{}, err
 	}
-	return ClusterInput{
-		Name: in.Name, APIServer: in.APIServer, AuthType: in.AuthType,
-		Token: in.Token, Kubeconfig: in.Kubeconfig, CACert: in.CACert,
-		SkipTLSVerify: in.SkipTLSVerify, DefaultNamespace: in.DefaultNamespace, Enabled: in.Enabled,
-	}, nil
+	return ClusterInput(in), nil
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {

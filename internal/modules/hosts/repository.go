@@ -109,14 +109,25 @@ func (r *Repository) List(ctx context.Context, f Filter) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// CountAll 用于判断「传进来的主机列表是否就是全量」，
-// 决定指标采集要不要扩大到全部主机。
-func (r *Repository) CountAll(ctx context.Context) (int, error) {
-	var n int
-	if err := r.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM hosts").Scan(&n); err != nil {
-		return 0, fmt.Errorf("统计主机数失败: %w", err)
+// ListScope 只取指标采集所需的列（名称、IP、SSH 凭据），
+// 用于按环境过滤时补齐全量采集范围，避免整表重查宽行。
+func (r *Repository) ListScope(ctx context.Context) ([]Row, error) {
+	const q = "SELECT name, ip, ssh_user, ssh_password, ssh_port FROM hosts ORDER BY name"
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("查询主机采集范围失败: %w", err)
 	}
-	return n, nil
+	defer func() { _ = rows.Close() }()
+
+	var out []Row
+	for rows.Next() {
+		var row Row
+		if err := rows.Scan(&row.Name, &row.IP, &row.SSHUser, &row.SSHPassword, &row.SSHPort); err != nil {
+			return nil, fmt.Errorf("读取主机采集范围失败: %w", err)
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }
 
 // ListByGroup 返回某个主机组下的全部主机，供配置下发（SSH 直连）定位目标。

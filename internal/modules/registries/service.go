@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -93,10 +94,33 @@ type Service struct {
 	cipher *cryptox.Cipher
 	audit  *audit.Repository
 	log    *slog.Logger
+
+	// 按仓库复用 Client：Client 既持有 HTTP 连接池，也缓存了 /v2/ 探测结果
+	// 与按 scope 签发的 token。每次操作都新建会把这些缓存全部丢掉。
+	clientMu sync.Mutex
+	clients  map[string]registryClientEntry
+}
+
+type registryClientFingerprint struct {
+	url         string
+	kind        string
+	project     string
+	username    string
+	password    string
+	demo        bool
+	insecureTLS bool
+}
+
+type registryClientEntry struct {
+	fingerprint registryClientFingerprint
+	client      *Client
 }
 
 func NewService(repo *Repository, cipher *cryptox.Cipher, auditRepo *audit.Repository, log *slog.Logger) *Service {
-	return &Service{repo: repo, cipher: cipher, audit: auditRepo, log: log}
+	return &Service{
+		repo: repo, cipher: cipher, audit: auditRepo, log: log,
+		clients: make(map[string]registryClientEntry),
+	}
 }
 
 func (s *Service) List(ctx context.Context) ([]View, error) {
@@ -246,6 +270,9 @@ func (s *Service) Delete(ctx context.Context, id string, actor identity.User) er
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return err
 	}
+	s.clientMu.Lock()
+	delete(s.clients, id)
+	s.clientMu.Unlock()
 	// 删掉默认仓库后必须补一个默认，否则发布表单会失去镜像来源。
 	if row.IsDefault {
 		if next, err := s.repo.FindDefault(ctx); err == nil && next != nil {
@@ -418,11 +445,34 @@ func splitImage(image string) (string, string) {
 }
 
 func (s *Service) client(row Row) (*Client, error) {
+	fingerprint := registryClientFingerprint{
+		url: row.URL, kind: row.Kind, project: row.Project,
+		username: row.Username, password: row.Password,
+		demo: row.Demo, insecureTLS: row.InsecureTLS,
+	}
+	if row.ID != "" {
+		s.clientMu.Lock()
+		entry, ok := s.clients[row.ID]
+		s.clientMu.Unlock()
+		if ok && entry.fingerprint == fingerprint {
+			return entry.client, nil
+		}
+	}
+
 	password, err := s.cipher.Decrypt(row.Password)
 	if err != nil {
 		return nil, err
 	}
-	return NewClient(row, password)
+	client, err := NewClient(row, password)
+	if err != nil {
+		return nil, err
+	}
+	if row.ID != "" {
+		s.clientMu.Lock()
+		s.clients[row.ID] = registryClientEntry{fingerprint: fingerprint, client: client}
+		s.clientMu.Unlock()
+	}
+	return client, nil
 }
 
 func (s *Service) mustFind(ctx context.Context, id string) (Row, error) {
@@ -505,7 +555,6 @@ func (s *Service) PushCredentialFor(ctx context.Context, registryID, image strin
 		Project:  def.Project,
 	}, nil
 }
-
 
 func (s *Service) record(ctx context.Context, actor identity.User, action, targetID, detail string) {
 	if s.audit == nil {

@@ -20,7 +20,12 @@ var hostnamePattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9.\-]{0,61}[a-zA
 // Ansible 主机组：字母数字下划线中划线，不接受点和空格。
 var groupPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$`)
 
-var validEnvs = map[string]bool{"prod": true, "staging": true, "test": true}
+var envPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// validEnv 允许用户自建环境分组，仅限制字符集。
+func validEnv(env string) bool {
+	return envPattern.MatchString(strings.ToLower(strings.TrimSpace(env)))
+}
 
 // TicketIssuer 由终端模块注入。
 //
@@ -99,7 +104,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 		Status:  strings.TrimSpace(r.URL.Query().Get("status")),
 		Keyword: strings.TrimSpace(r.URL.Query().Get("keyword")),
 	}
-	if filter.Env != "" && !validEnvs[filter.Env] {
+	if filter.Env != "" && !validEnv(filter.Env) {
 		return apperr.Validation("env 只能是 prod / staging / test", nil)
 	}
 	if filter.Status != "" && filter.Status != "online" && filter.Status != "offline" && filter.Status != "degraded" {
@@ -150,20 +155,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	actor, _ := httpapi.UserFrom(r.Context())
-	view, err := h.svc.Create(r.Context(), CreateInput{
-		Name:         req.Name,
-		IP:           req.IP,
-		Env:          req.Env,
-		Group:        req.Group,
-		OS:           req.OS,
-		CPUCores:     req.CPUCores,
-		MemMB:        req.MemMB,
-		AgentVersion: req.AgentVersion,
-		Status:       req.Status,
-		SSHUser:      req.SSHUser,
-		SSHPassword:  req.SSHPassword,
-		SSHPort:      req.SSHPort,
-	}, actor)
+	view, err := h.svc.Create(r.Context(), CreateInput(req), actor)
 	if err != nil {
 		return err
 	}
@@ -182,20 +174,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	actor, _ := httpapi.UserFrom(r.Context())
-	view, err := h.svc.Update(r.Context(), chi.URLParam(r, "hostID"), UpdateInput{
-		Name:         req.Name,
-		IP:           req.IP,
-		Env:          req.Env,
-		Group:        req.Group,
-		OS:           req.OS,
-		CPUCores:     req.CPUCores,
-		MemMB:        req.MemMB,
-		AgentVersion: req.AgentVersion,
-		Status:       req.Status,
-		SSHUser:      req.SSHUser,
-		SSHPassword:  req.SSHPassword,
-		SSHPort:      req.SSHPort,
-	}, actor)
+	view, err := h.svc.Update(r.Context(), chi.URLParam(r, "hostID"), UpdateInput(req), actor)
 	if err != nil {
 		return err
 	}
@@ -242,8 +221,7 @@ func validateCreate(req createRequest) []string {
 	var problems []string
 	problems = append(problems, validateName(req.Name)...)
 	problems = append(problems, validateIP(req.IP)...)
-	problems = append(problems, validateEnvGroup(req.Env, req.Group)...)
-	problems = append(problems, validateResources(req.CPUCores, req.MemMB)...)
+	problems = append(problems, validateEnvOnly(req.Env)...)
 	problems = append(problems, validateSSH(req.SSHUser, req.SSHPassword, req.SSHPort)...)
 
 	if req.OS != "" && len(req.OS) > 64 {
@@ -266,7 +244,7 @@ func validateUpdate(req updateRequest) []string {
 	if req.IP != nil {
 		problems = append(problems, validateIP(*req.IP)...)
 	}
-	if req.Env != nil && !validEnvs[*req.Env] {
+	if req.Env != nil && !validEnv(*req.Env) {
 		problems = append(problems, "环境只能是 prod / staging / test")
 	}
 	if req.Group != nil {
@@ -324,29 +302,11 @@ func validateIP(ip string) []string {
 	return nil
 }
 
-func validateEnvGroup(env, group string) []string {
-	var problems []string
-	if !validEnvs[env] {
-		problems = append(problems, "环境只能是 prod / staging / test")
+func validateEnvOnly(env string) []string {
+	if !validEnv(env) {
+		return []string{"环境格式不正确，只能包含小写字母、数字、下划线和中划线"}
 	}
-	trimmed := strings.TrimSpace(group)
-	if trimmed == "" {
-		problems = append(problems, "主机组不能为空")
-	} else if !groupPattern.MatchString(trimmed) {
-		problems = append(problems, "主机组只能包含字母、数字、下划线和中划线")
-	}
-	return problems
-}
-
-func validateResources(cpu, mem int) []string {
-	var problems []string
-	if cpu < 1 || cpu > 256 {
-		problems = append(problems, "CPU 核心数必须在 1-256 之间")
-	}
-	if mem < 512 || mem > 1_048_576 {
-		problems = append(problems, "内存必须在 512MB-1TB 之间")
-	}
-	return problems
+	return nil
 }
 
 func validateSSH(user, password string, port int) []string {

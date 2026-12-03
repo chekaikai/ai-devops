@@ -11,7 +11,9 @@ package cryptox
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -42,6 +44,24 @@ func New(key []byte) (*Cipher, error) {
 		return nil, fmt.Errorf("初始化 GCM 失败: %w", err)
 	}
 	return &Cipher{aead: aead}, nil
+}
+
+// DeriveKey 用 HKDF-SHA256 从主密钥派生用途独立的子密钥（32 字节）。
+//
+// 同一个 CREDENTIAL_KEY 不该既当 AES 密钥又当 HMAC 密钥：一钥两用会让
+// 某一处算法被攻破时另一处的密钥直接暴露。info 用来区分用途，
+// 主密钥相同、info 不同即得到互不相关的子密钥。
+func DeriveKey(master []byte, info string) []byte {
+	// HKDF-Extract：salt 为空时按规范使用全零块。
+	extract := hmac.New(sha256.New, make([]byte, sha256.Size))
+	extract.Write(master)
+	prk := extract.Sum(nil)
+
+	// HKDF-Expand 的第一个输出块（32 字节，正好够 AES-256 / HMAC-SHA256）。
+	expand := hmac.New(sha256.New, prk)
+	expand.Write([]byte(info))
+	expand.Write([]byte{0x01})
+	return expand.Sum(nil)
 }
 
 // Encrypt 加密并返回 `enc:v1:<base64(iv||ciphertext||tag)>`。
@@ -89,7 +109,7 @@ func (c *Cipher) Decrypt(stored string) (string, error) {
 	if err != nil {
 		// 解不开通常意味着密钥换了。此时不能静默返回空串——
 		// 那会变成「SSH 突然连不上但没有任何提示」，必须让调用方看到明确原因。
-		return "", errors.New("凭据解密失败：密钥可能已更换，请重新录入该主机的 SSH 密码")
+		return "", errors.New("凭据解密失败：密钥可能已更换，请重新录入该凭据")
 	}
 	return string(plain), nil
 }

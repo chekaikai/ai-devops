@@ -18,6 +18,7 @@ import (
 type DatasourceRow struct {
 	ID            string
 	Name          string
+	Kind          string
 	BaseURL       string
 	AuthType      string
 	Username      string
@@ -32,25 +33,25 @@ type DatasourceRow struct {
 }
 
 type PanelRow struct {
-	ID            string
-	DatasourceID  string
-	Title         string
-	Query         string
-	Unit          string
-	Kind          string
-	Span          int
-	Sort          int
-	Warn          float64
-	Crit          float64
-	CreatedAt     string
-	UpdatedAt     string
+	ID           string
+	DatasourceID string
+	Title        string
+	Query        string
+	Unit         string
+	Kind         string
+	Span         int
+	Sort         int
+	Warn         float64
+	Crit         float64
+	CreatedAt    string
+	UpdatedAt    string
 }
 
 type Repository struct{ db *store.DB }
 
 func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 
-const dsColumns = `id, name, base_url, auth_type, username, secret, is_default, enabled,
+const dsColumns = `id, name, kind, base_url, auth_type, username, secret, is_default, enabled,
 	last_status, last_checked_at, last_error, created_at, updated_at`
 
 func (r *Repository) ListDatasources(ctx context.Context) ([]DatasourceRow, error) {
@@ -96,18 +97,18 @@ func (r *Repository) FindDefaultDatasource(ctx context.Context) (*DatasourceRow,
 func (r *Repository) InsertDatasource(ctx context.Context, row DatasourceRow) error {
 	now := clock.Now()
 	const q = `INSERT INTO prom_datasources
-		(id, name, base_url, auth_type, username, secret, is_default, enabled,
+		(id, name, kind, base_url, auth_type, username, secret, is_default, enabled,
 		 last_status, last_checked_at, last_error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', ?, ?)`
-	_, err := r.db.ExecContext(ctx, q, row.ID, row.Name, row.BaseURL, row.AuthType, row.Username,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', ?, ?)`
+	_, err := r.db.ExecContext(ctx, q, row.ID, row.Name, row.Kind, row.BaseURL, row.AuthType, row.Username,
 		row.Secret, boolInt(row.IsDefault), boolInt(row.Enabled), now, now)
 	return err
 }
 
 func (r *Repository) UpdateDatasource(ctx context.Context, row DatasourceRow) error {
-	const q = `UPDATE prom_datasources SET name=?, base_url=?, auth_type=?, username=?, secret=?,
+	const q = `UPDATE prom_datasources SET name=?, kind=?, base_url=?, auth_type=?, username=?, secret=?,
 		is_default=?, enabled=?, updated_at=? WHERE id=?`
-	res, err := r.db.ExecContext(ctx, q, row.Name, row.BaseURL, row.AuthType, row.Username, row.Secret,
+	res, err := r.db.ExecContext(ctx, q, row.Name, row.Kind, row.BaseURL, row.AuthType, row.Username, row.Secret,
 		boolInt(row.IsDefault), boolInt(row.Enabled), clock.Now(), row.ID)
 	if err != nil {
 		return err
@@ -148,7 +149,7 @@ func scanDatasource(s interface{ Scan(...any) error }) (DatasourceRow, error) {
 		enabled       int
 		lastCheckedAt sql.NullString
 	)
-	err := s.Scan(&row.ID, &row.Name, &row.BaseURL, &row.AuthType, &row.Username, &row.Secret,
+	err := s.Scan(&row.ID, &row.Name, &row.Kind, &row.BaseURL, &row.AuthType, &row.Username, &row.Secret,
 		&isDefault, &enabled, &row.LastStatus, &lastCheckedAt, &row.LastError, &row.CreatedAt, &row.UpdatedAt)
 	if err != nil {
 		return DatasourceRow{}, err
@@ -230,20 +231,20 @@ func scanPanel(s interface{ Scan(...any) error }) (PanelRow, error) {
 
 // PlatformKPI 是大屏顶部那排数字，直接查业务库，不依赖 Prometheus。
 type PlatformKPI struct {
-	Hosts          int `json:"hosts"`
-	OnlineHosts    int `json:"onlineHosts"`
-	OfflineHosts   int `json:"offlineHosts"`
-	DegradedHosts  int `json:"degradedHosts"`
-	Services       int `json:"services"`
-	Clusters       int `json:"clusters"`
-	HealthyCluster int `json:"healthyClusters"`
-	Datasources    int `json:"datasources"`
+	Hosts             int `json:"hosts"`
+	OnlineHosts       int `json:"onlineHosts"`
+	OfflineHosts      int `json:"offlineHosts"`
+	DegradedHosts     int `json:"degradedHosts"`
+	Services          int `json:"services"`
+	Clusters          int `json:"clusters"`
+	HealthyCluster    int `json:"healthyClusters"`
+	Datasources       int `json:"datasources"`
 	HealthyDatasource int `json:"healthyDatasources"`
-	RunningRelease int `json:"runningRelease"`
-	PendingApprove int `json:"pendingApprove"`
-	FailedRelease  int `json:"failedRelease"`
-	SuccessRelease int `json:"successRelease"`
-	OpenFindings   int `json:"openFindings"`
+	RunningRelease    int `json:"runningRelease"`
+	PendingApprove    int `json:"pendingApprove"`
+	FailedRelease     int `json:"failedRelease"`
+	SuccessRelease    int `json:"successRelease"`
+	OpenFindings      int `json:"openFindings"`
 }
 
 func (r *Repository) KPI(ctx context.Context) (PlatformKPI, error) {

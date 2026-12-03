@@ -184,9 +184,19 @@ func (s *Service) List(ctx context.Context, f Filter) ([]View, error) {
 	if err != nil {
 		return nil, err
 	}
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	// 会签进度一次批量取回，避免每行一次 FindByRelease 的 N+1 查询。
+	latest, err := s.approvals.LatestByReleases(ctx, ids)
+	if err != nil {
+		s.log.Warn("批量读取审批进度失败，本次列表不展示会签级次", "error", err)
+		latest = nil
+	}
 	out := make([]View, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, s.toView(ctx, row, false))
+		out = append(out, s.buildView(row, nil, latest[row.ID]))
 	}
 	return out, nil
 }
@@ -889,7 +899,33 @@ func (s *Service) Cancel(ctx context.Context, releaseID string, actor identity.U
 		if affected == 0 {
 			return View{}, apperr.StateInvalid("该发布单没有可取消的进行中任务")
 		}
+		// 立即把发布单落成 cancelled：执行器收到取消后还要等构建/部署的当前步骤退出，
+		// 那段时间里如果状态仍是 deploying，界面就会一直显示「发布中」。
+		// 这里先改状态并跳过未完成的步骤，执行器随后的收尾不会再覆盖终态。
+		now := clock.Now()
+		cancelled := StatusCancelled
+		reason := "执行中取消"
+		if err := s.repo.Update(ctx, releaseID, Patch{
+			Status: &cancelled, FailureReason: &reason, FinishedAt: &now,
+		}); err != nil {
+			return View{}, err
+		}
+		if steps, stepErr := s.repo.ListSteps(ctx, releaseID); stepErr == nil {
+			for _, step := range steps {
+				if step.Status != StepRunning && step.Status != StepPending {
+					continue
+				}
+				detail := strings.TrimSpace(step.Detail)
+				if step.Status == StepRunning {
+					detail = strings.TrimSpace(detail + "\n== 已取消：等待执行器退出")
+				}
+				_ = s.repo.UpdateStep(ctx, step.ID, StepPatch{
+					Status: ptr(StepSkipped), Detail: &detail, FinishedAt: &now,
+				})
+			}
+		}
 		s.recordAudit(ctx, actor, "release.cancel", releaseID, "执行中取消")
+		s.events.Publish(ctx, releaseID, Event{Type: "release.finished", ReleaseID: releaseID, Status: StatusCancelled})
 
 	default:
 		return View{}, apperr.StateInvalid("当前状态 " + release.Status + " 不可取消")
@@ -951,6 +987,18 @@ func (s *Service) toView(ctx context.Context, row Row, includeSteps bool) View {
 		}
 	}
 
+	// 会签进度：从审批单读当前级次（详情页需要展示「第几级/共几级」）。
+	var approval *approvals.Row
+	if found, err := s.approvals.FindByRelease(ctx, row.ID); err == nil {
+		approval = found
+	}
+	return s.buildView(row, steps, approval)
+}
+
+func (s *Service) buildView(row Row, steps []StepView, approval *approvals.Row) View {
+	if steps == nil {
+		steps = []StepView{}
+	}
 	view := View{
 		TargetType:        row.TargetType,
 		Target:            row.Target,
@@ -987,8 +1035,8 @@ func (s *Service) toView(ctx context.Context, row Row, includeSteps bool) View {
 		RollbackFrom:      row.RollbackFrom,
 		RollbackToVersion: row.RollbackToVersion,
 	}
-	// 会签进度：从审批单读当前级次（详情页需要展示「第几级/共几级」）。
-	if approval, err := s.approvals.FindByRelease(ctx, row.ID); err == nil && approval != nil {
+	// 会签进度：由调用方一次取回（列表批量查、详情单条查）。
+	if approval != nil {
 		view.ApprovalSeq = approval.Seq
 		view.ApprovalTotal = approval.Total
 		view.ApprovalLevel = approval.LevelName

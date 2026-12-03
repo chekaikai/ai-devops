@@ -71,7 +71,7 @@ func (j *Jenkins) Ping(ctx context.Context) (JenkinsInfo, error) {
 	if resp.Status == 401 || resp.Status == 403 {
 		return JenkinsInfo{}, fmt.Errorf("认证失败（HTTP %d）：账号或 API Token 不正确，或该账号无 Overall/Read 权限", resp.Status)
 	}
-	if err := resp.EnsureOK("访问 Jenkins"); err != nil {
+	if err := resp.EnsureOK("访问构建服务"); err != nil {
 		return JenkinsInfo{}, err
 	}
 
@@ -89,7 +89,7 @@ func (j *Jenkins) Jobs(ctx context.Context) ([]JenkinsJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := resp.EnsureOK("读取 Jenkins 任务列表"); err != nil {
+	if err := resp.EnsureOK("读取构建任务列表"); err != nil {
 		return nil, err
 	}
 
@@ -112,23 +112,6 @@ func (j *Jenkins) Jobs(ctx context.Context) ([]JenkinsJob, error) {
 	return out, nil
 }
 
-// crumb 取 CSRF 令牌。部分 Jenkins 开启「防止跨站请求伪造」后
-// 不带 crumb 的 POST 会被 403，而用 API Token 认证时也要带。取不到就跳过。
-func (j *Jenkins) crumb(ctx context.Context) (string, string) {
-	resp, err := j.client.Get(ctx, "/crumbIssuer/api/json")
-	if err != nil || !resp.OK() {
-		return "", ""
-	}
-	var payload struct {
-		Crumb             string `json:"crumb"`
-		CrumbRequestField string `json:"crumbRequestField"`
-	}
-	if err := resp.JSON(&payload); err != nil {
-		return "", ""
-	}
-	return payload.CrumbRequestField, payload.Crumb
-}
-
 // TriggerBuild 触发一次构建并返回队列 ID。有参数时走 buildWithParameters。
 func (j *Jenkins) TriggerBuild(ctx context.Context, job string, params map[string]string) (string, error) {
 	path := jobPath(job)
@@ -148,16 +131,27 @@ func (j *Jenkins) TriggerBuild(ctx context.Context, job string, params map[strin
 		return "", err
 	}
 	if req.Status == 404 {
-		return "", fmt.Errorf("Jenkins 任务 %q 不存在，请检查任务名与文件夹路径", job)
+		return "", fmt.Errorf("构建任务 %q 不存在，请检查任务名与文件夹路径", job)
 	}
 	// 201 是正常入队状态；部分版本返回 200。
 	if !req.OK() {
 		return "", fmt.Errorf("触发构建失败（HTTP %d）：%s", req.Status, req.Snippet())
 	}
-	location := req.Header.Get("Location")
-	queueID := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(location, "/queue/item/")), "/")
+	location := strings.TrimSpace(req.Header.Get("Location"))
+	// Jenkins 可能返回相对路径（/queue/item/9/）或绝对地址
+	// （http://host/queue/item/9/），直接 TrimPrefix 会把绝对地址整串当成 ID。
+	queueID := ""
+	if u, err := url.Parse(location); err == nil {
+		segments := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(segments) >= 3 && segments[0] == "queue" && segments[1] == "item" {
+			queueID = segments[2]
+		}
+	}
 	if queueID == "" {
-		return "", fmt.Errorf("Jenkins 未返回队列 ID（Location 头为空），无法跟踪构建进度")
+		queueID = strings.TrimSuffix(strings.TrimPrefix(location, "/queue/item/"), "/")
+	}
+	if queueID == "" {
+		return "", fmt.Errorf("构建服务未返回队列 ID（Location 头为空），无法跟踪构建进度")
 	}
 	return queueID, nil
 }
@@ -166,7 +160,7 @@ func (j *Jenkins) TriggerBuild(ctx context.Context, job string, params map[strin
 //
 // 为什么要等：入队不等于开始执行，队列里可能排着别的任务。
 // 直接返回 0 会让流水线日志出现「构建 #0」，用户完全无法判断发生了什么。
-func (j *Jenkins) WaitForBuild(ctx context.Context, queueID string, timeout time.Duration) (int, error) {
+func (j *Jenkins) WaitForBuild(ctx context.Context, job, queueID string, timeout time.Duration) (int, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -175,6 +169,13 @@ func (j *Jenkins) WaitForBuild(ctx context.Context, queueID string, timeout time
 		resp, err := j.client.Get(ctx, "/queue/item/"+url.PathEscape(queueID)+"/api/json?tree=executable[number],why,cancelled")
 		if err != nil {
 			return 0, err
+		}
+		// 构建启动得非常快时，队列项会立刻消失（404）。这时用 lastBuild 兜底，
+		// 否则平台会一直轮询到超时，误报「没有空闲执行器」。
+		if resp.Status == 404 {
+			if no, err := j.lastBuildNo(ctx, job); err == nil && no > 0 {
+				return no, nil
+			}
 		}
 		if resp.OK() {
 			var payload struct {
@@ -203,6 +204,21 @@ func (j *Jenkins) WaitForBuild(ctx context.Context, queueID string, timeout time
 		case <-time.After(700 * time.Millisecond):
 		}
 	}
+}
+
+// lastBuildNo 读取任务最近一次构建号（队列项已被消费时用于兜底）。
+func (j *Jenkins) lastBuildNo(ctx context.Context, job string) (int, error) {
+	resp, err := j.client.Get(ctx, jobPath(job)+"/lastBuild/api/json?tree=number")
+	if err != nil || !resp.OK() {
+		return 0, fmt.Errorf("读取最近构建号失败")
+	}
+	var payload struct {
+		Number int `json:"number"`
+	}
+	if err := resp.JSON(&payload); err != nil {
+		return 0, err
+	}
+	return payload.Number, nil
 }
 
 // BuildStatus 返回构建是否在跑、结果，以及增量日志。
@@ -265,7 +281,7 @@ func (a *Adapter) TriggerBuild(ctx context.Context, job string, params map[strin
 	if err != nil {
 		return ports.BuildRef{}, err
 	}
-	buildNo, err := a.client.WaitForBuild(ctx, queueID, 20*time.Second)
+	buildNo, err := a.client.WaitForBuild(ctx, job, queueID, 60*time.Second)
 	if err != nil {
 		return ports.BuildRef{QueueID: queueID}, err
 	}
@@ -320,10 +336,48 @@ type GitLabCommit struct {
 
 type GitLab struct {
 	client *httpx.Client
+	base   string
+}
+
+// normalizeGitLabBase 统一 GitLab 地址：
+//   - 去掉结尾多余的 /；
+//   - 去掉误填的 /api/v4（常见手误：把文档里的 API 前缀当成站点地址，
+//     否则会请求 /api/v4/api/v4/user 直接 404）。
+func normalizeGitLabBase(raw string) string {
+	base := strings.TrimSpace(raw)
+	for {
+		base = strings.TrimRight(base, "/")
+		lower := strings.ToLower(base)
+		if strings.HasSuffix(lower, "/api/v4") {
+			base = base[:len(base)-len("/api/v4")]
+			continue
+		}
+		break
+	}
+	return strings.TrimRight(base, "/")
+}
+
+// gitlabNotFoundHint 把 404 翻译成可操作的提示。
+//
+// GitLab 的 /api/v4/user 不存在时，90% 是地址填错：填了项目页、填了 /api/v4，
+// 或者把 Gitee 这类「看着像 GitLab」的平台当成了 GitLab。
+func gitlabNotFoundHint(base string) string {
+	host := ""
+	if parsed, err := url.Parse(base); err == nil {
+		host = strings.ToLower(parsed.Hostname())
+	}
+	switch {
+	case host == "gitee.com" || strings.HasSuffix(host, ".gitee.com"):
+		return "当前地址是 Gitee，不是 GitLab：Gitee 使用 /api/v5 协议，无法通过「GitLab」集成接入。请改用 GitLab 实例地址，或让平台新增 Gitee 适配。"
+	case host == "github.com" || strings.HasSuffix(host, ".github.com"):
+		return "当前地址是 GitHub，不是 GitLab：GitHub 使用 /api/v3 或 GraphQL，无法通过「GitLab」集成接入。"
+	}
+	return fmt.Sprintf("GitLab API /api/v4 不存在（HTTP 404，目标 %s）：请填写 GitLab 实例根地址，例如 https://gitlab.example.com，不要填写项目页面或 /api/v4 路径", host)
 }
 
 func NewGitLab(baseURL, token string, verifySSL bool) (*GitLab, error) {
-	client, err := httpx.New(baseURL, httpx.Options{
+	base := normalizeGitLabBase(baseURL)
+	client, err := httpx.New(base, httpx.Options{
 		Timeout:     20 * time.Second,
 		InsecureTLS: !verifySSL,
 		Headers:     map[string]string{"PRIVATE-TOKEN": token},
@@ -331,7 +385,7 @@ func NewGitLab(baseURL, token string, verifySSL bool) (*GitLab, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GitLab{client: client}, nil
+	return &GitLab{client: client, base: base}, nil
 }
 
 // Ping 用 /api/v4/user 验证 token，能顺便把账号名显示出来，
@@ -343,6 +397,9 @@ func (g *GitLab) Ping(ctx context.Context) (GitLabUser, error) {
 	}
 	if resp.Status == 401 {
 		return GitLabUser{}, fmt.Errorf("认证失败（HTTP 401）：Personal Access Token 无效或已过期，需要 api 或 read_api 权限")
+	}
+	if resp.Status == 404 {
+		return GitLabUser{}, fmt.Errorf("%s", gitlabNotFoundHint(g.base))
 	}
 	if err := resp.EnsureOK("访问 GitLab"); err != nil {
 		return GitLabUser{}, err
@@ -401,10 +458,36 @@ func (g *GitLab) Projects(ctx context.Context, search string, limit int) ([]GitL
 	return out, nil
 }
 
+// normalizeProjectRef 把用户可能粘贴的各种写法收敛成 owner/repo：
+//   - 完整地址：https://gitee.com/owner/repo.git → owner/repo
+//   - SSH 地址：git@gitee.com:owner/repo.git   → owner/repo
+//   - 克隆路径：owner/repo.git                 → owner/repo
+//
+// 这些写法在「从仓库页复制」时非常常见，直接拿去拼 API 一定 404。
+func normalizeProjectRef(raw string) string {
+	project := strings.TrimSpace(raw)
+	if project == "" {
+		return ""
+	}
+	if strings.Contains(project, "://") {
+		if parsed, err := url.Parse(project); err == nil && parsed.Path != "" {
+			project = parsed.Path
+		}
+	} else if strings.HasPrefix(project, "git@") {
+		if idx := strings.Index(project, ":"); idx >= 0 {
+			project = project[idx+1:]
+		}
+	}
+	project = strings.Trim(project, "/")
+	project = strings.TrimSuffix(project, "/")
+	project = strings.TrimSuffix(project, ".git")
+	return strings.Trim(project, "/")
+}
+
 // projectRef 允许同时用数字 ID 和 path（group/app）访问。
 // path 必须整体 url.PathEscape，否则斜杠会被当成路径分隔符，接口直接 404。
 func projectRef(project string) string {
-	trimmed := strings.TrimSpace(project)
+	trimmed := normalizeProjectRef(project)
 	if trimmed == "" {
 		return ""
 	}

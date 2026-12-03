@@ -21,6 +21,7 @@ import (
 const (
 	KindJenkins = "jenkins"
 	KindGitLab  = "gitlab"
+	KindGitee   = "gitee"
 )
 
 // Row 是 integrations 表的一行。Secret 在库里是密文，由 service 层负责解密，
@@ -143,6 +144,19 @@ func (r *Repository) MarkProbe(ctx context.Context, id, status, lastErr string) 
 	const q = `UPDATE integrations SET last_status = ?, last_checked_at = ?, last_error = ? WHERE id = ?`
 	if _, err := r.db.ExecContext(ctx, q, status, clock.Now(), lastErr, id); err != nil {
 		return fmt.Errorf("记录集成状态失败: %w", err)
+	}
+	return nil
+}
+
+// SetUsernameIfEmpty 在探测成功后回填账号名（GitLab / Gitee 的用户名来自 token）。
+// 只在为空时写入，避免覆盖用户手工填写的备注式账号。
+func (r *Repository) SetUsernameIfEmpty(ctx context.Context, id, username string) error {
+	if strings.TrimSpace(username) == "" {
+		return nil
+	}
+	const q = `UPDATE integrations SET username = ?, updated_at = ? WHERE id = ? AND username = ''`
+	if _, err := r.db.ExecContext(ctx, q, username, clock.Now(), id); err != nil {
+		return fmt.Errorf("回填集成账号失败: %w", err)
 	}
 	return nil
 }

@@ -282,6 +282,16 @@ func (s *Service) DeploymentDetail(ctx context.Context, id string) (DeploymentBr
 	return brief, nil
 }
 
+// DeploymentExists 判断下发记录是否存在，供 SSE 建流前做 404 检查。
+func (s *Service) DeploymentExists(ctx context.Context, id string) (bool, error) {
+	return s.repo.DeploymentExists(ctx, id)
+}
+
+// DeploymentOutputFrom 供 SSE 增量拉取日志：offset 是已发送的字符数。
+func (s *Service) DeploymentOutputFrom(ctx context.Context, id string, offset int) (string, string, bool, error) {
+	return s.repo.DeploymentOutputFrom(ctx, id, offset)
+}
+
 func (s *Service) recordAudit(ctx context.Context, actor identity.User, action, targetID, detail string) {
 	err := s.audit.Record(ctx, audit.Entry{
 		ActorID:    actor.ID,

@@ -20,10 +20,10 @@ import (
 // 只依赖 Jenkins 的 REST API，不引入第三方 SDK：
 // 需要的四个接口都很稳定，自己写反而更清楚每一步在等什么。
 type Real struct {
-	baseURL  string
-	user     string
-	token    string
-	client   *http.Client
+	baseURL string
+	user    string
+	token   string
+	client  *http.Client
 }
 
 func NewReal(cfg config.JenkinsConfig) (*Real, error) {
@@ -60,18 +60,18 @@ func (j *Real) TriggerBuild(ctx context.Context, job string, params map[string]s
 
 	resp, err := j.client.Do(req)
 	if err != nil {
-		return ports.BuildRef{}, fmt.Errorf("触发 Jenkins 构建失败: %w", err)
+		return ports.BuildRef{}, fmt.Errorf("触发构建失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return ports.BuildRef{}, fmt.Errorf("触发 Jenkins 构建失败: HTTP %d", resp.StatusCode)
+		return ports.BuildRef{}, fmt.Errorf("触发构建失败: HTTP %d", resp.StatusCode)
 	}
 
 	queueURL := resp.Header.Get("Location")
 	if queueURL == "" {
-		return ports.BuildRef{}, fmt.Errorf("Jenkins 未返回队列地址，无法跟踪构建状态")
+		return ports.BuildRef{}, fmt.Errorf("构建服务未返回队列地址，无法跟踪构建状态")
 	}
 	if !strings.HasPrefix(queueURL, "http") {
 		queueURL = j.baseURL + queueURL
@@ -89,7 +89,7 @@ func (j *Real) waitForBuildNo(ctx context.Context, queueURL string) (int, error)
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		if time.Now().After(deadline) {
-			return 0, fmt.Errorf("等待 Jenkins 分配构建号超时（60s）")
+			return 0, fmt.Errorf("等待构建号超时（60s）")
 		}
 
 		var payload struct {
@@ -102,7 +102,7 @@ func (j *Real) waitForBuildNo(ctx context.Context, queueURL string) (int, error)
 			return 0, err
 		}
 		if payload.Cancelled {
-			return 0, fmt.Errorf("Jenkins 构建在队列中被取消")
+			return 0, fmt.Errorf("构建在队列中被取消")
 		}
 		if payload.Executable != nil && payload.Executable.Number > 0 {
 			return payload.Executable.Number, nil
@@ -169,15 +169,15 @@ func (j *Real) getJSON(ctx context.Context, endpoint string, dst any) error {
 
 	resp, err := j.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("请求 Jenkins 失败: %w", err)
+		return fmt.Errorf("请求构建服务失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("请求 Jenkins 失败: HTTP %d (%s)", resp.StatusCode, endpoint)
+		return fmt.Errorf("请求构建服务失败: HTTP %d (%s)", resp.StatusCode, endpoint)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-		return fmt.Errorf("解析 Jenkins 响应失败: %w", err)
+		return fmt.Errorf("解析构建服务响应失败: %w", err)
 	}
 	return nil
 }

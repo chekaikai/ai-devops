@@ -173,7 +173,7 @@ func (s *Service) Overview(ctx context.Context, f Filter) (Overview, error) {
 
 	// 指标按「全量主机」采集再按过滤结果取用：
 	// 只采当前环境会让其它环境的主机长期没有数据，切环境时又要等一轮采集。
-	scope, err := s.metricScope(ctx, rows)
+	scope, err := s.metricScope(ctx, f, rows)
 	if err != nil {
 		return Overview{}, err
 	}
@@ -201,6 +201,35 @@ func (s *Service) Overview(ctx context.Context, f Filter) (Overview, error) {
 		MetricsMode:   s.metrics.Mode(),
 		MetricsSource: s.metrics.Source(),
 		Cached:        cached,
+	}, nil
+}
+
+// OverviewCached 与 Overview 相同，但只使用未过期的指标缓存，绝不触发 SSH 采集。
+//
+// 对话助手、脚本这类「不能等几秒到几十秒」的调用方走这里：
+// 清单与状态来自数据库，CPU/内存有缓存就带上，没有就留空。
+func (s *Service) OverviewCached(ctx context.Context, f Filter) (Overview, error) {
+	rows, err := s.repo.List(ctx, f)
+	if err != nil {
+		return Overview{}, err
+	}
+	snapshot, _ := s.metrics.Cached()
+
+	items := make([]View, 0, len(rows))
+	for _, row := range rows {
+		if metric, ok := snapshot[row.Name]; ok {
+			items = append(items, s.toView(row, &metric))
+			continue
+		}
+		items = append(items, s.toView(row, nil))
+	}
+
+	return Overview{
+		Items:         items,
+		Summary:       summarize(items),
+		MetricsMode:   s.metrics.Mode(),
+		MetricsSource: s.metrics.Source(),
+		Cached:        true,
 	}, nil
 }
 
@@ -254,7 +283,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor identity.Use
 		Name:         name,
 		IP:           ip,
 		Env:          in.Env,
-		GroupName:    strings.TrimSpace(in.Group),
+		GroupName:    fallback(strings.TrimSpace(in.Group), "default"),
 		OS:           fallback(in.OS, "CentOS 7.9"),
 		CPUCores:     defaultInt(in.CPUCores, 4),
 		MemMB:        defaultInt(in.MemMB, 8192),
@@ -604,18 +633,15 @@ func (s *Service) credentials(row Row) (connectivity.Credentials, error) {
 // metricScope 决定这次采哪些主机的指标。
 // 传入的是全量列表就直接用，否则补齐成全量——避免按环境过滤时其它环境的主机
 // 长期停留在无数据状态。
-func (s *Service) metricScope(ctx context.Context, rows []Row) ([]ports.HostRef, error) {
-	total, err := s.repo.CountAll(ctx)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *Service) metricScope(ctx context.Context, f Filter, rows []Row) ([]ports.HostRef, error) {
 	scope := rows
-	if len(rows) != total {
-		scope, err = s.repo.List(ctx, Filter{})
+	if f.Env != "" || f.Status != "" || f.Keyword != "" {
+		// 有过滤条件时 rows 只是子集，需要补齐；只查采集要用的几列。
+		all, err := s.repo.ListScope(ctx)
 		if err != nil {
 			return nil, err
 		}
+		scope = all
 	}
 
 	refs := make([]ports.HostRef, 0, len(scope))

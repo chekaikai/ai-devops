@@ -321,24 +321,42 @@ func (d *Dispatcher) Recover(ctx context.Context) error {
 
 func (d *Dispatcher) loop() {
 	defer d.wg.Done()
-	ticker := time.NewTicker(d.poll)
-	defer ticker.Stop()
+
+	// 空闲时逐步退避：队列没活儿时没必要每 400ms 查一次库（一天几十万次空查）。
+	// 领到任务说明可能还有积压，立刻恢复到最快轮询继续消费；
+	// 并发已满时保持最快轮询，这样有 worker 空出来能马上接手排队的任务。
+	const maxIdlePoll = 2 * time.Second
+	interval := d.poll
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-d.stop:
 			return
-		case <-ticker.C:
-			d.drain()
+		case <-timer.C:
+			claimed, capacityFull := d.drain()
+			switch {
+			case claimed > 0 || capacityFull:
+				interval = d.poll
+			case interval < maxIdlePoll:
+				interval *= 2
+				if interval > maxIdlePoll {
+					interval = maxIdlePoll
+				}
+			}
+			timer.Reset(interval)
 		}
 	}
 }
 
-func (d *Dispatcher) drain() {
+// drain 领取并启动任务，直到队列空、并发已满或收到停止信号。
+// 返回值 usedFull 表示是否因为并发上限而停下，调用方据此决定要不要继续快速轮询。
+func (d *Dispatcher) drain() (claimed int, capacityFull bool) {
 	for {
 		select {
 		case <-d.stop:
-			return
+			return claimed, false
 		default:
 		}
 
@@ -346,18 +364,19 @@ func (d *Dispatcher) drain() {
 		active := len(d.running)
 		d.mu.Unlock()
 		if active >= d.maxConcurrent {
-			return
+			return claimed, true
 		}
 
 		job, err := d.repo.Claim(context.Background())
 		if err != nil {
 			d.log.Error("领取任务失败", "error", err)
-			return
+			return claimed, false
 		}
 		if job == nil {
-			return
+			return claimed, false
 		}
 		d.launch(*job)
+		claimed++
 	}
 }
 

@@ -134,13 +134,6 @@ func (k ResourceKind) objectPath(namespace, name string) string {
 	return prefix + "/" + k.Segment + "/" + url.PathEscape(name)
 }
 
-func (k ResourceKind) emptyStatus() string {
-	if k.Namespaced {
-		return "命名空间"
-	}
-	return "集群级"
-}
-
 // CRDResourceKinds 通过 CRD 列表发现集群里安装的自定义资源。
 // 每个 CRD 只取一个版本：优先 storage=true 的已服务版本，否则取第一个 served 版本。
 func (c *Client) CRDResourceKinds(ctx context.Context) ([]ResourceKind, error) {

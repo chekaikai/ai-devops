@@ -49,9 +49,9 @@ func (m *Mock) RunPlaybook(ctx context.Context, req ports.PlaybookRequest) (port
 	fmt.Fprintf(&log, "%s-node-02 : ok=5 changed=2 failed=0\n", group)
 
 	return ports.PlaybookResult{
-		Status:   "success",
-		TaskID:   fmt.Sprintf("task-%d", time.Now().UnixMilli()),
-		Output:   log.String(),
+		Status: "success",
+		TaskID: fmt.Sprintf("task-%d", time.Now().UnixMilli()),
+		Output: log.String(),
 	}, nil
 }
 

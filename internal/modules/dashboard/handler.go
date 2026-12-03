@@ -50,11 +50,11 @@ func (h *Handler) overview(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"hosts":         overview.Summary,
-		"metricsMode":   overview.MetricsMode,
-		"metricsSource": overview.MetricsSource,
-		"releases":      stats,
-		"approvals":     map[string]any{"pending": pending},
+		"hosts":          overview.Summary,
+		"metricsMode":    overview.MetricsMode,
+		"metricsSource":  overview.MetricsSource,
+		"releases":       stats,
+		"approvals":      map[string]any{"pending": pending},
 		"recentReleases": recent,
 	})
 	return nil

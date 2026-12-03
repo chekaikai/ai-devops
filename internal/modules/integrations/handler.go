@@ -106,10 +106,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	actor, _ := httpapi.UserFrom(r.Context())
-	view, err := h.svc.Update(r.Context(), chi.URLParam(r, "integrationID"), UpdateInput{
-		Name: in.Name, BaseURL: in.BaseURL, Username: in.Username, Secret: in.Secret,
-		VerifySSL: in.VerifySSL, Enabled: in.Enabled,
-	}, actor)
+	view, err := h.svc.Update(r.Context(), chi.URLParam(r, "integrationID"), UpdateInput(in), actor)
 	if err != nil {
 		return err
 	}

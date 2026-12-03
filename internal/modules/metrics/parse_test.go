@@ -101,7 +101,7 @@ func TestParseCPULineSkipsLiterals(t *testing.T) {
 
 func TestParseSnapshotRejectsMissingSections(t *testing.T) {
 	cases := map[string]string{
-		"缺 /proc/stat":   "MEM 1 1\nDISK 10%\n",
+		"缺 /proc/stat":    "MEM 1 1\nDISK 10%\n",
 		"缺 /proc/meminfo": "CPU1 cpu 1 2 3 4 5 6 7 8\nCPU2 cpu 2 2 3 5 5 6 7 8\n",
 	}
 

@@ -26,7 +26,7 @@ var Pipeline = PipelineFor(deploy.TypeVM, false)
 // skipBuild=true 时第 2 步换成「复用已有镜像」：代码仓库已是最新、制品已推到
 // 镜像仓库，一键重新发布不该再触发一次 CI。步骤序号不变，进度协议保持兼容。
 func PipelineFor(targetType string, skipBuild bool) []StepDefinition {
-	second := StepDefinition{Seq: 2, Name: "Jenkins 构建", Description: "触发 CI 任务，产出可发布的制品"}
+	second := StepDefinition{Seq: 2, Name: "构建镜像", Description: "触发构建任务，产出可发布的制品"}
 	if skipBuild {
 		second = StepDefinition{Seq: 2, Name: "复用已有镜像", Description: "跳过构建，校验镜像仓库中的 tag 后直接部署"}
 	}

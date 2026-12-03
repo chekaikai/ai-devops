@@ -18,6 +18,7 @@ func (h *Handler) Routes() chi.Router {
 	write := httpapi.RequireRole(identity.RoleAdmin, identity.RoleOperator)
 
 	r.Get("/screen", httpapi.Wrap(h.screen))
+	r.Get("/hosts", httpapi.Wrap(h.hosts))
 	r.Get("/datasources", httpapi.Wrap(h.listDatasources))
 	r.Get("/panels", httpapi.Wrap(h.listPanels))
 	r.Get("/query", httpapi.Wrap(h.query))
@@ -39,6 +40,7 @@ func (h *Handler) Routes() chi.Router {
 
 type datasourceRequest struct {
 	Name      string `json:"name"`
+	Kind      string `json:"kind"`
 	BaseURL   string `json:"baseUrl"`
 	AuthType  string `json:"authType"`
 	Username  string `json:"username"`
@@ -60,11 +62,20 @@ type panelRequest struct {
 }
 
 func (h *Handler) screen(w http.ResponseWriter, r *http.Request) error {
-	data, err := h.svc.BigScreenData(r.Context())
+	data, err := h.svc.BigScreenData(r.Context(), r.URL.Query().Get("host"))
 	if err != nil {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"screen": data})
+	return nil
+}
+
+func (h *Handler) hosts(w http.ResponseWriter, r *http.Request) error {
+	items, err := h.svc.HostValues(r.Context())
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 	return nil
 }
 
@@ -101,10 +112,7 @@ func decodeDatasource(r *http.Request) (DatasourceInput, error) {
 	if err := httpapi.DecodeJSON(r, &in); err != nil {
 		return DatasourceInput{}, err
 	}
-	return DatasourceInput{
-		Name: in.Name, BaseURL: in.BaseURL, AuthType: in.AuthType,
-		Username: in.Username, Secret: in.Secret, IsDefault: in.IsDefault, Enabled: in.Enabled,
-	}, nil
+	return DatasourceInput(in), nil
 }
 
 func decodePanel(r *http.Request) (PanelInput, error) {
@@ -112,10 +120,7 @@ func decodePanel(r *http.Request) (PanelInput, error) {
 	if err := httpapi.DecodeJSON(r, &in); err != nil {
 		return PanelInput{}, err
 	}
-	return PanelInput{
-		DatasourceID: in.DatasourceID, Title: in.Title, Query: in.Query, Unit: in.Unit,
-		Kind: in.Kind, Span: in.Span, Sort: in.Sort, Warn: in.Warn, Crit: in.Crit,
-	}, nil
+	return PanelInput(in), nil
 }
 
 func (h *Handler) createDatasource(w http.ResponseWriter, r *http.Request) error {

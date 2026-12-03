@@ -24,7 +24,7 @@ func TestScriptK8sMatchesStages(t *testing.T) {
 		"timeout(time: 30, unit: 'MINUTES')",
 		"buildDiscarder(logRotator(numToKeepStr: '10'))",
 		"stage('制品校验')",
-		"stage('Jenkins 构建')",
+		"stage('构建镜像')",
 		"stage('更新 K8s 工作负载')",
 		"stage('等待滚动就绪')",
 		"stage('服务健康检查')",

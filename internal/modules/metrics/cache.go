@@ -49,6 +49,28 @@ func (s *Service) Invalidate() {
 	s.mu.Unlock()
 }
 
+// Cached 只返回尚未过期的缓存快照，绝不触发采集。
+// 供「不能等 SSH」的调用方使用（例如对话助手的快速查询）。
+func (s *Service) Cached() (map[string]ports.HostMetrics, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data == nil || time.Now().After(s.expiresAt) {
+		return nil, false
+	}
+	return copyMap(s.data), true
+}
+
+// snapshotTimeout 是一次共享采集的时间上限。
+//
+// singleflight 内的采集不再跟随调用方 ctx（否则首个请求断开会让所有等待者一起失败），
+// 因此必须自己兜一个超时，避免采集卡死时后续所有请求都被这个 key 挡住。
+const snapshotTimeout = 30 * time.Second
+
+type snapshotOutcome struct {
+	data map[string]ports.HostMetrics
+	err  error
+}
+
 // Snapshot 返回指标快照。cached 表示本次是否直接命中缓存，
 // 前端用它区分「刚采的」和「缓存里的」，避免误以为数据是实时的。
 func (s *Service) Snapshot(ctx context.Context, hosts []ports.HostRef) (map[string]ports.HostMetrics, bool, error) {
@@ -60,43 +82,63 @@ func (s *Service) Snapshot(ctx context.Context, hosts []ports.HostRef) (map[stri
 	}
 	s.mu.Unlock()
 
-	result, err, _ := s.group.Do("snapshot", func() (any, error) {
-		// 双重检查：等锁期间可能已经有人把缓存填好了。
-		s.mu.Lock()
-		if s.data != nil && time.Now().Before(s.expiresAt) {
-			snapshot := copyMap(s.data)
+	// singleflight 的结果被所有等待者共享，不能挂在某一个调用方的 ctx 上：
+	// 用户刷新页面导致 ctx 取消时，如果采集被中断，其他正在等的请求会一起失败。
+	// 这里把采集放到独立 goroutine + 独立 ctx，调用方只等待「自己是否已经放弃」。
+	outcome := make(chan snapshotOutcome, 1)
+	go func() {
+		result, err, _ := s.group.Do("snapshot", func() (any, error) {
+			// 双重检查：等锁期间可能已经有人把缓存填好了。
+			s.mu.Lock()
+			if s.data != nil && time.Now().Before(s.expiresAt) {
+				snapshot := copyMap(s.data)
+				s.mu.Unlock()
+				return snapshot, nil
+			}
 			s.mu.Unlock()
-			return snapshot, nil
+
+			collectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotTimeout)
+			defer cancel()
+
+			start := time.Now()
+			fresh, err := s.source.QueryHosts(collectCtx, hosts)
+			if err != nil {
+				return nil, err
+			}
+
+			s.mu.Lock()
+			s.data = fresh
+			s.expiresAt = time.Now().Add(s.ttl)
+			s.mu.Unlock()
+
+			s.log.Debug("指标快照已刷新",
+				"source", s.source.Source(),
+				"hosts", len(fresh),
+				"elapsedMs", time.Since(start).Milliseconds(),
+			)
+			return copyMap(fresh), nil
+		})
+
+		out := snapshotOutcome{err: err}
+		if err == nil {
+			if snapshot, ok := result.(map[string]ports.HostMetrics); ok {
+				out.data = snapshot
+			} else {
+				out.data = map[string]ports.HostMetrics{}
+			}
 		}
-		s.mu.Unlock()
+		outcome <- out // 带缓冲，调用方放弃时也不会阻塞
+	}()
 
-		start := time.Now()
-		fresh, err := s.source.QueryHosts(ctx, hosts)
-		if err != nil {
-			return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case out := <-outcome:
+		if out.err != nil {
+			return nil, false, out.err
 		}
-
-		s.mu.Lock()
-		s.data = fresh
-		s.expiresAt = time.Now().Add(s.ttl)
-		s.mu.Unlock()
-
-		s.log.Debug("指标快照已刷新",
-			"source", s.source.Source(),
-			"hosts", len(fresh),
-			"elapsedMs", time.Since(start).Milliseconds(),
-		)
-		return copyMap(fresh), nil
-	})
-	if err != nil {
-		return nil, false, err
+		return out.data, false, nil
 	}
-
-	snapshot, ok := result.(map[string]ports.HostMetrics)
-	if !ok {
-		return map[string]ports.HostMetrics{}, false, nil
-	}
-	return snapshot, false, nil
 }
 
 // copyMap 返回浅拷贝：调用方可能对结果做增删（比如按环境过滤后剔除），

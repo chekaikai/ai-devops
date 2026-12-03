@@ -21,11 +21,10 @@ type Mock struct {
 }
 
 type mockBuild struct {
-	job      string
-	buildNo  int
-	version  string
-	started  time.Time
-	finished bool
+	job     string
+	buildNo int
+	version string
+	started time.Time
 }
 
 func NewMock() *Mock {
@@ -35,7 +34,7 @@ func NewMock() *Mock {
 // TriggerBuild 分配构建号并记录起始时间。
 func (m *Mock) TriggerBuild(_ context.Context, job string, params map[string]string) (ports.BuildRef, error) {
 	if strings.TrimSpace(job) == "" {
-		return ports.BuildRef{}, fmt.Errorf("Jenkins 任务名不能为空")
+		return ports.BuildRef{}, fmt.Errorf("未指定 Jenkins 任务名")
 	}
 
 	m.mu.Lock()

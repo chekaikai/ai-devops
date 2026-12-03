@@ -23,7 +23,7 @@ type View struct {
 	DecidedAt       *string `json:"decidedAt"`
 	CreatedAt       string  `json:"createdAt"`
 	// Seq / Total 描述会签链进度：单级审批时均为 1。
-	Seq int `json:"seq"`
+	Seq   int `json:"seq"`
 	Total int `json:"total"`
 	// LevelName 是当前级名称（如「运营审批」），单级时为空。
 	LevelName string `json:"levelName"`

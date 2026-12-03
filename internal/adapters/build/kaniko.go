@@ -132,11 +132,16 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	if logErr != nil && streamCtx.Err() == nil {
 		sink(fmt.Sprintf("读取构建日志结束：%v", logErr))
 	} else if streamCtx.Err() != nil && ctx.Err() == nil {
-		sink(fmt.Sprintf("读取构建日志超时（%s）", k.timeout))
+		// Kaniko 卡在拉镜像/解压时不会自己退出。超时后必须主动删掉 Job，
+		// 否则后面的状态轮询会一直等下去，发布单永远停在「发布中」。
+		_ = client.DeleteJob(context.Background(), buildNS, jobName)
+		return fmt.Errorf("构建超时（%s），已终止构建 Job；请检查基础镜像拉取或构建日志", k.timeout)
 	}
 
 	// 4. 判断最终状态。Job 状态可能比容器退出晚一两秒，轮询一小段时间。
-	status, err := k.waitJobStatus(context.Background(), client, buildNS, jobName)
+	statusCtx, statusCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer statusCancel()
+	status, err := k.waitJobStatus(statusCtx, client, buildNS, jobName)
 	if err != nil {
 		_ = client.DeleteJob(context.Background(), buildNS, jobName)
 		return fmt.Errorf("读取构建 Job 状态失败：%w", err)
@@ -182,11 +187,14 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobS
 	// initContainer：git clone 源码。
 	cloneCmd := k.cloneCommand(spec)
 	initContainer := map[string]any{
-		"name":         "clone",
-		"image":        k.gitImage,
-		"command":      []string{"/bin/sh", "-c"},
-		"args":         []string{cloneCmd},
-		"volumeMounts": []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
+		"name":  "clone",
+		"image": k.gitImage,
+		// 构建镜像常常已提前导入本机/内网仓库；:latest 的默认 Always 会强制回源，
+		// 在离线或受限网络下直接 ImagePullBackOff。IfNotPresent 有则用本地，没有才拉。
+		"imagePullPolicy": "IfNotPresent",
+		"command":         []string{"/bin/sh", "-c"},
+		"args":            []string{cloneCmd},
+		"volumeMounts":    []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
 	}
 
 	// 主容器：Kaniko 构建。
@@ -197,6 +205,10 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobS
 		"--destination=" + spec.Destination,
 		"--dockerfile=" + dockerfileArg(spec.DockerfilePath),
 		"--cache=true",
+		// 大基础镜像（如 JDK）解压时压缩缓存会明显拖慢甚至卡住；
+		// 用磁盘换时间，并让镜像层下载失败时自动重试。
+		"--compressed-caching=false",
+		"--image-download-retry=3",
 	}
 	if spec.RegistryInsecure {
 		kanikoArgs = append(kanikoArgs, "--insecure")
@@ -215,10 +227,11 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobS
 		})
 	}
 	mainContainer := map[string]any{
-		"name":         "kaniko",
-		"image":        k.kanikoImage,
-		"args":         kanikoArgs,
-		"volumeMounts": mainMounts,
+		"name":            "kaniko",
+		"image":           k.kanikoImage,
+		"imagePullPolicy": "IfNotPresent",
+		"args":            kanikoArgs,
+		"volumeMounts":    mainMounts,
 	}
 
 	noRetry := 0

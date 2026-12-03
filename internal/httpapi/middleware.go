@@ -71,6 +71,29 @@ func Recoverer(next http.Handler) http.Handler {
 	})
 }
 
+// SecurityHeaders 给所有响应补上基础安全头。
+//
+// 不设置完整 CSP：前端是本仓库的 SPA，静态资源、内联样式与 WebSocket
+// 需要逐项放行，统一收紧很容易把页面打挂；这里只加与资源加载无关的
+// frame-ancestors，防止页面被第三方站点内嵌（点击劫持）。
+// HSTS 只在生产环境下发：本地 http 调试时下发会把浏览器锁死。
+func SecurityHeaders(production bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := w.Header()
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("X-Frame-Options", "DENY")
+			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+			h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+			if production {
+				h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // CORS 按显式白名单放行跨域请求。
 // 没有 Origin 头的请求（curl、服务端调用）直接放行——它们不经过浏览器同源策略。
 func CORS(allowed []string) func(http.Handler) http.Handler {

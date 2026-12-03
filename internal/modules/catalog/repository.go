@@ -112,7 +112,7 @@ func (r *Repository) Insert(ctx context.Context, row ServiceRow) error {
 			row.BuildArgs, row.GitCredential, row.CreatedAt); err != nil {
 			return fmt.Errorf("新增服务失败: %w", err)
 		}
-		for _, env := range []string{"prod", "staging", "test"} {
+		for _, env := range []string{"prd", "dev", "qas"} {
 			const tq = `INSERT INTO service_targets (id, service_id, env, ansible_group, port, replicas, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?)`
 			if _, err := tx.ExecContext(ctx, tq,
