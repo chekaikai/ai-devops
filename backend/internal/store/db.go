@@ -26,7 +26,8 @@ type DB struct {
 //
 // 连接池按「管理后台」的并发量配置：读多写少、单实例几十个并发足够。
 // 启动时会等待数据库就绪（容器编排下 MySQL 往往比应用晚就绪），最多等 60 秒。
-func Open(ctx context.Context, dsn string) (*DB, error) {
+// migrationsDir 是迁移 SQL 所在目录（一般来自 MIGRATIONS_DIR 配置）。
+func Open(ctx context.Context, dsn string, migrationsDir string) (*DB, error) {
 	if dsn == "" {
 		return nil, fmt.Errorf("MYSQL_DSN 未配置")
 	}
@@ -68,7 +69,7 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 	}
 
 	db := &DB{DB: sqlDB}
-	if err := migrate(ctx, db); err != nil {
+	if err := migrate(ctx, db, migrationsDir); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}

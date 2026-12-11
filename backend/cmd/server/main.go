@@ -46,7 +46,7 @@ func run() error {
 	bootCtx, cancelBoot := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancelBoot()
 
-	db, err := store.Open(bootCtx, cfg.DatabaseDSN)
+	db, err := store.Open(bootCtx, cfg.DatabaseDSN, cfg.MigrationsDir)
 	if err != nil {
 		return err
 	}

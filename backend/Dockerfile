@@ -1,29 +1,28 @@
 # 单镜像交付：前端静态资源 + Go API 在同一个容器里，Go 直接托管 dist/。
 # 因此不需要 Nginx，也没有跨容器反代的一跳。
 #
-# 构建上下文是「devops-backend 的父目录」，因为要同时拿到前后端两个目录：
-#   docker compose -f devops-backend/compose.yaml up --build
-# 或在 devops-backend 目录下直接 docker compose up --build。
+# 构建上下文是「backend 的父目录」（仓库根），因为要同时拿到前后端两个目录：
+#   cd backend && docker compose up --build
 
 # ── 1. 前端构建 ────────────────────────────────────────────────
 FROM node:20-alpine AS web
 WORKDIR /web
 
 # 先只拷依赖清单：源码变化时可以命中 npm ci 的层缓存。
-COPY devops-frontend/package.json devops-frontend/package-lock.json ./
+COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
-COPY devops-frontend/ ./
+COPY frontend/ ./
 RUN npm run build
 
 # ── 2. Go 构建 ────────────────────────────────────────────────
 FROM golang:1.23-alpine AS api
 WORKDIR /src
 
-COPY devops-backend/go.mod devops-backend/go.sum ./
+COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 
-COPY devops-backend/ ./
+COPY backend/ ./
 # 静态编译：运行时镜像不需要 libc，modernc sqlite 也是纯 Go。
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server \
  && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \

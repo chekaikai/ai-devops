@@ -58,7 +58,7 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	db, err := store.Open(ctx, cfg.DatabaseDSN)
+	db, err := store.Open(ctx, cfg.DatabaseDSN, cfg.MigrationsDir)
 	if err != nil {
 		return err
 	}

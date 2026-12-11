@@ -1,12 +1,15 @@
-# 一键启动：MySQL 8.0（≥8.0.19）+ 平台应用（前端静态资源已打进同一个镜像）。
+# 一键启动：MySQL 8.0（≥8.0.19）+ 平台应用（前端已打进同一镜像）。
 #
-#   cp .env.docker.example .env.docker   # 填入两个必须的密钥
+#   cp .env.docker.example .env.docker     # 至少填 CREDENTIAL_KEY / JWT_ACCESS_SECRET
 #   docker compose --env-file .env.docker up -d --build
 #
-# 说明：
-#   - 应用镜像从父目录构建，因为要同时打包 ../devops-frontend；
-#   - MySQL 数据与制品目录分别放在命名卷里，容器重建不丢；
-#   - 不需要 Nginx / Redis / MQ：Go 直接托管前端，任务队列在 MySQL 里。
+# 数据库账号（唯一来源，.env.docker 与这里保持一致）：
+#   root   / ${MYSQL_ROOT_PASSWORD}   默认 root-change-me
+#   业务账号 ${MYSQL_USER} / ${MYSQL_PASSWORD}   默认 ops / ops-change-me
+#
+# 迁移 SQL 不随容器分发：
+#   全新部署 → 手动执行 sql/init.sql
+#   升级      → 手动执行 sql/update_sql.sql
 name: ops-platform
 
 services:
@@ -25,7 +28,7 @@ services:
     volumes:
       - mysql-data:/var/lib/mysql
     ports:
-      # 只绑定本机回环，方便用客户端排查；不向局域网暴露数据库端口。
+      # 只绑回环，便于本机客户端排查；不向局域网暴露数据库端口。
       - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
@@ -33,39 +36,44 @@ services:
       timeout: 5s
       retries: 12
       start_period: 40s
-    networks:
-      - ops
+    networks: [ops]
 
   app:
     build:
       context: ..
-      dockerfile: devops-backend/Dockerfile
+      dockerfile: backend/Dockerfile
     image: ops-platform:latest
     restart: unless-stopped
     depends_on:
       mysql:
         condition: service_healthy
     environment:
+      # ── 基础 ──────────────────────────────────────────────
       APP_ENV: production
       API_PORT: "8081"
-      MYSQL_DSN: "${MYSQL_USER:-ops}:${MYSQL_PASSWORD:-ops-change-me}@tcp(mysql:3306)/${MYSQL_DATABASE:-ops_platform}?charset=utf8mb4&parseTime=false"
-      CREDENTIAL_KEY: ${CREDENTIAL_KEY:?请先设置 CREDENTIAL_KEY（openssl rand -base64 32）}
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?请先设置 JWT_ACCESS_SECRET（至少 16 个字符）}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081}
       ARTIFACT_DIR: /data/artifacts
+      # ── 数据库（与上面 mysql 段同一组变量）─────────────────
+      MYSQL_DSN: "${MYSQL_USER:-ops}:${MYSQL_PASSWORD:-ops-change-me}@tcp(mysql:3306)/${MYSQL_DATABASE:-ops_platform}?charset=utf8mb4&parseTime=false"
+      # ── 必填密钥 ──────────────────────────────────────────
+      CREDENTIAL_KEY: ${CREDENTIAL_KEY:?请先设置 CREDENTIAL_KEY（openssl rand -base64 32）}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?请先设置 JWT_ACCESS_SECRET（至少 16 个字符）}
+      # ── 首个管理员（可选，仅空库生效）─────────────────────
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      # ── 适配器与指标 ──────────────────────────────────────
       ADAPTER_MODE: ${ADAPTER_MODE:-mock}
       METRICS_BACKEND: ${METRICS_BACKEND:-auto}
+      CONFIG_DEPLOY_BACKEND: ${CONFIG_DEPLOY_BACKEND:-mock}
+      # ── 平台内构建（可选）────────────────────────────────
       PLATFORM_BUILD: ${PLATFORM_BUILD:-off}
       KANIKO_IMAGE: ${KANIKO_IMAGE:-gcr.io/kaniko-project/executor:latest}
       BUILD_GIT_IMAGE: ${BUILD_GIT_IMAGE:-alpine/git:latest}
       BUILD_NAMESPACE: ${BUILD_NAMESPACE:-default}
       BUILD_TIMEOUT_MS: ${BUILD_TIMEOUT_MS:-600000}
       BUILD_REGISTRY_MIRRORS: ${BUILD_REGISTRY_MIRRORS:-}
-      CONFIG_DEPLOY_BACKEND: ${CONFIG_DEPLOY_BACKEND:-mock}
-      # 以下外部系统按需在 .env.docker 里填写，留空即不启用。
+      # ── 外部系统（留空即不启用）──────────────────────────
       JENKINS_URL: ${JENKINS_URL:-}
       JENKINS_USER: ${JENKINS_USER:-}
       JENKINS_API_TOKEN: ${JENKINS_API_TOKEN:-}
@@ -78,8 +86,7 @@ services:
       - artifacts:/data/artifacts
     ports:
       - "${API_PORT:-8081}:8081"
-    networks:
-      - ops
+    networks: [ops]
 
 volumes:
   mysql-data:

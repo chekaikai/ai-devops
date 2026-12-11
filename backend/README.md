@@ -37,7 +37,7 @@
 │   │   └── wsprobe/                WebSocket 连通性探针
 │   ├── internal/
 │   │   ├── config/                 环境变量解析与启动期校验
-│   │   ├── store/                  MySQL 连接池 + migrations_mysql/ 迁移
+│   │   ├── store/                  MySQL 连接池 + 迁移执行器（SQL 见 ../sql/）
 │   │   ├── jobs/                   任务队列（投递/领取/取消/启动恢复）
 │   │   ├── cryptox/                AES-256-GCM 凭据加解密
 │   │   ├── httpx/                  外部系统统一 HTTP 客户端
@@ -306,7 +306,10 @@ CREATE USER 'ops'@'%' IDENTIFIED BY '<强密码>';
 GRANT ALL PRIVILEGES ON ops_platform.* TO 'ops'@'%';
 FLUSH PRIVILEGES;
 ```
-迁移由应用启动时自动执行（`schema_migrations` 记录版本）。
+迁移 SQL 不编译进二进制，全部集中在 [sql/](sql/) 目录，应用启动不依赖 SQL 文件。
+全新部署执行 [sql/init.sql](sql/init.sql) 一次性初始化（建出完整 schema 并标记全部版本已应用）；
+升级执行 [sql/update_sql.sql](sql/update_sql.sql)（基线之后的全部增量变更）。
+本地开发如需自动迁移，可自行建「编号_名称.sql」目录并用 `MIGRATIONS_DIR` 指向（默认 `./migrations`）。
 
 ### 7.5 构建产物
 ```bash

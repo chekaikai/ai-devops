@@ -22,7 +22,7 @@
 | 语言 / 运行时 | TypeScript + Node 22（部署要带 200MB+ node_modules） | Go 1.23（单文件约 15MB，scp 上去就能跑） |
 | HTTP | Express 4 | `chi` v5（贴标准库，中间件模型与 Express 接近） |
 | 数据库 | SQLite 单文件（单写者，不能多副本） | MySQL 8（InnoDB / utf8mb4，连接池，可多副本） |
-| 迁移 | 代码里的 `migrations[]` 数组 | embed SQL 基线 + `schema_migrations` 版本表；旧 SQLite v1–v14 已折叠为 MySQL `0001_init.sql` |
+| 迁移 | 代码里的 `migrations[]` 数组 | 集中在 `sql/init.sql`（全新）+ `sql/update_sql.sql`（升级），不编译进二进制、全手动执行；`schema_migrations` 版本表记录；可选 `MIGRATIONS_DIR` 目录做开发期自动迁移 |
 | 校验 | zod | handler 内显式规则 + `apperr.Validation` 收集全部问题 |
 | 前端 | React 18 + 手写 fetch + 1410 行全局 CSS | Vue 3.5 `<script setup>` + Pinia + TanStack Query + Element Plus |
 

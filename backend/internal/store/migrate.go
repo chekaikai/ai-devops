@@ -2,22 +2,20 @@ package store
 
 import (
 	"context"
-	"embed"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// 迁移文件编译进二进制：部署时不需要额外携带 SQL 目录，
-// 也不会出现「代码是新的、迁移文件忘了拷」这种事故。
-//
-//go:embed migrations_mysql/*.sql
-var migrationsFS embed.FS
-
-const migrationsDir = "migrations_mysql"
+// 迁移文件从磁盘目录读取（默认 ./migrations，可用 MIGRATIONS_DIR 覆盖），
+// 不编译进二进制。目录不存在时不阻止启动：生产部署靠手动执行
+// sql/init.sql（全新）与 sql/update_sql.sql（升级）管理 schema；
+// 本地开发如需自动迁移，自行建「编号_名称.sql」目录并指向 MIGRATIONS_DIR。
 
 type migration struct {
 	version int
@@ -32,14 +30,23 @@ type migration struct {
 // 已执行的 DDL 会保留，人工修好后重跑即可（语句都写成幂等或只执行一次）。
 //
 // 多副本同时启动时用 MySQL 命名锁串行化迁移，避免两个实例同时建表。
-func migrate(ctx context.Context, db *DB) error {
+func migrate(ctx context.Context, db *DB, dir string) error {
+	if _, err := os.Stat(dir); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("访问迁移目录失败 %q: %w", dir, err)
+		}
+		// 手动管理模式：SQL 由部署方执行，目录不存在视为「不需要自动迁移」。
+		slog.Warn("迁移目录不存在，跳过自动迁移（全新部署请先执行 sql/init.sql）", "dir", dir)
+		return nil
+	}
+
 	unlock, err := acquireMigrationLock(ctx, db)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	list, err := loadMigrations()
+	list, err := loadMigrations(dir)
 	if err != nil {
 		return err
 	}
@@ -134,11 +141,11 @@ func appliedVersions(ctx context.Context, db *DB) (map[int]struct{}, error) {
 	return out, rows.Err()
 }
 
-// loadMigrations 解析 migrations_mysql/ 下的文件名，约定为 <4 位版本号>_<名称>.sql。
-func loadMigrations() ([]migration, error) {
-	entries, err := migrationsFS.ReadDir(migrationsDir)
+// loadMigrations 解析迁移目录下的文件名，约定为 <4 位版本号>_<名称>.sql。
+func loadMigrations(dir string) ([]migration, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("读取迁移目录失败: %w", err)
+		return nil, fmt.Errorf("读取迁移目录失败 %q: %w", dir, err)
 	}
 
 	list := make([]migration, 0, len(entries))
@@ -155,7 +162,7 @@ func loadMigrations() ([]migration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("迁移文件版本号不是数字: %s", entry.Name())
 		}
-		body, err := migrationsFS.ReadFile(migrationsDir + "/" + entry.Name())
+		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return nil, fmt.Errorf("读取迁移文件失败: %s: %w", entry.Name(), err)
 		}

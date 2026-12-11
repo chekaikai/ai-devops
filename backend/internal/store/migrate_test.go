@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -72,21 +74,15 @@ func TestSplitStatementsUnclosedQuote(t *testing.T) {
 	}
 }
 
-func TestBaselineMigrationLoads(t *testing.T) {
-	list, err := loadMigrations()
+func TestInitSQLBuildsCompleteSchema(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "..", "sql", "init.sql"))
 	if err != nil {
-		t.Fatalf("loadMigrations() error = %v", err)
-	}
-	if len(list) == 0 {
-		t.Fatal("no migrations embedded")
-	}
-	if list[0].version != 1 {
-		t.Fatalf("first migration version = %d, want 1", list[0].version)
+		t.Fatalf("读取 sql/init.sql 失败: %v", err)
 	}
 
-	statements, err := splitStatements(list[0].sql)
+	statements, err := splitStatements(string(body))
 	if err != nil {
-		t.Fatalf("splitStatements(baseline) error = %v", err)
+		t.Fatalf("splitStatements(init.sql) error = %v", err)
 	}
 
 	var creates int
@@ -95,9 +91,9 @@ func TestBaselineMigrationLoads(t *testing.T) {
 			creates++
 		}
 	}
-	// 22 张业务表 + 示例仓库 INSERT。数量变化时同步更新这里，
-	// 防止「新增表忘了写进基线」或「迁移文件被误删」。
-	if creates != 22 {
-		t.Errorf("baseline contains %d CREATE TABLE statements, want 22", creates)
+	// 全部业务表 + schema_migrations 版本表 = 24 张。数量变化时同步更新这里，
+	// 防止「新增表忘了写进 init.sql」或「迁移内容被误删」。
+	if creates != 24 {
+		t.Errorf("init.sql contains %d CREATE TABLE statements, want 24", creates)
 	}
 }

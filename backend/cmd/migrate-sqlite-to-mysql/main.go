@@ -6,7 +6,8 @@
 //	  go run ./cmd/migrate-sqlite-to-mysql -sqlite ./data/platform.db
 //
 // 设计要点：
-//   - 目标库由 store.Open 自动建表（MySQL 基线迁移），本工具只搬数据；
+//   - 目标库 schema：先执行 sql/init.sql，或让 store.Open 按 MIGRATIONS_DIR 目录自动迁移，
+//     本工具只搬数据；
 //   - 按外键拓扑顺序逐表写入，父表先于子表；
 //   - 写入前先统计源库孤儿行（外键指向不存在的父记录），这些行 MySQL 无法接收；
 //   - 主键冲突视为「已存在」跳过，可安全重跑；外键拒绝视为孤儿跳过；
@@ -86,6 +87,14 @@ var fkRelations = []fkRelation{
 	{child: "monitor_panels", childCol: "datasource_id", parent: "prom_datasources", parentCol: "id"},
 }
 
+// migrationsDirDefault 返回迁移 SQL 目录：优先 MIGRATIONS_DIR，缺省 ./migrations。
+func migrationsDirDefault() string {
+	if v := strings.TrimSpace(os.Getenv("MIGRATIONS_DIR")); v != "" {
+		return v
+	}
+	return "./migrations"
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "[迁移失败] %v\n", err)
@@ -96,6 +105,7 @@ func main() {
 func run() error {
 	sqlitePath := flag.String("sqlite", "./data/platform.db", "旧 SQLite 数据库文件路径")
 	mysqlDSN := flag.String("mysql", os.Getenv("MYSQL_DSN"), "目标 MySQL DSN（默认读 MYSQL_DSN）")
+	migrationsDir := flag.String("migrations", migrationsDirDefault(), "迁移 SQL 目录（默认读 MIGRATIONS_DIR 或 ./migrations）")
 	dryRun := flag.Bool("dry-run", false, "只统计行数，不写入 MySQL")
 	flag.Parse()
 
@@ -121,7 +131,7 @@ func run() error {
 		return fmt.Errorf("连接 SQLite 失败: %w", err)
 	}
 
-	dst, err := store.Open(ctx, *mysqlDSN)
+	dst, err := store.Open(ctx, *mysqlDSN, *migrationsDir)
 	if err != nil {
 		return fmt.Errorf("连接 MySQL 失败: %w", err)
 	}

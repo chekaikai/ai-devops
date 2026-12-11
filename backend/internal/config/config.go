@@ -129,10 +129,13 @@ type Config struct {
 	Port        int
 	LogLevel    slog.Level
 	DatabaseDSN string
-	Auth        Auth
-	CORSOrigins []string
-	Adapters    AdaptersConfig
-	AIOps       AIOpsConfig
+	// MigrationsDir 是迁移 SQL 文件目录（不编译进二进制，部署时挂载/指定）。
+	// 默认 ./migrations，可用 MIGRATIONS_DIR 覆盖。
+	MigrationsDir string
+	Auth          Auth
+	CORSOrigins   []string
+	Adapters      AdaptersConfig
+	AIOps         AIOpsConfig
 	// ArtifactDir 是平台内构建产出的非镜像制品（jar/war）的本地存储目录。
 	ArtifactDir string
 
@@ -151,10 +154,11 @@ func Load() (Config, error) {
 	var problems []string
 
 	cfg := Config{
-		Env:         envString("APP_ENV", "development"),
-		LogLevel:    parseLevel(envString("LOG_LEVEL", "info")),
-		DatabaseDSN: envString("MYSQL_DSN", ""),
-		ArtifactDir: envString("ARTIFACT_DIR", "./data/artifacts"),
+		Env:           envString("APP_ENV", "development"),
+		LogLevel:      parseLevel(envString("LOG_LEVEL", "info")),
+		DatabaseDSN:   envString("MYSQL_DSN", ""),
+		MigrationsDir: envString("MIGRATIONS_DIR", "./migrations"),
+		ArtifactDir:   envString("ARTIFACT_DIR", "./data/artifacts"),
 	}
 
 	// 数据库是外部 MySQL：启动前先校验 DSN 格式，避免连上之后才报错。
