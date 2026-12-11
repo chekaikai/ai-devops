@@ -10,6 +10,7 @@ import { applyPalette, getCustomBrand, getPalette, getTheme, PALETTES, type Pale
 import { request } from '@/lib/api'
 import type { ApprovalList } from '@/lib/types'
 import { toastError } from '@/lib/toast'
+import SidebarNav from '@/components/SidebarNav.vue'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -36,6 +37,60 @@ function toggleCollapsed() {
     // ignore
   }
 }
+
+// 可调整宽度侧边栏：拖动右缘调整，区间 180–320，持久化。
+const SIDEBAR_MIN = 180
+const SIDEBAR_MAX = 320
+const SIDEBAR_DEFAULT = 200
+const WIDTH_KEY = 'layout.sidebarWidth'
+const sidebarWidth = ref(SIDEBAR_DEFAULT)
+try {
+  const saved = Number(localStorage.getItem(WIDTH_KEY))
+  if (saved >= SIDEBAR_MIN && saved <= SIDEBAR_MAX) sidebarWidth.value = saved
+} catch {
+  // localStorage 不可用时保持默认宽度
+}
+
+const resizing = ref(false)
+let resizeStartX = 0
+let resizeStartW = 0
+
+function startResize(e: PointerEvent) {
+  if (collapsed.value) return
+  resizing.value = true
+  resizeStartX = e.clientX
+  resizeStartW = sidebarWidth.value
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+  window.addEventListener('pointermove', onResizeMove)
+  window.addEventListener('pointerup', stopResize)
+}
+
+function onResizeMove(e: PointerEvent) {
+  if (!resizing.value) return
+  sidebarWidth.value = Math.min(
+    SIDEBAR_MAX,
+    Math.max(SIDEBAR_MIN, resizeStartW + (e.clientX - resizeStartX)),
+  )
+}
+
+function stopResize() {
+  resizing.value = false
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+  window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', stopResize)
+  try {
+    localStorage.setItem(WIDTH_KEY, String(sidebarWidth.value))
+  } catch {
+    // ignore
+  }
+}
+
+const sidebarStyle = computed(() => {
+  const w = collapsed.value ? 76 : sidebarWidth.value
+  return { width: `${w}px`, flexBasis: `${w}px` }
+})
 
 // 待办角标：只有审批人和管理员需要看，viewer/operator 不发这个请求。
 const { data: approvals } = useQuery({
@@ -73,8 +128,7 @@ const menuItems = computed<MenuItem[]>(() => {
       label: t('menu.infrastructure'),
       children: [
         { path: '/hosts', icon: 'Monitor', label: t('menu.hosts') },
-        { path: '/monitor', icon: 'DataLine', label: t('menu.monitor') },
-        { path: '/observability', icon: 'DataBoard', label: t('menu.observability') },
+        { path: '/monitor', icon: 'DataLine', label: t('menu.monitorScreen') },
         { path: '/monitor-config', icon: 'TrendCharts', label: t('menu.monitorConfig') },
       ],
     },
@@ -230,6 +284,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onDocumentMouseDown)
+  stopResize()
 })
 
 function openInfo(title: string, body: string) {
@@ -301,7 +356,7 @@ async function submitPassword() {
 
 <template>
   <div class="app-layout">
-    <aside class="sidebar" :class="{ collapsed }">
+    <aside class="sidebar" :class="{ collapsed, resizing }" :style="sidebarStyle">
       <div class="sidebar-logo">
         <div class="logo-icon">OP</div>
         <div class="logo-copy">
@@ -310,38 +365,19 @@ async function submitPassword() {
         </div>
       </div>
 
-      <el-menu
-        class="sidebar-nav"
-        :default-active="activeMenu"
-        :collapse="collapsed"
-        :collapse-transition="false"
-        :unique-opened="false"
-        router
-      >
-        <template v-for="item in menuItems" :key="item.key">
-          <el-sub-menu v-if="item.children" :index="item.key">
-            <template #title>
-              <el-icon><component :is="item.icon" /></el-icon>
-              <span class="menu-title">{{ item.label }}</span>
-            </template>
-            <el-menu-item v-for="child in item.children" :key="child.path" :index="child.path">
-              <el-icon><component :is="child.icon" /></el-icon>
-              <template #title>
-                <span class="menu-title">
-                  {{ child.label }}
-                  <span v-if="child.badge" class="menu-badge">{{ child.badge > 99 ? '99+' : child.badge }}</span>
-                </span>
-              </template>
-            </el-menu-item>
-          </el-sub-menu>
+      <SidebarNav
+        :items="menuItems"
+        :collapsed="collapsed"
+        :active-path="activeMenu"
+        @navigate="(path) => router.push(path)"
+      />
 
-          <el-menu-item v-else :index="item.path">
-            <el-icon><component :is="item.icon" /></el-icon>
-            <template #title>{{ item.label }}</template>
-          </el-menu-item>
-        </template>
-      </el-menu>
-
+      <div
+        v-if="!collapsed"
+        class="sidebar-resizer"
+        :title="t('layout.resizeSidebar')"
+        @pointerdown="startResize"
+      ></div>
     </aside>
 
     <div class="main-area">
@@ -536,6 +572,7 @@ async function submitPassword() {
 }
 
 .sidebar {
+  position: relative;
   width: 200px;
   flex: 0 0 200px;
   display: flex;
@@ -575,9 +612,43 @@ async function submitPassword() {
   z-index: 20;
 }
 
+.sidebar.resizing {
+  transition: none;
+}
+
 .sidebar.collapsed {
   width: 76px;
   flex-basis: 76px;
+}
+
+/* 拖拽调宽手柄：悬停出现细条，光标 col-resize */
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 6;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 40px;
+  border-radius: 3px;
+  background: var(--sb-border);
+  opacity: 0;
+  transition: opacity 0.16s ease, background 0.16s ease;
+}
+
+.sidebar-resizer:hover::after {
+  opacity: 1;
+  background: var(--sb-active-text);
 }
 
 .sidebar-logo {
@@ -650,112 +721,6 @@ async function submitPassword() {
   height: 5px;
   border-radius: 50%;
   background: var(--sb-logo-sub);
-}
-
-.sidebar-nav {
-  flex: 1;
-  min-height: 0;
-  padding: 10px 8px 14px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  border-right: none;
-  background: transparent;
-  --el-menu-bg-color: transparent;
-  --el-menu-text-color: var(--sb-text);
-  --el-menu-active-color: var(--sb-active-text);
-  --el-menu-hover-bg-color: transparent;
-  --el-menu-item-height: 40px;
-}
-
-.sidebar-nav::-webkit-scrollbar {
-  width: 4px;
-}
-
-.sidebar-nav::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
-  border-radius: 4px;
-}
-
-.sidebar-nav :deep(.el-menu-item),
-.sidebar-nav :deep(.el-sub-menu__title) {
-  height: 40px;
-  line-height: 40px;
-  margin: 2px 0;
-  padding: 0 10px !important;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  color: var(--sb-text);
-  font-size: 13px;
-  font-weight: 500;
-  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
-}
-
-.sidebar-nav :deep(.el-menu-item:hover),
-.sidebar-nav :deep(.el-sub-menu__title:hover) {
-  background: var(--sb-hover) !important;
-  color: var(--sb-opened-text);
-  border-color: rgba(148, 163, 184, 0.12);
-}
-
-.sidebar-nav :deep(.el-menu-item.is-active) {
-  background: var(--sb-active-bg) !important;
-  color: var(--sb-active-text);
-  font-weight: 600;
-  border-color: rgba(96, 165, 250, 0.2);
-}
-
-.sidebar-nav :deep(.el-sub-menu.is-opened > .el-sub-menu__title) {
-  background: var(--sb-opened-bg);
-  color: var(--sb-opened-text);
-}
-
-.sidebar-nav :deep(.el-menu-item .el-icon),
-.sidebar-nav :deep(.el-sub-menu__title .el-icon) {
-  margin-right: 8px;
-  color: var(--sb-icon);
-  font-size: 16px;
-}
-
-.sidebar-nav :deep(.el-menu-item.is-active .el-icon),
-.sidebar-nav :deep(.el-sub-menu.is-opened > .el-sub-menu__title .el-icon) {
-  color: var(--sb-active-text);
-}
-
-.sidebar-nav :deep(.el-sub-menu .el-menu) {
-  background: transparent !important;
-}
-
-.sidebar-nav :deep(.el-menu--inline .el-menu-item) {
-  height: 36px;
-  line-height: 36px;
-  margin: 1px 0 1px 4px;
-  padding-left: 30px !important;
-  border-radius: 9px;
-  font-size: 13px;
-}
-
-.sidebar-nav :deep(.el-sub-menu__icon-arrow) {
-  color: var(--sb-icon);
-}
-
-.menu-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.menu-badge {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9px;
-  background: #f56c6c;
-  color: #fff;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 18px;
-  text-align: center;
 }
 
 .sidebar-footer {

@@ -977,13 +977,15 @@ html.dark body {
   border-radius: 10px;
 }
 
-.el-button--primary:not(.is-text):not(.is-link) {
+/* plain 按钮由 Element 自带「浅底 + 主色文字」，这里不能覆盖成实心渐变，
+   否则文字和背景同色会变成一块没有文字的蓝色。 */
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
   background: linear-gradient(135deg, var(--brand), color-mix(in srgb, var(--brand) 62%, #22b8cf));
   border: none;
   box-shadow: 0 6px 16px color-mix(in srgb, var(--brand) 26%, transparent);
 }
 
-.el-button--primary:not(.is-text):not(.is-link):hover {
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover {
   background: linear-gradient(135deg, color-mix(in srgb, var(--brand) 88%, #ffffff), color-mix(in srgb, var(--brand) 58%, #22b8cf));
   box-shadow: 0 8px 20px color-mix(in srgb, var(--brand) 34%, transparent);
 }

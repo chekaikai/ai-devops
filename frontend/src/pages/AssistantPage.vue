@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '@/lib/api'
-import type { AssistantChatResponse, AssistantModel, AssistantStatus, AssistantToolTrace } from '@/lib/types'
+import type { AiopsModel, AssistantChatResponse, AssistantModel, AssistantStatus, AssistantToolTrace } from '@/lib/types'
 
 const { t, te } = useI18n()
 const router = useRouter()
@@ -23,7 +23,7 @@ interface ChatMessage {
 const statusQuery = useQuery({
   queryKey: ['assistant-status'],
   queryFn: () => request<{ status: AssistantStatus }>('/api/assistant/status'),
-  staleTime: 30_000,
+  staleTime: 0,
   retry: false,
 })
 
@@ -32,11 +32,24 @@ const status = computed<AssistantStatus | null>(() => statusQuery.data.value?.st
 const modelsQuery = useQuery({
   queryKey: ['assistant-models'],
   queryFn: () => request<{ items: AssistantModel[] }>('/api/assistant/models'),
-  staleTime: 60_000,
+  staleTime: 0,
   retry: false,
 })
 
 const models = computed(() => modelsQuery.data.value?.items ?? [])
+
+// 没有可用模型时，再看一眼全量配置：区分「完全没配」和「配了但被停用」。
+const allModelsQuery = useQuery({
+  queryKey: ['aiops-models'],
+  queryFn: () => request<{ items: AiopsModel[] }>('/api/aiops/models'),
+  staleTime: 0,
+  retry: false,
+  enabled: computed(() => !models.value.length),
+})
+
+const disabledModels = computed(() =>
+  models.value.length ? [] : (allModelsQuery.data.value?.items ?? []).filter((m) => !m.enabled),
+)
 
 const MODEL_KEY = 'assistant.modelId'
 const selectedModelId = ref('')
@@ -231,8 +244,11 @@ function goConfig() {
       <el-alert v-if="!models.length && status && !status.configured" type="warning" :closable="false" show-icon class="config-alert">
         <template #title>
           <div class="config-alert-body">
-            <span>{{ status.error || t('assistant.notConfigured') }}</span>
-            <el-button size="small" type="primary" plain @click="goConfig">{{ t('assistant.goConfig') }}</el-button>
+            <span v-if="disabledModels.length">{{ t('assistant.modelDisabled', { name: disabledModels[0].name }) }}</span>
+            <span v-else>{{ status.error || t('assistant.notConfigured') }}</span>
+            <el-button size="small" type="primary" plain @click="goConfig">
+              {{ disabledModels.length ? t('assistant.goEnable') : t('assistant.goConfig') }}
+            </el-button>
           </div>
         </template>
       </el-alert>
