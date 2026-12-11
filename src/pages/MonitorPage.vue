@@ -5,9 +5,9 @@ import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
-import type { BigScreen, MonitorPanel, MetricSeries } from '@/lib/types'
+import type { ApprovalList, BigScreen, Finding, MonitorPanel, MetricSeries, Release, Service } from '@/lib/types'
 import MonitorPanelCard from '@/components/MonitorPanelCard.vue'
-import { formatTime } from '@/lib/format'
+import { formatDateTime, formatTime } from '@/lib/format'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -135,6 +135,264 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
   if (h.unknown) parts.push(`${t('monitor.unknown')} ${h.unknown}`)
   return parts.join(' · ')
 }
+
+// ── 业务观测区：服务健康度 / SLA / 业务墙（来自服务目录与发布记录） ──
+const { data: servicesData } = useQuery({
+  queryKey: ['ops-biz-services'],
+  queryFn: () => request<{ items: Service[] }>('/api/services'),
+  refetchInterval: computed(() => (autoRefresh.value ? 30_000 : false)),
+})
+const { data: releaseData } = useQuery({
+  queryKey: ['ops-biz-releases'],
+  queryFn: () => request<{ items: Release[] }>('/api/releases?limit=200'),
+  refetchInterval: computed(() => (autoRefresh.value ? 15_000 : false)),
+})
+const { data: approvalData } = useQuery({
+  queryKey: ['ops-biz-approvals'],
+  queryFn: () => request<ApprovalList>('/api/approvals?status=pending'),
+  refetchInterval: computed(() => (autoRefresh.value ? 15_000 : false)),
+})
+const services = computed(() => servicesData.value?.items ?? [])
+const releases = computed(() => releaseData.value?.items ?? [])
+const approvals = computed(() => approvalData.value?.items ?? [])
+
+interface BizStat {
+  service: Service
+  total: number
+  success: number
+  failed: number
+  health: number | null
+  sla: number | null
+  grade: string
+  alerts: number
+  resources: number
+  p95: number
+  last: Release | null
+  status: 'healthy' | 'warning' | 'critical' | 'idle'
+}
+
+function withinDays(iso: string, days: number) {
+  return Date.now() - new Date(iso).getTime() <= days * 86400_000
+}
+
+function percentile(values: number[], p: number) {
+  if (!values.length) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  return Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))])
+}
+
+function bizStatusText(status: string) {
+  return t(`observability.status.${status}`)
+}
+
+function bizStatusTone(status: string) {
+  if (status === 'success') return 'ok'
+  if (status === 'failed') return 'crit'
+  if (status === 'deploying' || status === 'approved') return 'run'
+  if (status === 'pending_approval') return 'warn'
+  return 'idle'
+}
+
+function bizHealthColor(stat: BizStat) {
+  if (stat.status === 'critical') return themeColor('--danger', '#dc2626')
+  if (stat.status === 'warning') return themeColor('--warn', '#d97706')
+  if (stat.status === 'idle') return themeColor('--dot-idle', '#b7c0cd')
+  return themeColor('--ok', '#16a34a')
+}
+
+function bizRingDash(stat: BizStat) {
+  const r = 22
+  const c = 2 * Math.PI * r
+  const pct = (stat.health ?? 0) / 100
+  return { r, c, dash: `${c * pct} ${c * (1 - pct)}` }
+}
+
+function bizFmtTime(iso?: string | null) {
+  if (!iso) return '—'
+  return formatDateTime(iso, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+
+function openReleases(stat: BizStat) {
+  void router.push({ path: '/releases', query: { serviceId: stat.service.id } })
+}
+
+const bizStats = computed<BizStat[]>(() => services.value.map((service) => {
+  const list = releases.value.filter((r) => r.serviceId === service.id)
+  const success = list.filter((r) => r.status === 'success').length
+  const failed = list.filter((r) => r.status === 'failed').length
+  const done = success + failed
+  const health = done ? Math.round((success / done) * 100) : null
+  const alerts = list.filter((r) => r.status === 'failed' && withinDays(r.createdAt, 7)).length
+    + approvals.value.filter((a) => a.serviceKey === service.key).length
+  const durations = list
+    .filter((r) => r.startedAt && r.finishedAt && r.status === 'success')
+    .map((r) => (new Date(r.finishedAt as string).getTime() - new Date(r.startedAt as string).getTime()) / 1000)
+  const last = list[0] ?? null
+  const grade = health == null ? '—' : health >= 95 ? 'A' : health >= 85 ? 'B' : health >= 70 ? 'C' : 'D'
+  const status: BizStat['status'] = health == null
+    ? 'idle'
+    : last?.status === 'failed' || health < 70
+      ? 'critical'
+      : health < 85 || alerts > 0
+        ? 'warning'
+        : 'healthy'
+  return {
+    service,
+    total: list.length,
+    success,
+    failed,
+    health,
+    sla: health,
+    grade,
+    alerts,
+    resources: service.targets?.length ?? 0,
+    p95: percentile(durations, 0.95),
+    last,
+    status,
+  }
+}).sort((a, b) => (a.health ?? -1) - (b.health ?? -1)))
+
+const bizSelectedId = ref('')
+const bizSelected = computed(() => bizStats.value.find((s) => s.service.id === bizSelectedId.value) ?? bizStats.value[0] ?? null)
+
+const bizKpi = computed(() => {
+  const monitored = bizStats.value.filter((s) => s.health != null)
+  const avg = monitored.length
+    ? Math.round(monitored.reduce((sum, s) => sum + (s.health ?? 0), 0) / monitored.length)
+    : 0
+  const total = bizStats.value.reduce((n, s) => n + s.success + s.failed, 0)
+  const success = bizStats.value.reduce((n, s) => n + s.success, 0)
+  const alerts = bizStats.value.reduce((n, s) => n + s.alerts, 0)
+  const faultSeconds = releases.value
+    .filter((r) => r.status === 'failed' && withinDays(r.createdAt, 30) && r.startedAt && r.finishedAt)
+    .reduce((sum, r) => sum + (new Date(r.finishedAt as string).getTime() - new Date(r.startedAt as string).getTime()) / 60000, 0)
+  return [
+    { key: 'biz', label: t('observability.businessSystems'), value: services.value.length, sub: t('observability.bizSub'), tone: 'cyan' },
+    { key: 'health', label: t('observability.avgHealth'), value: monitored.length ? `${avg}%` : '—', sub: t('observability.healthSub', { n: monitored.length }), tone: 'green' },
+    { key: 'sla', label: t('observability.annualSla'), value: total ? `${Math.round((success / total) * 100)}%` : '—', sub: t('observability.slaSub', { n: total }), tone: 'blue' },
+    { key: 'alerts', label: t('observability.alertCount'), value: alerts, sub: t('observability.alertSub'), tone: 'amber' },
+    { key: 'fault', label: t('observability.faultTime'), value: `${Math.round(faultSeconds)}m`, sub: t('observability.faultSub'), tone: 'red' },
+    { key: 'resources', label: t('observability.resourceCount'), value: bizStats.value.reduce((n, s) => n + s.resources, 0), sub: t('observability.resourceSub'), tone: 'purple' },
+  ]
+})
+
+const bizRecentAlerts = computed(() => {
+  const failed = releases.value
+    .filter((r) => r.status === 'failed')
+    .slice(0, 5)
+    .map((r) => ({ key: r.id, name: r.serviceName, text: `${r.version} ${bizStatusText('failed')}`, time: r.createdAt }))
+  const pending = approvals.value.slice(0, 3).map((a) => ({ key: a.id, name: a.serviceName, text: `${a.version} ${bizStatusText('pending_approval')}`, time: a.createdAt }))
+  return [...failed, ...pending].slice(0, 6)
+})
+
+const bizTicker = computed(() => {
+  const items = releases.value.slice(0, 4).map((r) => `${r.serviceName} ${r.version} ${bizStatusText(r.status)}`)
+  if (approvals.value.length) items.push(`${approvals.value.length} ${t('observability.pendingTicker')}`)
+  return items.length ? items : [t('observability.allClear')]
+})
+
+// ── 实时告警与 AIOps 根因分析流 ────────────────────────────
+const { data: findingsData } = useQuery({
+  queryKey: ['monitor-findings'],
+  queryFn: () => request<{ items: Finding[] }>('/api/aiops/findings?status=open&limit=8'),
+  refetchInterval: computed(() => (autoRefresh.value ? 30_000 : false)),
+})
+const findings = computed(() => findingsData.value?.items ?? [])
+const expandedFindingId = ref('')
+const expandedFinding = computed(() => findings.value.find((f) => f.id === expandedFindingId.value) ?? null)
+
+function toggleFinding(f: Finding) {
+  expandedFindingId.value = expandedFindingId.value === f.id ? '' : f.id
+}
+
+function severityLevel(severity: Finding['severity']) {
+  return severity === 'critical' ? 'P1' : 'P2'
+}
+
+function findingTime(iso: string) {
+  return formatDateTime(iso, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+
+// ── 集群资源水位：聚合主机 CPU / 内存 / 磁盘 ───────────────
+const clusterWaterLevel = computed(() => {
+  const list = (screen.value?.hosts ?? []).filter((h) => h.hasData)
+  const avg = (pick: (h: { cpuPct: number; memPct: number; diskPct: number }) => number) =>
+    list.length ? Math.round((list.reduce((sum, h) => sum + pick(h), 0) / list.length) * 10) / 10 : null
+  return {
+    cpu: avg((h) => h.cpuPct),
+    mem: avg((h) => h.memPct),
+    disk: avg((h) => h.diskPct),
+    hostCount: list.length,
+  }
+})
+
+const infraCards = computed(() => healths.value.slice(0, 4).map((h) => {
+  const tone = healthTone(h)
+  return {
+    key: h.key,
+    label: h.label,
+    sub: healthEmpty(h) ? t('monitor.wlNotConfigured') : `${h.score}% · ${healthDetail(h)}`,
+    tone,
+    tag: healthEmpty(h)
+      ? t('monitor.wlIdle')
+      : tone === 'crit'
+        ? t('monitor.critical')
+        : tone === 'warn'
+          ? t('monitor.warning')
+          : t('monitor.wlHealthy'),
+  }
+}))
+
+const infraHealthyCount = computed(() => infraCards.value.filter((c) => c.tone === 'ok' || c.tone === 'idle').length)
+
+// ── 近 24 小时部署频率与异常事件趋势（每 2 小时窗口） ───────
+const deployBuckets = computed(() => {
+  const now = Date.now()
+  const windowMs = 2 * 3600_000
+  const start = now - 24 * 3600_000
+  const buckets = Array.from({ length: 12 }, (_, i) => {
+    const from = start + i * windowMs
+    const to = from + windowMs
+    const inBucket = releases.value.filter((r) => {
+      const ts = new Date(r.createdAt).getTime()
+      return ts >= from && ts < to
+    })
+    const failed = inBucket.filter((r) => r.status === 'failed').length
+    return {
+      from,
+      label: `${new Date(from).getHours().toString().padStart(2, '0')}:00`,
+      count: inBucket.length,
+      failed,
+    }
+  })
+  const last24 = releases.value.filter((r) => new Date(r.createdAt).getTime() >= start)
+  const done = last24.filter((r) => r.status === 'success' || r.status === 'failed')
+  const failed = done.filter((r) => r.status === 'failed').length
+  const durations = last24
+    .filter((r) => r.startedAt && r.finishedAt && r.status === 'success')
+    .map((r) => (new Date(r.finishedAt as string).getTime() - new Date(r.startedAt as string).getTime()) / 60000)
+  const maxCount = Math.max(1, ...buckets.map((b) => b.count))
+  return {
+    buckets,
+    maxCount,
+    total: last24.length,
+    cfr: done.length ? Math.round((failed / done.length) * 1000) / 10 : null,
+    leadTime: durations.length ? Math.round(durations.reduce((s, v) => s + v, 0) / durations.length) : null,
+  }
+})
+
+const trendBarMax = computed(() => Math.max(1, ...deployBuckets.value.buckets.map((b) => b.count)))
+const trendLinePoints = computed(() => {
+  const buckets = deployBuckets.value.buckets
+  const max = Math.max(1, ...buckets.map((b) => b.failed))
+  const width = 100
+  const height = 100
+  return buckets.map((b, i) => {
+    const x = buckets.length > 1 ? (i / (buckets.length - 1)) * width : 0
+    const y = height - (b.failed / max) * (height - 12) - 6
+    return `${x.toFixed(2)},${y.toFixed(2)}`
+  }).join(' ')
+})
 </script>
 
 <template>
@@ -216,6 +474,120 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
       </div>
     </section>
 
+    <!-- 集群资源水位 + 实时告警与 AIOps 根因分析流 -->
+    <section class="ops-grid">
+      <div class="ops-card water-card">
+        <div class="ops-card-head">
+          <span class="ops-card-title">{{ t('monitor.wlTitle') }}</span>
+          <span class="ops-card-badge">{{ t('monitor.wlCluster', { n: clusterWaterLevel.hostCount }) }}</span>
+        </div>
+        <div class="wl-bars">
+          <div v-for="bar in [
+            { key: 'cpu', label: t('monitor.wlCpu'), pct: clusterWaterLevel.cpu, tone: 'blue' },
+            { key: 'mem', label: t('monitor.wlMem'), pct: clusterWaterLevel.mem, tone: 'amber' },
+            { key: 'disk', label: t('monitor.wlDisk'), pct: clusterWaterLevel.disk, tone: 'green' },
+          ]" :key="bar.key" class="wl-bar-row">
+            <div class="wl-bar-top">
+              <span class="wl-bar-label"><i class="wl-dot" :class="bar.tone"></i>{{ bar.label }}</span>
+              <span class="wl-bar-value">{{ bar.pct == null ? '—' : `${bar.pct}%` }}</span>
+            </div>
+            <div class="wl-track">
+              <div v-if="bar.pct != null" class="wl-fill" :class="bar.tone" :style="{ width: `${Math.min(100, bar.pct)}%` }"></div>
+            </div>
+          </div>
+        </div>
+        <div class="wl-infra">
+          <div class="wl-infra-head">
+            <span>{{ t('monitor.wlInfra') }}</span>
+            <span class="wl-infra-ok">{{ t('monitor.wlInfraOk', { n: infraHealthyCount }) }} / {{ infraCards.length }}</span>
+          </div>
+          <div class="wl-infra-grid">
+            <div v-for="c in infraCards" :key="c.key" class="wl-infra-card">
+              <span class="wl-infra-dot" :class="c.tone"></span>
+              <div class="wl-infra-info">
+                <span class="wl-infra-name">{{ c.label }}</span>
+                <span class="wl-infra-sub">{{ c.sub }}</span>
+              </div>
+              <span class="wl-infra-tag" :class="c.tone">{{ c.tag }}</span>
+            </div>
+            <div v-if="!infraCards.length" class="tiny muted wl-infra-empty">{{ t('common.empty') }}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ops-card alert-card">
+        <div class="ops-card-head">
+          <span class="ops-card-title">{{ t('monitor.alertTitle') }}</span>
+          <span class="ops-card-badge warn">{{ findings.length }}</span>
+        </div>
+        <p class="ops-card-sub">{{ t('monitor.alertHint') }}</p>
+        <div class="alert-list">
+          <div
+            v-for="f in findings"
+            :key="f.id"
+            class="alert-item"
+            :class="{ open: expandedFinding?.id === f.id }"
+          >
+            <button type="button" class="alert-main" @click="toggleFinding(f)">
+              <span class="alert-level" :class="f.severity">{{ severityLevel(f.severity) }}</span>
+              <span class="alert-body">
+                <span class="alert-title">{{ f.title }}</span>
+                <span class="alert-meta">{{ f.target }} · {{ f.category }} · {{ findingTime(f.detectedAt) }}</span>
+              </span>
+              <el-icon class="alert-arrow" :class="{ open: expandedFinding?.id === f.id }"><ArrowDown /></el-icon>
+            </button>
+            <div v-if="expandedFinding?.id === f.id" class="alert-detail">
+              <p class="alert-analysis"><b>AI</b>{{ f.analysis || t('monitor.alertNoAnalysis') }}</p>
+              <p v-if="f.suggestion" class="alert-suggestion"><b>{{ t('monitor.alertSuggestion') }}</b>{{ f.suggestion }}</p>
+            </div>
+          </div>
+          <div v-if="!findings.length" class="tiny muted alert-empty">{{ t('monitor.alertEmpty') }}</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 近 24 小时部署频率与异常事件趋势 -->
+    <section class="ops-card trend-card">
+      <div class="ops-card-head">
+        <span class="ops-card-title">{{ t('monitor.trendTitle') }}</span>
+        <span class="ops-card-sub-inline">{{ t('monitor.trendHint') }}</span>
+        <div class="trend-legend">
+          <span class="lg-bar"></span>{{ t('monitor.trendLegendDeploy') }}
+          <span class="lg-dot"></span>{{ t('monitor.trendLegendAlert') }}
+        </div>
+      </div>
+      <div class="trend-chart">
+        <div class="trend-grid-lines">
+          <span v-for="i in 4" :key="i"></span>
+        </div>
+        <div class="trend-bars">
+          <div v-for="b in deployBuckets.buckets" :key="b.from" class="trend-col" :title="`${b.label} · ${t('monitor.trendLegendDeploy')} ${b.count} · ${t('monitor.trendLegendAlert')} ${b.failed}`">
+            <div class="trend-bar" :style="{ height: `${(b.count / trendBarMax) * 100}%` }"></div>
+            <svg class="trend-line" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <polyline :points="trendLinePoints" fill="none" stroke="var(--warn)" stroke-width="2" vector-effect="non-scaling-stroke" />
+            </svg>
+          </div>
+        </div>
+        <div class="trend-x">
+          <span v-for="b in deployBuckets.buckets" :key="b.from">{{ b.label }}</span>
+        </div>
+      </div>
+      <div class="trend-stats">
+        <div class="trend-stat">
+          <span class="trend-stat-value">{{ deployBuckets.total }}</span>
+          <span class="trend-stat-label">{{ t('monitor.trendTotal') }}</span>
+        </div>
+        <div class="trend-stat">
+          <span class="trend-stat-value">{{ deployBuckets.cfr == null ? '—' : `${deployBuckets.cfr}%` }}</span>
+          <span class="trend-stat-label">{{ t('monitor.trendCfr') }}</span>
+        </div>
+        <div class="trend-stat">
+          <span class="trend-stat-value">{{ deployBuckets.leadTime == null ? '—' : `${deployBuckets.leadTime}m` }}</span>
+          <span class="trend-stat-label">{{ t('monitor.trendLead') }}</span>
+        </div>
+      </div>
+    </section>
+
     <section class="bottom-grid">
       <div class="host-panel">
         <div class="section-title"><span>{{ t('monitor.hostWatermark') }}</span><span class="tiny">{{ t('monitor.hostWatermarkSub') }}</span></div>
@@ -246,6 +618,132 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
         <div v-if="!screen?.datasources.length" class="tiny muted">{{ t('monitor.noDatasource') }}</div>
       </div>
     </section>
+
+    <!-- 业务观测分区 -->
+    <section class="biz-divider">
+      <span class="biz-divider-mark">B</span>
+      <span class="biz-divider-title">{{ t('observability.businessTitle') }}</span>
+      <span class="biz-divider-sub">{{ t('observability.businessSubtitle') }}</span>
+    </section>
+
+    <section class="biz-kpis">
+      <div v-for="k in bizKpi" :key="k.key" class="biz-kpi" :class="k.tone">
+        <span class="biz-kpi-label">{{ k.label }}</span>
+        <strong class="biz-kpi-value">{{ k.value }}</strong>
+        <span class="biz-kpi-sub">{{ k.sub }}</span>
+      </div>
+    </section>
+
+    <section class="biz-layout">
+      <aside class="biz-panel biz-list">
+        <h3>{{ t('observability.businessList') }} <b class="biz-count">{{ bizStats.length }}</b></h3>
+        <div class="biz-scroll">
+          <button
+            v-for="stat in bizStats"
+            :key="stat.service.id"
+            type="button"
+            class="biz-item"
+            :class="{ active: bizSelected?.service.id === stat.service.id }"
+            @click="bizSelectedId = stat.service.id"
+          >
+            <span class="biz-dot" :class="stat.status"></span>
+            <span class="biz-name">{{ stat.service.name }}</span>
+            <span class="biz-grade" :class="`g${stat.grade}`">{{ stat.grade }}</span>
+            <span v-if="stat.alerts" class="biz-alert">{{ stat.alerts }}</span>
+          </button>
+          <div v-if="!bizStats.length" class="biz-empty">{{ t('observability.noBusiness') }}</div>
+        </div>
+      </aside>
+
+      <main class="biz-panel biz-wall">
+        <h3>{{ t('observability.wall') }} <span class="biz-hint">{{ t('observability.wallHint') }}</span></h3>
+        <div class="biz-wall-grid">
+          <button
+            v-for="stat in bizStats"
+            :key="stat.service.id"
+            type="button"
+            class="biz-card"
+            :class="stat.status"
+            @click="bizSelectedId = stat.service.id"
+          >
+            <div class="biz-card-top">
+              <span class="biz-card-name">{{ stat.service.name }}</span>
+              <span class="biz-card-grade" :class="`g${stat.grade}`">{{ stat.grade }}</span>
+            </div>
+            <div class="biz-card-body">
+              <svg class="biz-ring" viewBox="0 0 56 56">
+                <circle cx="28" cy="28" :r="bizRingDash(stat).r" fill="none" stroke="var(--line)" stroke-width="6" />
+                <circle
+                  cx="28" cy="28" :r="bizRingDash(stat).r" fill="none"
+                  :stroke="bizHealthColor(stat)" stroke-width="6" stroke-linecap="round"
+                  :stroke-dasharray="bizRingDash(stat).dash" transform="rotate(-90 28 28)"
+                />
+                <text x="28" y="30" text-anchor="middle" class="biz-ring-text">{{ stat.health ?? '—' }}</text>
+              </svg>
+              <div class="biz-card-metrics">
+                <div><span>{{ t('observability.sla') }}</span><strong>{{ stat.sla == null ? '—' : `${stat.sla}%` }}</strong></div>
+                <div><span>{{ t('observability.alerts') }}</span><strong :class="{ danger: stat.alerts }">{{ stat.alerts }}</strong></div>
+                <div><span>{{ t('observability.resources') }}</span><strong>{{ stat.resources }}</strong></div>
+              </div>
+            </div>
+            <div class="biz-card-envs">
+              <span v-for="target in stat.service.targets" :key="target.env" class="biz-env-tag">{{ target.env }}</span>
+              <span v-if="!stat.service.targets?.length" class="biz-env-tag muted">{{ t('observability.unmonitored') }}</span>
+            </div>
+            <div class="biz-card-foot">
+              <span class="biz-status" :class="bizStatusTone(stat.last?.status ?? 'pending_approval')">
+                {{ stat.last ? bizStatusText(stat.last.status) : t('observability.unmonitored') }}
+              </span>
+              <span class="biz-last-time">{{ bizFmtTime(stat.last?.createdAt) }}</span>
+            </div>
+          </button>
+          <div v-if="!bizStats.length" class="biz-empty">{{ t('observability.noBusiness') }}</div>
+        </div>
+      </main>
+
+      <aside class="biz-panel biz-detail">
+        <h3>{{ t('observability.details') }}</h3>
+        <template v-if="bizSelected">
+          <div class="biz-detail-head">
+            <div>
+              <strong>{{ bizSelected.service.name }}</strong>
+              <span class="biz-owner">{{ bizSelected.service.owner || '—' }}</span>
+            </div>
+            <span class="biz-card-grade" :class="`g${bizSelected.grade}`">{{ bizSelected.grade }}</span>
+          </div>
+          <div class="biz-detail-score">
+            <span class="biz-score" :style="{ color: bizHealthColor(bizSelected) }">{{ bizSelected.health ?? '—' }}</span>
+            <span class="biz-score-unit">/ 100</span>
+            <span class="biz-detail-status" :class="bizSelected.status">{{ t(`observability.bizStatus.${bizSelected.status}`) }}</span>
+          </div>
+          <div class="biz-detail-kv">
+            <div><span>{{ t('observability.totalReleases') }}</span><b>{{ bizSelected.total }}</b></div>
+            <div><span>{{ t('observability.successCount') }}</span><b class="ok">{{ bizSelected.success }}</b></div>
+            <div><span>{{ t('observability.failCount') }}</span><b class="crit">{{ bizSelected.failed }}</b></div>
+            <div><span>{{ t('observability.p95') }}</span><b>{{ bizSelected.p95 ? `${bizSelected.p95}s` : '—' }}</b></div>
+          </div>
+          <div class="biz-detail-sub">{{ t('observability.recent') }}</div>
+          <div class="biz-detail-list">
+            <div v-for="r in releases.filter((x) => x.serviceId === bizSelected.service.id).slice(0, 5)" :key="r.id" class="biz-detail-row">
+              <span class="biz-status" :class="bizStatusTone(r.status)">{{ bizStatusText(r.status) }}</span>
+              <span class="mono">{{ r.version }}</span>
+              <span class="biz-env">{{ r.env }}</span>
+            </div>
+            <div v-if="bizSelected.total === 0" class="biz-empty">{{ t('observability.noReleases') }}</div>
+          </div>
+          <button type="button" class="biz-detail-link" @click="openReleases(bizSelected)">{{ t('observability.viewReleases') }}</button>
+        </template>
+        <div v-else class="biz-empty">{{ t('observability.selectHint') }}</div>
+      </aside>
+    </section>
+
+    <div class="biz-ticker">
+      <span class="biz-ticker-label">{{ t('observability.live') }}</span>
+      <div class="biz-ticker-track">
+        <span v-for="(item, i) in bizTicker" :key="i" class="biz-ticker-item">{{ item }}</span>
+      </div>
+      <span v-if="bizRecentAlerts.length" class="biz-ticker-alert">{{ bizRecentAlerts.length }} {{ t('observability.alerts') }}</span>
+    </div>
   </div>
 </template>
 
@@ -365,4 +863,187 @@ function healthDetail(h: { healthy: number; warning: number; critical: number; u
 .ds-name { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .ds-name small { color: var(--ink-3); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tiny { font-size: 11px; }
+
+/* ── 集群资源水位 / 实时告警流 / 24h 部署趋势 ── */
+.ops-grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 12px; margin-bottom: 16px; }
+@media (max-width: 1100px) { .ops-grid { grid-template-columns: 1fr; } }
+.ops-card { border: 1px solid var(--mon-line); border-radius: 10px; padding: 12px 14px; background: linear-gradient(140deg, var(--mon-panel), var(--mon-panel-2)); display: flex; flex-direction: column; min-width: 0; }
+.ops-card-head { display: flex; align-items: center; gap: 10px; }
+.ops-card-title { font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.ops-card-sub-inline { font-size: 11px; color: var(--ink-3); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ops-card-badge { margin-left: auto; padding: 2px 9px; border-radius: 10px; background: var(--brand-soft); color: var(--mon-accent); font-size: 11px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.ops-card-badge.warn { background: rgba(255, 180, 77, .16); color: var(--warn); }
+.ops-card-sub { margin: 4px 0 8px; font-size: 11px; color: var(--ink-3); }
+
+.wl-bars { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.wl-bar-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+.wl-bar-label { display: flex; align-items: center; gap: 7px; color: var(--ink-2); }
+.wl-bar-value { font-variant-numeric: tabular-nums; font-weight: 650; }
+.wl-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.wl-dot.blue { background: var(--mon-accent); } .wl-dot.amber { background: var(--warn); } .wl-dot.green { background: var(--ok); }
+.wl-track { height: 8px; border-radius: 4px; background: var(--surface-3); margin-top: 6px; overflow: hidden; }
+.wl-fill { height: 100%; border-radius: 4px; transition: width 0.4s ease; }
+.wl-fill.blue { background: linear-gradient(90deg, var(--mon-accent), #2f6fed); }
+.wl-fill.amber { background: linear-gradient(90deg, var(--warn), #f59e0b); }
+.wl-fill.green { background: linear-gradient(90deg, var(--ok), #34d399); }
+
+.wl-infra { margin-top: 14px; border-top: 1px dashed var(--mon-line); padding-top: 10px; }
+.wl-infra-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; color: var(--ink-2); margin-bottom: 8px; }
+.wl-infra-ok { font-size: 11px; font-weight: 500; color: var(--ok); }
+.wl-infra-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 520px) { .wl-infra-grid { grid-template-columns: 1fr; } }
+.wl-infra-card { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--mon-line); border-radius: 8px; background: var(--surface-2); min-width: 0; }
+.wl-infra-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.wl-infra-dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.wl-infra-dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+.wl-infra-dot.crit { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+.wl-infra-dot.idle { background: var(--dot-idle); }
+.wl-infra-info { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.wl-infra-name { font-size: 12px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-infra-sub { font-size: 10px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-infra-tag { flex-shrink: 0; padding: 1px 7px; border-radius: 8px; font-size: 10px; }
+.wl-infra-tag.ok { background: rgba(62, 224, 143, .14); color: var(--ok); }
+.wl-infra-tag.warn { background: rgba(255, 180, 77, .16); color: var(--warn); }
+.wl-infra-tag.crit { background: rgba(255, 95, 122, .16); color: var(--danger); }
+.wl-infra-tag.idle { background: rgba(127, 151, 189, .16); color: var(--ink-3); }
+.wl-infra-empty { grid-column: 1 / -1; text-align: center; padding: 8px 0; }
+
+.alert-list { display: flex; flex-direction: column; gap: 8px; overflow: auto; max-height: 340px; }
+.alert-item { border: 1px solid var(--mon-line); border-radius: 8px; background: var(--surface-2); overflow: hidden; transition: border-color .15s ease; }
+.alert-item.open { border-color: var(--mon-accent); }
+.alert-main { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: none; background: transparent; color: var(--ink); cursor: pointer; text-align: left; font-size: 12px; }
+.alert-main:hover { background: var(--surface-3); }
+.alert-level { flex-shrink: 0; min-width: 26px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; text-align: center; }
+.alert-level.critical { background: rgba(255, 95, 122, .18); color: var(--danger); }
+.alert-level.warning { background: rgba(255, 180, 77, .18); color: var(--warn); }
+.alert-level.info { background: rgba(127, 151, 189, .18); color: var(--ink-3); }
+.alert-body { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.alert-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.alert-meta { font-size: 10.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alert-arrow { flex-shrink: 0; color: var(--ink-3); transition: transform .2s ease; }
+.alert-arrow.open { transform: rotate(180deg); }
+.alert-detail { border-top: 1px dashed var(--mon-line); padding: 8px 10px; }
+.alert-detail p { margin: 0 0 6px; font-size: 11.5px; line-height: 1.6; color: var(--ink-2); }
+.alert-detail p:last-child { margin-bottom: 0; }
+.alert-detail b { margin-right: 6px; font-size: 10px; }
+.alert-analysis { background: var(--brand-soft); color: var(--mon-accent); padding: 6px 8px; border-radius: 6px; }
+.alert-analysis b { color: var(--mon-accent); }
+.alert-suggestion b { color: var(--ink-3); }
+.alert-empty { text-align: center; padding: 14px 0; }
+
+.trend-card { margin-bottom: 16px; }
+.trend-legend { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--ink-3); flex-shrink: 0; }
+.lg-bar { width: 10px; height: 10px; border-radius: 2px; background: var(--mon-accent); }
+.lg-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+.trend-chart { position: relative; margin-top: 12px; padding-top: 6px; }
+.trend-grid-lines { position: absolute; inset: 6px 0 22px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
+.trend-grid-lines span { border-top: 1px dashed var(--surface-3); height: 0; }
+.trend-bars { position: relative; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px; height: 140px; align-items: end; }
+.trend-col { position: relative; height: 100%; display: flex; align-items: flex-end; justify-content: center; }
+.trend-bar { width: 46%; border-radius: 4px 4px 0 0; background: linear-gradient(180deg, var(--mon-accent), rgba(47, 111, 237, .35)); min-height: 2px; transition: height .3s ease; }
+.trend-line { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.trend-x { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px; margin-top: 5px; }
+.trend-x span { text-align: center; font-size: 9.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.trend-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; border-top: 1px dashed var(--mon-line); margin-top: 12px; padding-top: 10px; }
+.trend-stat { display: flex; align-items: baseline; gap: 8px; }
+.trend-stat-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.trend-stat-label { font-size: 11px; color: var(--ink-3); }
+
+/* ── 业务观测区（服务健康度 / SLA / 业务墙） ── */
+.biz-divider { display: flex; align-items: center; gap: 10px; margin: 10px 0 14px; padding-top: 10px; border-top: 1px dashed var(--mon-line); }
+.biz-divider-mark { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; background: linear-gradient(135deg, #2f6fed, var(--mon-accent)); color: #fff; font-weight: 800; font-size: 13px; }
+.biz-divider-title { font-size: 16px; font-weight: 650; letter-spacing: 0.05em; }
+.biz-divider-sub { font-size: 11px; color: var(--ink-3); }
+.biz-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+@media (max-width: 1200px) { .biz-kpis { grid-template-columns: repeat(3, 1fr); } }
+.biz-kpi { border: 1px solid var(--mon-line); border-radius: 10px; padding: 12px 14px; background: linear-gradient(140deg, var(--surface), var(--surface-2)); position: relative; overflow: hidden; }
+.biz-kpi::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--tone, var(--mon-accent)); box-shadow: 0 0 16px var(--tone, var(--mon-accent)); }
+.biz-kpi.cyan { --tone: var(--mon-accent); } .biz-kpi.blue { --tone: var(--mon-accent); } .biz-kpi.green { --tone: var(--ok); } .biz-kpi.amber { --tone: var(--warn); } .biz-kpi.red { --tone: var(--danger); } .biz-kpi.purple { --tone: #a78bfa; }
+.biz-kpi-label { font-size: 11px; color: var(--ink-3); }
+.biz-kpi-value { display: block; margin-top: 4px; font-size: 26px; line-height: 1.1; font-weight: 700; font-variant-numeric: tabular-nums; }
+.biz-kpi-sub { font-size: 10px; color: var(--ink-3); }
+
+.biz-layout { display: grid; grid-template-columns: 0.9fr 2fr 1.1fr; gap: 12px; margin-bottom: 14px; }
+@media (max-width: 1280px) { .biz-layout { grid-template-columns: 1fr; } }
+.biz-panel { padding: 12px 14px; border: 1px solid var(--mon-line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.biz-panel h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--ink-2); letter-spacing: 1px; display: flex; align-items: center; gap: 8px; }
+.biz-panel h3::before { content: ''; width: 4px; height: 12px; border-radius: 2px; background: linear-gradient(180deg, var(--mon-accent), #2f6fed); }
+.biz-hint { margin-left: auto; font-size: 10.5px; color: var(--ink-3); font-weight: 400; letter-spacing: 0; }
+.biz-count { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 10px; background: rgba(53, 214, 255, .16); color: var(--mon-accent); font-size: 11px; text-align: center; }
+.biz-scroll { height: calc(100% - 30px); min-height: 320px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.biz-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 9px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--ink-2); font-size: 12px; cursor: pointer; text-align: left; }
+.biz-item:hover { background: var(--surface-2); }
+.biz-item.active { border-color: var(--mon-accent); background: var(--brand-soft); }
+.biz-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.biz-grade { width: 18px; height: 18px; display: grid; place-items: center; border-radius: 5px; font-size: 11px; font-weight: 700; }
+.biz-grade.gA { background: rgba(62,224,143,.18); color: var(--ok); }
+.biz-grade.gB { background: rgba(53,214,255,.16); color: var(--mon-accent); }
+.biz-grade.gC { background: rgba(255,180,77,.18); color: var(--warn); }
+.biz-grade.gD { background: rgba(255,95,122,.18); color: var(--danger); }
+.biz-alert { min-width: 16px; padding: 0 4px; border-radius: 8px; background: rgba(255, 95, 122, .18); color: var(--danger); font-size: 10px; text-align: center; }
+.biz-wall-grid { height: calc(100% - 30px); min-height: 320px; overflow: auto; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-content: start; }
+@media (max-width: 1280px) { .biz-wall-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.biz-card { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: linear-gradient(180deg, var(--surface), var(--surface-2)); color: var(--ink); text-align: left; cursor: pointer; transition: border-color .15s ease, transform .15s ease; }
+.biz-card:hover { border-color: var(--mon-accent); transform: translateY(-1px); }
+.biz-card.critical { box-shadow: inset 0 0 0 1px var(--danger); }
+.biz-card.warning { box-shadow: inset 0 0 0 1px var(--warn); }
+.biz-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.biz-card-name { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.biz-card-grade { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 6px; font-size: 12px; font-weight: 800; background: var(--brand-soft); color: var(--mon-accent); }
+.biz-card-grade.gA { background: rgba(62,224,143,.18); color: var(--ok); }
+.biz-card-grade.gB { background: rgba(53,214,255,.16); color: var(--mon-accent); }
+.biz-card-grade.gC { background: rgba(255,180,77,.18); color: var(--warn); }
+.biz-card-grade.gD { background: rgba(255,95,122,.18); color: var(--danger); }
+.biz-card-body { display: flex; align-items: center; gap: 12px; }
+.biz-ring { width: 56px; height: 56px; flex-shrink: 0; }
+.biz-ring-text { fill: var(--ink); font-size: 13px; font-weight: 700; }
+.biz-card-metrics { flex: 1; display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--ink-3); }
+.biz-card-metrics > div { display: flex; justify-content: space-between; gap: 8px; }
+.biz-card-metrics strong { color: var(--ink); font-weight: 600; }
+.biz-card-metrics strong.danger { color: var(--danger); }
+.biz-card-envs { display: flex; gap: 5px; flex-wrap: wrap; }
+.biz-env-tag { padding: 1px 6px; border-radius: 5px; background: rgba(75,139,255,.14); color: var(--mon-accent); font-size: 10px; }
+.biz-env-tag.muted { background: var(--surface-3); color: var(--ink-3); }
+.biz-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.biz-status { padding: 1px 6px; border-radius: 8px; font-size: 10.5px; text-align: center; }
+.biz-status.ok { background: rgba(62,224,143,.14); color: var(--ok); }
+.biz-status.crit { background: rgba(255,95,122,.16); color: var(--danger); }
+.biz-status.run { background: rgba(75,139,255,.16); color: var(--mon-accent); }
+.biz-status.warn { background: rgba(255,180,77,.16); color: var(--warn); }
+.biz-status.idle { background: rgba(127,151,189,.16); color: var(--ink-3); }
+.biz-last-time { font-size: 10.5px; color: var(--ink-3); }
+.biz-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.biz-dot.healthy { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.biz-dot.warning { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+.biz-dot.critical { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+.biz-dot.idle { background: var(--dot-idle); }
+.biz-detail { display: flex; flex-direction: column; gap: 10px; }
+.biz-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.biz-detail-head strong { display: block; font-size: 15px; }
+.biz-owner { display: block; margin-top: 2px; font-size: 11px; color: var(--ink-3); }
+.biz-detail-score { display: flex; align-items: baseline; gap: 6px; }
+.biz-score { font-size: 42px; font-weight: 800; line-height: 1; }
+.biz-score-unit { font-size: 11px; color: var(--ink-3); }
+.biz-detail-status { margin-left: auto; padding: 2px 8px; border-radius: 8px; font-size: 11px; }
+.biz-detail-status.healthy { background: rgba(62,224,143,.14); color: var(--ok); }
+.biz-detail-status.warning { background: rgba(255,180,77,.16); color: var(--warn); }
+.biz-detail-status.critical { background: rgba(255,95,122,.16); color: var(--danger); }
+.biz-detail-status.idle { background: rgba(127,151,189,.16); color: var(--ink-3); }
+.biz-detail-kv { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
+.biz-detail-kv > div { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--ink-3); }
+.biz-detail-kv b { color: var(--ink); }
+.biz-detail-sub { margin-top: 2px; font-size: 12px; color: var(--ink-2); }
+.biz-detail-list { display: flex; flex-direction: column; gap: 6px; overflow: auto; }
+.biz-detail-row { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--ink-2); }
+.biz-detail-row .biz-env { margin-left: auto; color: var(--ink-3); }
+.biz-detail-link { margin-top: auto; padding: 7px 10px; border: 1px solid rgba(53,214,255,.35); border-radius: 7px; background: rgba(53,214,255,.08); color: var(--mon-accent); font-size: 12px; cursor: pointer; }
+.biz-detail-link:hover { background: var(--surface-2); }
+.biz-ticker { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--mon-line); border-radius: 8px; background: var(--surface-2); overflow: hidden; }
+.biz-ticker-label { flex-shrink: 0; padding: 2px 8px; border-radius: 4px; background: var(--brand-soft); color: var(--mon-accent); font-size: 11px; }
+.biz-ticker-track { display: flex; gap: 26px; font-size: 12px; color: var(--ink-3); white-space: nowrap; animation: bizTicker 24s linear infinite; }
+.biz-ticker-item { color: var(--ink-2); }
+.biz-ticker-alert { margin-left: auto; flex-shrink: 0; color: var(--warn); font-size: 11px; }
+@keyframes bizTicker { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+.biz-empty { padding: 18px 0; text-align: center; color: var(--ink-3); font-size: 12px; }
+@media (max-width: 1280px) { .biz-ticker-track { animation: none; } }
 </style>

@@ -141,6 +141,22 @@ async function testAgent(item: AiopsMcpAgent) {
   }
 }
 
+async function toggleModel(item: AiopsModel) {
+  try {
+    await request(`/api/aiops/models/${item.id}`, {
+      method: 'PUT',
+      body: {
+        name: item.name, baseUrl: item.baseUrl, apiKey: '', model: item.model,
+        timeoutMs: item.timeoutMs, isDefault: item.isDefault, enabled: !item.enabled,
+      },
+    })
+    ElMessage.success(item.enabled ? t('aiops.modelDisabled') : t('aiops.modelEnabled'))
+    refetchModels()
+  } catch (e) {
+    toastError(e, t('aiops.saveFailed'))
+  }
+}
+
 async function setDefaultModel(item: AiopsModel) {
   try {
     await request(`/api/aiops/models/${item.id}`, {
@@ -246,9 +262,12 @@ function refreshAll() {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column v-if="auth.canWrite" :label="t('aiops.colActions')" width="260" align="right">
+        <el-table-column v-if="auth.canWrite" :label="t('aiops.colActions')" width="320" align="right">
           <template #default="{ row }">
             <el-button size="small" text @click="testModel(row)">{{ t('aiops.test') }}</el-button>
+            <el-button size="small" text :type="row.enabled ? undefined : 'primary'" @click="toggleModel(row)">
+              {{ row.enabled ? t('aiops.disabled') : t('aiops.enabled') }}
+            </el-button>
             <el-button v-if="!row.isDefault" size="small" text @click="setDefaultModel(row)">{{ t('aiops.setAsDefault') }}</el-button>
             <el-button size="small" text type="primary" @click="openModelDialog(row)">{{ t('aiops.edit') }}</el-button>
             <el-button size="small" text type="danger" @click="removeModel(row)">{{ t('aiops.delete') }}</el-button>
