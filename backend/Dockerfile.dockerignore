@@ -1,0 +1,23 @@
+# 构建上下文是 devops-backend 的父目录，只放行前后端源码。
+# BuildKit 会自动读取与 Dockerfile 同名的 <Dockerfile>.dockerignore。
+
+**
+!devops-backend
+!devops-backend/**
+!devops-frontend
+!devops-frontend/**
+
+# 后端：排除本地数据、密钥、IDE 与编译产物
+devops-backend/.git/**
+devops-backend/data/**
+devops-backend/bin/**
+devops-backend/.idea/**
+devops-backend/.env
+devops-backend/.env.*
+devops-backend/*.log
+
+# 前端：依赖与构建产物在镜像内重新生成
+devops-frontend/.git/**
+devops-frontend/node_modules/**
+devops-frontend/dist/**
+devops-frontend/.env*

@@ -1,0 +1,50 @@
+# 本地开发/测试用：Prometheus + Grafana。
+# 只监听 127.0.0.1，避免暴露到局域网；数据都在 ./data 下。
+name: ops-local-stack
+
+services:
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-docker.1ms.run/prom/prometheus:v2.53.2}
+    container_name: ops-prometheus
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9091:9090"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./data/prometheus:/prometheus
+    networks: [stack]
+
+  grafana:
+    image: ${GRAFANA_IMAGE:-docker.1ms.run/grafana/grafana:11.1.4}
+    container_name: ops-grafana
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      TZ: Asia/Shanghai
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-Grafana@12345}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # 允许被平台以 iframe 嵌入；本地栈只监听 127.0.0.1，匿名只读风险可控。
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/ops-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./data/grafana:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_started
+    networks: [stack]
+
+networks:
+  stack:
+    driver: bridge
+
