@@ -7,6 +7,7 @@ package aiops
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -223,6 +224,108 @@ func (r *Repository) Stats(ctx context.Context) (map[string]int, error) {
 		}
 	}
 	return out, rows.Err()
+}
+
+// RunRecord 是一轮巡检的留档：汇总指标 + 当轮发现项快照，供历史报告下载。
+type RunRecord struct {
+	ID         string    `json:"id"`
+	RunAt      string    `json:"runAt"`
+	Engine     string    `json:"engine"`
+	Categories []string  `json:"categories"`
+	Scanned    int       `json:"scanned"`
+	NewCount   int       `json:"newCount"`
+	Resolved   int64     `json:"resolved"`
+	DurationMS int64     `json:"durationMs"`
+	Warnings   []string  `json:"warnings"`
+	LLMEnabled bool      `json:"llmEnabled"`
+	LLMModel   string    `json:"llmModel"`
+	Findings   []Finding `json:"findings,omitempty"`
+}
+
+const runColumns = `id, run_at, engine, categories, scanned, new_count, resolved_count,
+	duration_ms, warnings, llm_enabled, llm_model`
+
+// SaveRun 保存一轮巡检，并只保留最近 1000 轮，避免历史表无限增长。
+func (r *Repository) SaveRun(ctx context.Context, run RunRecord) error {
+	categories, err := json.Marshal(run.Categories)
+	if err != nil {
+		return err
+	}
+	warnings, err := json.Marshal(run.Warnings)
+	if err != nil {
+		return err
+	}
+	findings, err := json.Marshal(run.Findings)
+	if err != nil {
+		return err
+	}
+	if _, err := r.db.ExecContext(ctx,
+		`INSERT INTO aiops_runs
+			(id, run_at, engine, categories, scanned, new_count, resolved_count,
+			 duration_ms, warnings, findings, llm_enabled, llm_model)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID, run.RunAt, run.Engine, string(categories), run.Scanned, run.NewCount,
+		run.Resolved, run.DurationMS, string(warnings), string(findings),
+		run.LLMEnabled, run.LLMModel); err != nil {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx,
+		`DELETE FROM aiops_runs WHERE id NOT IN (
+			SELECT id FROM (SELECT id FROM aiops_runs ORDER BY run_at DESC LIMIT 1000) t)`)
+	return err
+}
+
+// ListRuns 按时间倒序返回巡检历史（不含发现项明细）。
+func (r *Repository) ListRuns(ctx context.Context, limit, offset int) ([]RunRecord, int, error) {
+	var total int
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM aiops_runs`).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT `+runColumns+` FROM aiops_runs ORDER BY run_at DESC LIMIT ? OFFSET ?`,
+		limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []RunRecord{}
+	for rows.Next() {
+		var rec RunRecord
+		var categories, warnings string
+		if err := rows.Scan(&rec.ID, &rec.RunAt, &rec.Engine, &categories, &rec.Scanned,
+			&rec.NewCount, &rec.Resolved, &rec.DurationMS, &warnings,
+			&rec.LLMEnabled, &rec.LLMModel); err != nil {
+			return nil, 0, err
+		}
+		_ = json.Unmarshal([]byte(categories), &rec.Categories)
+		_ = json.Unmarshal([]byte(warnings), &rec.Warnings)
+		out = append(out, rec)
+	}
+	return out, total, rows.Err()
+}
+
+// GetRun 查询单轮巡检（含发现项快照），不存在时返回 (nil, nil)。
+func (r *Repository) GetRun(ctx context.Context, id string) (*RunRecord, error) {
+	row := r.db.QueryRowContext(ctx,
+		`SELECT `+runColumns+`, findings FROM aiops_runs WHERE id = ?`, id)
+	var rec RunRecord
+	var categories, warnings, findings string
+	err := row.Scan(&rec.ID, &rec.RunAt, &rec.Engine, &categories, &rec.Scanned,
+		&rec.NewCount, &rec.Resolved, &rec.DurationMS, &warnings,
+		&rec.LLMEnabled, &rec.LLMModel, &findings)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(categories), &rec.Categories)
+	_ = json.Unmarshal([]byte(warnings), &rec.Warnings)
+	_ = json.Unmarshal([]byte(findings), &rec.Findings)
+	return &rec, nil
 }
 
 // Signals 是规则引擎的输入，全部从业务库一次查出，避免 N+1。

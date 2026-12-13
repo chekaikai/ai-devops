@@ -1,0 +1,10 @@
+# 构建上下文是仓库根（要同时拿到 frontend/ 和 backend/），
+# 这里排掉本地产物，避免把宿主机的 node_modules（含 darwin 二进制）
+# 复制进镜像覆盖容器内 npm ci 装好的 linux 依赖。
+**/node_modules
+**/dist
+**/.vite
+.git
+.gitignore
+**/*.log
+backend/tmp

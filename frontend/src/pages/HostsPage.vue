@@ -44,8 +44,6 @@ const sourceLabel = computed(() => {
       return t('hosts.sshDirect')
     case 'prometheus':
       return 'Prometheus'
-    case 'mock':
-      return t('hosts.mockData')
     default:
       return t('hosts.unknown')
   }
@@ -215,7 +213,7 @@ function barColor(value: number) {
         <h1 class="page-title">{{ t('hosts.title') }}</h1>
         <p class="page-desc">
           {{ t('hosts.desc') }}
-          <el-tag :type="data?.metricsSource === 'mock' ? 'warning' : 'success'" size="small" effect="light">
+          <el-tag type="success" size="small" effect="light">
             {{ sourceLabel }}
           </el-tag>
           <span v-if="data?.cached" class="tiny muted cached">（{{ t('hosts.cached') }}）</span>
@@ -326,16 +324,6 @@ function barColor(value: number) {
         </template>
       </el-table>
     </div>
-
-    <el-alert
-      v-if="data?.metricsSource === 'mock'"
-      type="warning"
-      show-icon
-      :closable="false"
-      :title="t('hosts.mockTitle')"
-      :description="t('hosts.mockDesc')"
-      class="mock-alert"
-    />
 
     <!-- 新增 / 编辑 -->
     <el-dialog v-model="dialogVisible" :title="editing ? t('hosts.editHost') : t('hosts.addHost')" width="640px" destroy-on-close>
@@ -451,10 +439,6 @@ function barColor(value: number) {
 
 .cached {
   margin-left: 4px;
-}
-
-.mock-alert {
-  margin-top: 14px;
 }
 
 .form-grid {

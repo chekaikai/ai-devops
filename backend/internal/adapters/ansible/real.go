@@ -26,7 +26,7 @@ type Real struct {
 
 func NewReal(cfg config.AnsibleConfig) (*Real, error) {
 	if strings.TrimSpace(cfg.PlaybookDir) == "" {
-		return nil, fmt.Errorf("ADAPTER_MODE=real 但未配置 ANSIBLE_PLAYBOOK_DIR")
+		return nil, fmt.Errorf("未配置 ANSIBLE_PLAYBOOK_DIR")
 	}
 	if _, err := exec.LookPath("ansible-playbook"); err != nil {
 		return nil, fmt.Errorf("未找到 ansible-playbook 命令，请先安装 Ansible: %w", err)

@@ -104,6 +104,18 @@ export interface Service {
   /** 是否已配置 git 访问凭据（凭据本身不回传） */
   hasGitCred: boolean
   targets: ServiceTarget[]
+  /** 最近一次成功 K8s 发布的目标；没有 K8s 发布历史时为 undefined */
+  k8sTarget?: {
+    clusterId: string
+    clusterName: string
+    namespace: string
+    deployment: string
+    workloadKind?: string
+    /** 最近一次发布配的镜像仓库（不含 tag），用于脚本预览拼出真实地址 */
+    imageRepo?: string
+  }
+  /** 最近一次成功发布的目标类型：k8s / vm；没有发布历史时为空 */
+  lastTargetType?: 'k8s' | 'vm'
 }
 
 export type ReleaseStatus =
@@ -534,6 +546,22 @@ export interface AiopsRun {
   lastRunAt: string
 }
 
+/** 一轮巡检的留档记录，findings 仅在详情接口返回。 */
+export interface AiopsRunRecord {
+  id: string
+  runAt: string
+  engine: string
+  categories: string[]
+  scanned: number
+  newCount: number
+  resolved: number
+  durationMs: number
+  warnings: string[]
+  llmEnabled: boolean
+  llmModel: string
+  findings?: Finding[]
+}
+
 export interface AiopsModel {
   id: string
   name: string
@@ -566,13 +594,13 @@ export interface ImageRegistry {
   name: string
   kind: 'docker' | 'harbor'
   url: string
+  imageHost: string
   username: string
   project: string
   imagePrefix: string
   hasCredential: boolean
   insecureTls: boolean
   isDefault: boolean
-  demo: boolean
   enabled: boolean
   lastStatus: string
   lastCheckedAt: string | null
@@ -581,10 +609,9 @@ export interface ImageRegistry {
 }
 
 export interface RegistryOptions {
-  items: { id: string; name: string; kind: string; host: string; imagePrefix: string; demo: boolean }[]
+  items: { id: string; name: string; kind: string; host: string; imagePrefix: string }[]
   defaultId: string
   defaultName: string
-  demo: boolean
 }
 
 export interface RegistryImage {
@@ -592,7 +619,6 @@ export interface RegistryImage {
   project: string
   artifactCount: number
   updatedAt: string
-  demo: boolean
 }
 
 export interface RegistryTag {
@@ -600,7 +626,6 @@ export interface RegistryTag {
   digest: string
   size: number
   pushedAt: string
-  demo: boolean
 }
 
 export interface RegistryTest {
@@ -609,7 +634,6 @@ export interface RegistryTest {
   version: string
   latencyMs: number
   checkedAt: string
-  demo: boolean
 }
 
 // ── 用户与权限 ────────────────────────────────────────────
@@ -724,6 +748,10 @@ export interface AssistantStatus {
   name: string
   source: string
   error?: string
+  /** 全局开关：设置 → 智能助手「允许助手发起变更」。 */
+  writeEnabled: boolean
+  /** 当前账号是否有发布/回滚权限（管理员、运维）。 */
+  canWrite: boolean
 }
 
 export interface AssistantModel {
@@ -738,13 +766,42 @@ export interface AssistantToolTrace {
   summary: string
 }
 
+/** 助手生成的待确认变更提案：确认前不会真正下发。 */
+export interface AssistantActionProposal {
+  token: string
+  type: 'release' | 'quick_release' | 'rollback' | 'cancel' | 'retry'
+  title: string
+  service?: string
+  env?: string
+  version?: string
+  releaseId?: string
+  note?: string
+  expiresAt: string
+}
+
+/** 确认执行后的发布单结果。 */
+export interface AssistantActionResult {
+  type: string
+  releaseId: string
+  serviceName: string
+  env: string
+  version: string
+  status: string
+  message: string
+}
+
 export interface AssistantReply {
   answer: string
   model: string
   source: string
   tools: AssistantToolTrace[]
+  actions: AssistantActionProposal[]
 }
 
 export interface AssistantChatResponse {
   reply: AssistantReply
+}
+
+export interface AssistantActionResponse {
+  result: AssistantActionResult
 }

@@ -27,6 +27,8 @@ func (h *Handler) Routes() chi.Router {
 	r.Get("/stats", httpapi.Wrap(h.stats))
 	r.Get("/rules", httpapi.Wrap(h.rules))
 	r.Get("/last-run", httpapi.Wrap(h.lastRun))
+	r.Get("/runs", httpapi.Wrap(h.listRuns))
+	r.Get("/runs/{runID}", httpapi.Wrap(h.getRun))
 	r.With(write).Post("/run", httpapi.Wrap(h.run))
 
 	r.Route("/findings/{findingID}", func(sub chi.Router) {
@@ -86,6 +88,24 @@ func (h *Handler) rules(w http.ResponseWriter, r *http.Request) error {
 
 func (h *Handler) lastRun(w http.ResponseWriter, r *http.Request) error {
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"run": h.svc.LastRun()})
+	return nil
+}
+
+func (h *Handler) listRuns(w http.ResponseWriter, r *http.Request) error {
+	items, total, err := h.svc.ListRuns(r.Context(), queryInt(r, "limit", 20), queryInt(r, "offset", 0))
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
+	return nil
+}
+
+func (h *Handler) getRun(w http.ResponseWriter, r *http.Request) error {
+	item, err := h.svc.GetRun(r.Context(), chi.URLParam(r, "runID"))
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"run": item})
 	return nil
 }
 

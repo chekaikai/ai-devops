@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pcxx/ops-platform/internal/apperr"
@@ -26,10 +27,12 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/aiops"
 	"github.com/pcxx/ops-platform/internal/modules/approvals"
 	"github.com/pcxx/ops-platform/internal/modules/audit"
+	"github.com/pcxx/ops-platform/internal/modules/catalog"
 	"github.com/pcxx/ops-platform/internal/modules/docker"
 	"github.com/pcxx/ops-platform/internal/modules/hosts"
 	"github.com/pcxx/ops-platform/internal/modules/k8s"
 	"github.com/pcxx/ops-platform/internal/modules/releases"
+	"github.com/pcxx/ops-platform/internal/modules/settings"
 )
 
 const (
@@ -71,6 +74,9 @@ type ChatResponse struct {
 	Model  string      `json:"model"`
 	Source string      `json:"source"`
 	Tools  []ToolTrace `json:"tools"`
+	// Actions 是本次对话里生成的待确认提案：前端渲染确认卡片，
+	// 用户点击确认后才会真正下发。
+	Actions []ActionProposal `json:"actions"`
 }
 
 // Status 是助手可用性探测：前端据此决定显示「开始对话」还是「去配置模型」。
@@ -80,9 +86,15 @@ type Status struct {
 	Name       string `json:"name"`
 	Source     string `json:"source"` // db | env | none
 	Error      string `json:"error,omitempty"`
+	// WriteEnabled 是全局开关（设置 → 智能助手）；CanWrite 是当前账号是否有发布权限。
+	WriteEnabled bool `json:"writeEnabled"`
+	CanWrite     bool `json:"canWrite"`
 }
 
-// Service 持有对话所需的外部依赖，全部只读。
+// Service 持有对话所需的外部依赖。
+//
+// 查询类依赖（主机 / 发布 / 审批 / K8s / Docker）都是只读；
+// 发布类变更一律先生成提案，由用户在界面上确认后才调用 releases 的写方法。
 type Service struct {
 	cfg       config.AIOpsConfig
 	models    *aiops.AgentService
@@ -91,9 +103,15 @@ type Service struct {
 	approvals *approvals.Service
 	k8s       *k8s.Service
 	docker    *docker.Service
+	catalog   *catalog.Service
+	settings  *settings.Service
 	audit     *audit.Repository
 	log       *slog.Logger
 	tools     map[string]tool
+
+	// 待确认的变更提案（一次性令牌 → 参数），见 actions.go。
+	actionsMu sync.Mutex
+	actions   map[string]proposal
 }
 
 func NewService(
@@ -104,13 +122,17 @@ func NewService(
 	approvalSvc *approvals.Service,
 	k8sSvc *k8s.Service,
 	dockerSvc *docker.Service,
+	catalogSvc *catalog.Service,
+	settingsSvc *settings.Service,
 	auditRepo *audit.Repository,
 	log *slog.Logger,
 ) *Service {
 	s := &Service{
 		cfg: cfg, models: models, hosts: hostSvc, releases: releaseSvc,
 		approvals: approvalSvc, k8s: k8sSvc, docker: dockerSvc,
+		catalog: catalogSvc, settings: settingsSvc,
 		audit: auditRepo, log: log,
+		actions: make(map[string]proposal),
 	}
 	s.tools = buildTools(s)
 	return s
@@ -178,15 +200,25 @@ func (s *Service) Status(ctx context.Context) Status {
 
 // ── 对话主流程 ──────────────────────────────────────────────
 
-const systemPrompt = `你是 devops 运维平台的智能助手，服务于运维同学。
-你可以调用平台提供的只读工具查询真实数据，例如主机数量、主机 CPU/内存使用率、发布记录、待审批、K8s 集群状态、Docker 环境等。
+// systemPrompt 按当前账号能力生成：没有写权限时不提发布类工具，避免模型反复尝试。
+func systemPrompt(canWrite bool) string {
+	prompt := `你是 devops 运维平台的智能助手，服务于运维同学。
+你可以调用平台提供的工具查询真实数据，例如主机数量、主机 CPU/内存使用率、发布记录、待审批、K8s 集群状态、Docker 环境等。
 
 回答要求：
 1. 涉及平台数据时，必须先调用工具获取真实数据，绝不凭印象编造数字。
 2. 先给结论，再给必要细节；能用列表就用列表，不要长篇大论。
 3. 工具报错时如实说明原因（例如某个集群不可达），不要假装成功。
-4. 你只能查询，不能执行变更操作；用户要做发布、扩缩容、重启、删除时，提示去对应页面操作。
-5. 使用中文回答（用户用英文提问时可用英文），不要输出 HTML 或 Markdown 表格代码块。`
+4. 使用中文回答（用户用英文提问时可用英文），不要输出 HTML 或 Markdown 表格代码块。`
+	if canWrite {
+		return prompt + `
+5. 涉及变更时，你只能生成「提案」：先调用 list_services / list_recent_releases 查清 ID，再调用 prepare_* 生成提案。
+6. 生成提案后，必须明确告诉用户「这是待确认提案，请点击下方卡片确认执行」，绝不能声称已经发布、已经回滚。
+7. 参数只能使用工具返回的 ID；不要虚构服务 ID、发布单 ID、版本号。`
+	}
+	return prompt + `
+5. 你只能查询，不能执行变更操作；用户要做发布、回滚、扩缩容、重启、删除时，提示去对应页面操作，或请管理员开启助手变更能力。`
+}
 
 // Models 返回助手可切换的模型列表（只看已启用的）。
 func (s *Service) Models(ctx context.Context) ([]ModelBrief, error) {
@@ -221,11 +253,15 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, actor identity.User
 		return ChatResponse{}, err
 	}
 
+	// 本次对话生成的提案收集器：prepare_* 工具往里写，最后随响应返回前端。
+	ctx, proposalSink := withProposalSink(ctx)
+	canWrite := actor.Role.CanWrite() && s.writeEnabled(ctx)
+
 	messages := make([]apiMessage, 0, len(history)+4)
-	messages = append(messages, apiMessage{Role: "system", Content: systemPrompt})
+	messages = append(messages, apiMessage{Role: "system", Content: systemPrompt(canWrite)})
 	messages = append(messages, history...)
 
-	tools := s.toolDefinitions()
+	tools := s.toolDefinitions(canWrite)
 	traces := make([]ToolTrace, 0, 4)
 	var lastContent string
 
@@ -238,7 +274,10 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, actor identity.User
 			lastContent = content
 		}
 		if len(reply.ToolCalls) == 0 {
-			return ChatResponse{Answer: lastContent, Model: cfg.Model, Source: cfg.Source, Tools: traces}, nil
+			return ChatResponse{
+				Answer: lastContent, Model: cfg.Model, Source: cfg.Source,
+				Tools: traces, Actions: *proposalSink,
+			}, nil
 		}
 
 		messages = append(messages, apiMessage{
@@ -257,7 +296,10 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, actor identity.User
 	if lastContent == "" {
 		lastContent = "抱歉，这次查询的步骤太多了，没能得出结论。可以换一种更具体的问法，例如「现在有多少台主机」。"
 	}
-	return ChatResponse{Answer: lastContent, Model: cfg.Model, Source: cfg.Source, Tools: traces}, nil
+	return ChatResponse{
+		Answer: lastContent, Model: cfg.Model, Source: cfg.Source,
+		Tools: traces, Actions: *proposalSink,
+	}, nil
 }
 
 // selectModel 优先使用用户选中的模型，未指定时回退到默认/首个启用模型。
@@ -408,30 +450,41 @@ func contentText(value any) string {
 
 // ── 工具定义 ────────────────────────────────────────────────
 
-func (s *Service) toolDefinitions() []map[string]any {
-	names := make([]string, 0, len(s.tools))
-	for name := range s.tools {
-		names = append(names, name)
-	}
+// toolDefinitions 组装本轮请求可用的工具。
+//
+// canWrite=false 时不注册 prepare_* 写工具：开关关闭或账号没权限时，
+// 模型连「要生成提案」这条路都看不到，避免它编造一个假的发布结果。
+func (s *Service) toolDefinitions(canWrite bool) []map[string]any {
 	// 固定顺序，保证同一轮请求的 tools 数组稳定（部分模型对顺序敏感）。
 	order := []string{
-		"platform_overview", "list_hosts", "host_detail", "list_recent_releases",
-		"list_pending_approvals", "list_k8s_clusters", "k8s_cluster_summary",
-		"list_docker_environments", "docker_containers",
+		"platform_overview", "list_hosts", "host_detail", "list_services",
+		"list_recent_releases", "list_pending_approvals", "list_k8s_clusters",
+		"k8s_cluster_summary", "list_docker_environments", "docker_containers",
+		"prepare_release", "prepare_quick_release", "prepare_rollback",
+		"prepare_cancel", "prepare_retry",
 	}
 	out := make([]map[string]any, 0, len(s.tools))
 	for _, name := range order {
-		if t, ok := s.tools[name]; ok {
-			out = append(out, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name": t.Name, "description": t.Description, "parameters": t.Parameters,
-				},
-			})
+		t, ok := s.tools[name]
+		if !ok {
+			continue
 		}
+		if isWriteTool(name) && !canWrite {
+			continue
+		}
+		out = append(out, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": t.Name, "description": t.Description, "parameters": t.Parameters,
+			},
+		})
 	}
-	_ = names
 	return out
+}
+
+// isWriteTool 判断工具是否属于「生成变更提案」的写工具。
+func isWriteTool(name string) bool {
+	return strings.HasPrefix(name, "prepare_")
 }
 
 func (s *Service) record(ctx context.Context, actor identity.User, question string, tools []ToolTrace) {

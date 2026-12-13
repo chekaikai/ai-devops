@@ -52,13 +52,21 @@ function openCreate(kind: 'jenkins' | 'gitlab' | 'gitee') {
   dialogVisible.value = true
 }
 
-function openEdit(row: Integration) {
+async function openEdit(row: Integration) {
   editingId.value = row.id
   Object.assign(form, {
     kind: row.kind, name: row.name, baseUrl: row.baseUrl, username: row.username,
     secret: '', verifySsl: row.verifySsl, enabled: row.enabled,
   })
   dialogVisible.value = true
+  // 编辑时把已保存的凭据取回来填上：只显示「留空表示不修改」等于看不见当前配的是哪个 Token，
+  // 想核对或复制给别处都没有入口。接口仅管理员可用且每次查看都落审计。
+  try {
+    const res = await request<{ secret: string }>(`/api/integrations/${row.id}/secret`)
+    if (editingId.value === row.id) form.secret = res.secret ?? ''
+  } catch {
+    // 无权限或本来就没存过凭据：保持空，不影响其它字段编辑
+  }
 }
 
 async function save() {
@@ -72,7 +80,9 @@ async function save() {
   }
   saving.value = true
   try {
-    const payload = { ...form }
+    const payload: Record<string, unknown> = { ...form }
+    // 类型创建后不可修改，编辑时不再提交：后端是严格解码，未知字段会直接报错。
+    if (editingId.value) delete payload.kind
     await request(editingId.value ? `/api/integrations/${editingId.value}` : '/api/integrations', {
       method: editingId.value ? 'PATCH' : 'POST',
       body: payload,

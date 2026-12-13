@@ -46,9 +46,7 @@ type HostRef struct {
 
 // Metrics 是指标来源接口。
 type Metrics interface {
-	// Mode 返回 mock 或 real，前端据此提示「数据是模拟的还是真实的」。
-	Mode() string
-	// Source 返回具体来源：prometheus / ssh / mock。
+	// Source 返回具体来源：ssh。
 	Source() string
 	// QueryHosts 批量采集。返回的 map 只包含成功采到的主机，
 	// 单台失败不应影响其它主机。
@@ -93,6 +91,14 @@ type BuildSpec struct {
 	// 构建定义。
 	DockerfilePath string            // 仓库内 Dockerfile 相对路径，空串 = 根目录
 	BuildArgs      map[string]string // 构建参数
+
+	// 编译步骤：clone 之后、构建镜像之前执行（如 mvn clean package）。
+	// 编译属于流水线，不塞进 Dockerfile——镜像只负责运行，代码怎么编是流水线的事。
+	// 为空表示不需要编译：要么 Dockerfile 自己多阶段构建，要么源码树已就绪。
+	BuildCommands []string
+	// BuildImage 是执行 BuildCommands 的容器镜像（如 ci-maven）。
+	// BuildCommands 非空时必须提供。
+	BuildImage string
 
 	// 目标镜像（含 tag）。
 	Destination string
@@ -154,7 +160,6 @@ type Automation interface {
 
 // Bundle 汇总全部外部能力，便于装配层一次性注入。
 type Bundle struct {
-	Mode       string
 	Metrics    Metrics
 	Jenkins    Jenkins
 	Automation Automation

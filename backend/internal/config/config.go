@@ -37,10 +37,10 @@ type SSHCredential struct {
 	Timeout  time.Duration
 }
 
-// MetricsConfig 决定指标从哪里来。Backend 独立于 Adapters.Mode，
-// 因为「指标用 SSH 直连」和「Jenkins 用 mock」是可以并存的。
+// MetricsConfig 决定指标从哪里来。当前只支持 SSH 直连采集，
+// 未配置或采集失败时直接返回错误，不会用模拟数据填充。
 type MetricsConfig struct {
-	Backend string // auto | mock | prometheus | ssh
+	Backend string // auto | ssh
 	SSH     SSHCredential
 }
 
@@ -65,10 +65,10 @@ type AnsibleConfig struct {
 	Timeout     time.Duration
 }
 
-// ConfigDeployConfig 决定「配置下发」走哪条路径，独立于 ADAPTER_MODE（后者管 Jenkins/构建）。
-// Backend: ansible | ssh | mock。ssh 表示直接 SSH 到纳管主机推送配置，不依赖 Ansible。
+// ConfigDeployConfig 决定「配置下发」走哪条路径。
+// Backend: ansible | ssh。ssh 表示直接 SSH 到纳管主机推送配置，不依赖 Ansible。
 type ConfigDeployConfig struct {
-	Backend     string // ansible | ssh | mock
+	Backend     string // ansible | ssh
 	TargetDir   string // 配置在目标主机上的落盘目录，默认 /etc/{{service}}/conf.d
 	ReloadCmd   string // 下发后触发的 reload 命令，默认 systemctl reload {{service}}
 	SSHUser     string // SSH 直连默认用户（未在主机级配置时用）
@@ -78,7 +78,7 @@ type ConfigDeployConfig struct {
 }
 
 // BuildConfig 控制平台内构建（不依赖外部 Jenkins）。
-// Mode: off | kaniko。off 时回落到原有 Jenkins / mock 行为。
+// Mode: off | kaniko。off 时走服务绑定的外部 Jenkins，未绑定则发布失败。
 //
 // 构建集群（BuildCluster*）是平台内构建专用 K8s 集群，与业务集群隔离：
 // 不管最终部署目标是 K8s 还是虚拟机，构建 Job 都跑在这里。
@@ -93,6 +93,14 @@ type BuildConfig struct {
 	// 传给 Kaniko 的 --registry-mirror，解决构建机拉不到 index.docker.io 的问题。
 	RegistryMirrors []string
 
+	// 编译镜像按运行时区分：编译是流水线步骤，平台内构建也要能跑 mvn / npm，
+	// 但不同技术栈需要的工具链不同，所以按语言分别配置。
+	// 留空表示该语言不做编译步骤，直接按 Dockerfile 构建（适合多阶段 Dockerfile）。
+	JavaBuildImage   string // Java：Maven 编译镜像，如 ci-maven:3.9-temurin-17
+	NodeBuildImage   string // Node：前端构建镜像，如 node:20
+	GoBuildImage     string // Go：Go 构建镜像，如 golang:1.23
+	PythonBuildImage string // Python：Python 构建镜像
+
 	// 独立构建集群（可选）。二选一：Kubeconfig 优先，其次 API Server + Token。
 	BuildClusterKubeconfig string // 完整 kubeconfig（YAML），含 CA 与 ServiceAccount Token
 	BuildClusterAPIServer  string // 直接填 API Server 地址（配合 BuildClusterToken 用）
@@ -102,7 +110,6 @@ type BuildConfig struct {
 }
 
 type AdaptersConfig struct {
-	Mode         string // mock | real
 	Metrics      MetricsConfig
 	Jenkins      JenkinsConfig
 	Prometheus   PrometheusConfig
@@ -199,9 +206,8 @@ func Load() (Config, error) {
 	cfg.CORSOrigins = splitAndTrim(envString("CORS_ORIGINS", "http://localhost:8081,http://localhost:5174"))
 
 	cfg.Adapters = AdaptersConfig{
-		Mode: envString("ADAPTER_MODE", "mock"),
 		Metrics: MetricsConfig{
-			Backend: envString("METRICS_BACKEND", "auto"),
+			Backend: envString("METRICS_BACKEND", "ssh"),
 			SSH: SSHCredential{
 				User:     envString("METRICS_SSH_USER", "root"),
 				Port:     envInt("METRICS_SSH_PORT", 22),
@@ -228,7 +234,7 @@ func Load() (Config, error) {
 			Timeout:     time.Duration(envInt("ANSIBLE_TIMEOUT_MS", 120000)) * time.Millisecond,
 		},
 		ConfigDeploy: ConfigDeployConfig{
-			Backend:     envString("CONFIG_DEPLOY_BACKEND", "mock"),
+			Backend:     envString("CONFIG_DEPLOY_BACKEND", "ssh"),
 			TargetDir:   envString("CONFIG_DEPLOY_TARGET_DIR", "/etc/{{service}}/conf.d"),
 			ReloadCmd:   envString("CONFIG_DEPLOY_RELOAD_CMD", "sudo systemctl reload {{service}}"),
 			SSHUser:     envString("CONFIG_DEPLOY_SSH_USER", "root"),
@@ -243,6 +249,11 @@ func Load() (Config, error) {
 			BuildNamespace:  envString("BUILD_NAMESPACE", "default"),
 			Timeout:         time.Duration(envInt("BUILD_TIMEOUT_MS", 600000)) * time.Millisecond,
 			RegistryMirrors: envList("BUILD_REGISTRY_MIRRORS"),
+
+			JavaBuildImage:   envString("BUILD_JAVA_IMAGE", ""),
+			NodeBuildImage:   envString("BUILD_NODE_IMAGE", ""),
+			GoBuildImage:     envString("BUILD_GO_IMAGE", ""),
+			PythonBuildImage: envString("BUILD_PYTHON_IMAGE", ""),
 
 			BuildClusterKubeconfig: envString("BUILD_CLUSTER_KUBECONFIG", ""),
 			BuildClusterAPIServer:  envString("BUILD_CLUSTER_API_SERVER", ""),
@@ -262,19 +273,24 @@ func Load() (Config, error) {
 		problems = append(problems, "配置了 AIOPS_LLM_BASE_URL 时必须提供 AIOPS_LLM_API_KEY")
 	}
 
-	switch cfg.Adapters.Mode {
-	case "mock", "real":
-	default:
-		problems = append(problems, fmt.Sprintf("ADAPTER_MODE=%q 不合法，只能是 mock 或 real", cfg.Adapters.Mode))
+	// Jenkins 是可选的全局兜底：服务可以在「集成」里单独绑定 Jenkins，
+	// 也可以使用平台内构建。但只要填了其中任意一项，就必须填全，
+	// 避免半套配置在第一次发布时才暴露问题。
+	jenkinsSet := strings.TrimSpace(cfg.Adapters.Jenkins.BaseURL) != ""
+	jenkinsCredSet := strings.TrimSpace(cfg.Adapters.Jenkins.User) != "" && strings.TrimSpace(cfg.Adapters.Jenkins.APIToken) != ""
+	if jenkinsSet && !jenkinsCredSet {
+		problems = append(problems, "配置了 JENKINS_URL 时必须同时提供 JENKINS_USER 与 JENKINS_API_TOKEN")
 	}
-	if cfg.Adapters.Mode == "real" {
-		problems = append(problems, requiredWhenReal(cfg)...)
+	if !jenkinsSet && jenkinsCredSet {
+		problems = append(problems, "配置了 JENKINS_USER / JENKINS_API_TOKEN 时必须同时提供 JENKINS_URL")
 	}
 
 	switch cfg.Adapters.Metrics.Backend {
-	case "auto", "mock", "prometheus", "ssh":
+	case "auto", "ssh":
+	case "prometheus":
+		problems = append(problems, "METRICS_BACKEND=prometheus 尚未实现，请使用 ssh 采集或先接入真实 Prometheus 采集器")
 	default:
-		problems = append(problems, fmt.Sprintf("METRICS_BACKEND=%q 不合法，只能是 auto / mock / prometheus / ssh", cfg.Adapters.Metrics.Backend))
+		problems = append(problems, fmt.Sprintf("METRICS_BACKEND=%q 不合法，只能是 auto / ssh", cfg.Adapters.Metrics.Backend))
 	}
 
 	switch cfg.Adapters.Build.Mode {
@@ -284,9 +300,17 @@ func Load() (Config, error) {
 	}
 
 	switch cfg.Adapters.ConfigDeploy.Backend {
-	case "ansible", "ssh", "mock":
+	case "ansible":
+		// 选择了 Ansible 就必须把执行参数配全，否则每次下发都会在运行期失败。
+		if strings.TrimSpace(cfg.Adapters.Ansible.PlaybookDir) == "" {
+			problems = append(problems, "CONFIG_DEPLOY_BACKEND=ansible 时必须提供 ANSIBLE_PLAYBOOK_DIR")
+		}
+		if strings.TrimSpace(cfg.Adapters.Ansible.Inventory) == "" {
+			problems = append(problems, "CONFIG_DEPLOY_BACKEND=ansible 时必须提供 ANSIBLE_INVENTORY")
+		}
+	case "ssh":
 	default:
-		problems = append(problems, fmt.Sprintf("CONFIG_DEPLOY_BACKEND=%q 不合法，只能是 ansible / ssh / mock", cfg.Adapters.ConfigDeploy.Backend))
+		problems = append(problems, fmt.Sprintf("CONFIG_DEPLOY_BACKEND=%q 不合法，只能是 ansible 或 ssh", cfg.Adapters.ConfigDeploy.Backend))
 	}
 	// 独立构建集群：API Server 与 Token 必须成对出现，否则连不上还会误以为配置正确。
 	if cfg.Adapters.Build.Mode == "kaniko" {
@@ -309,24 +333,6 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("配置校验失败，拒绝启动：\n  - %s", strings.Join(problems, "\n  - "))
 	}
 	return cfg, nil
-}
-
-// requiredWhenReal 只在 ADAPTER_MODE=real 时校验外部系统参数，
-// 避免开发环境被一堆用不到的配置卡住启动。
-func requiredWhenReal(cfg Config) []string {
-	var out []string
-	add := func(missing bool, msg string) {
-		if missing {
-			out = append(out, msg)
-		}
-	}
-	add(cfg.Adapters.Jenkins.BaseURL == "", "ADAPTER_MODE=real 时必须提供 JENKINS_URL")
-	add(cfg.Adapters.Jenkins.User == "", "ADAPTER_MODE=real 时必须提供 JENKINS_USER")
-	add(cfg.Adapters.Jenkins.APIToken == "", "ADAPTER_MODE=real 时必须提供 JENKINS_API_TOKEN")
-	add(cfg.Adapters.Prometheus.BaseURL == "", "ADAPTER_MODE=real 时必须提供 PROMETHEUS_URL")
-	add(cfg.Adapters.Ansible.PlaybookDir == "", "ADAPTER_MODE=real 时必须提供 ANSIBLE_PLAYBOOK_DIR")
-	add(cfg.Adapters.Ansible.Inventory == "", "ADAPTER_MODE=real 时必须提供 ANSIBLE_INVENTORY")
-	return out
 }
 
 // resolveCredentialKey 解析凭据加密密钥。

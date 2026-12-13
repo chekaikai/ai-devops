@@ -30,6 +30,8 @@ func (h *Handler) Routes() chi.Router {
 		sub.With(write).Delete("/", httpapi.Wrap(h.remove))
 		// 连通性测试会真的去访问外部系统，viewer 也允许读，但不能新增删除。
 		sub.Post("/test", httpapi.Wrap(h.test))
+		// 查看已保存的凭据明文：只允许管理员，且每次查看都落审计。
+		sub.With(httpapi.RequireRole(identity.RoleAdmin)).Get("/secret", httpapi.Wrap(h.revealSecret))
 		sub.Get("/jobs", httpapi.Wrap(h.jobs))
 		sub.Get("/projects", httpapi.Wrap(h.projects))
 		sub.Get("/branches", httpapi.Wrap(h.branches))
@@ -129,6 +131,18 @@ func (h *Handler) test(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"result": result})
+	return nil
+}
+
+// revealSecret 返回集成凭据明文，供「编辑集成」时核对。
+// 只有管理员能拿到，并且每次查看都会写一条审计。
+func (h *Handler) revealSecret(w http.ResponseWriter, r *http.Request) error {
+	actor, _ := httpapi.UserFrom(r.Context())
+	secret, err := h.svc.RevealSecret(r.Context(), chi.URLParam(r, "integrationID"), actor)
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"secret": secret})
 	return nil
 }
 

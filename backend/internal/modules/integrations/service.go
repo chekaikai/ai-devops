@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
@@ -99,6 +100,36 @@ func (s *Service) Detail(ctx context.Context, id string) (View, error) {
 	return toView(*row), nil
 }
 
+// RevealSecret 返回凭据明文，仅用于「编辑集成」时核对当前配置。
+// 只有管理员能调用，且每次查看都落审计：能看明文这件事必须留痕。
+func (s *Service) RevealSecret(ctx context.Context, id string, actor identity.User) (string, error) {
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if row == nil {
+		return "", apperr.NotFound("集成")
+	}
+	secret, err := s.cipher.Decrypt(row.Secret)
+	if err != nil {
+		return "", apperr.Internal("解密凭据失败，请重新录入该凭据", err)
+	}
+	s.record(ctx, actor, "integration.reveal_secret", row.ID, row.Kind+"/"+row.Name)
+	return secret, nil
+}
+
+// validateBaseURL 拦住「看着像地址但永远连不上」的输入。
+// 典型是编辑时把 // 丢了（http:127.0.0.1:18080）：不校验也能入库，
+// 只有点「测试连接」时才在 upstream 报一个看不懂的错误。
+func validateBaseURL(raw string) error {
+	value := strings.TrimSpace(raw)
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return apperr.Validation(fmt.Sprintf("集成地址不合法：%s（应形如 http://host:port）", value), nil)
+	}
+	return nil
+}
+
 func (s *Service) Create(ctx context.Context, in CreateInput, actor identity.User) (View, error) {
 	if in.Kind != KindJenkins && in.Kind != KindGitLab && in.Kind != KindGitee {
 		return View{}, apperr.Validation("集成类型只能是 jenkins、gitlab 或 gitee", nil)
@@ -108,6 +139,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor identity.Use
 	}
 	if strings.TrimSpace(in.BaseURL) == "" {
 		return View{}, apperr.Validation("地址不能为空", nil)
+	}
+	if err := validateBaseURL(in.BaseURL); err != nil {
+		return View{}, err
 	}
 	if strings.TrimSpace(in.Secret) == "" {
 		field := "API Token"
@@ -178,6 +212,9 @@ func (s *Service) Update(ctx context.Context, id string, in UpdateInput, actor i
 		row.Name = name
 	}
 	if in.BaseURL != nil {
+		if err := validateBaseURL(*in.BaseURL); err != nil {
+			return View{}, err
+		}
 		row.BaseURL = strings.TrimRight(strings.TrimSpace(*in.BaseURL), "/")
 	}
 	if in.Username != nil {

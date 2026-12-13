@@ -29,7 +29,6 @@ func NewSSHCollector(defaults connectivity.Credentials, log *slog.Logger) *SSHCo
 	return &SSHCollector{defaults: defaults, log: log}
 }
 
-func (c *SSHCollector) Mode() string   { return "real" }
 func (c *SSHCollector) Source() string { return "ssh" }
 
 // QueryHosts 并发采集，单台失败只记日志不影响其它主机。

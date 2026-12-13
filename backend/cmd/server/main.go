@@ -37,8 +37,8 @@ func run() error {
 	log.Info("配置加载完成",
 		"env", cfg.Env,
 		"database", store.RedactDSN(cfg.DatabaseDSN),
-		"adapterMode", cfg.Adapters.Mode,
 		"metricsBackend", cfg.Adapters.Metrics.Backend,
+		"configDeployBackend", cfg.Adapters.ConfigDeploy.Backend,
 	)
 
 	// 启动阶段给数据库 75 秒：store.Open 内部会以 2 秒间隔等待 MySQL 就绪

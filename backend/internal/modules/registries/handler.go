@@ -31,6 +31,8 @@ func (h *Handler) Routes() chi.Router {
 		sub.Get("/images", httpapi.Wrap(h.images))
 		sub.Get("/tags", httpapi.Wrap(h.tags))
 		sub.Get("/image-repo", httpapi.Wrap(h.imageRepo))
+		// 查看已保存的仓库凭据明文：仅管理员，且每次查看落审计。
+		sub.With(httpapi.RequireRole(identity.RoleAdmin)).Get("/secret", httpapi.Wrap(h.revealSecret))
 		sub.With(write).Patch("/", httpapi.Wrap(h.update))
 		sub.With(write).Delete("/", httpapi.Wrap(h.remove))
 		sub.With(write).Post("/default", httpapi.Wrap(h.setDefault))
@@ -42,6 +44,7 @@ type registryRequest struct {
 	Name        string `json:"name"`
 	Kind        string `json:"kind"`
 	URL         string `json:"url"`
+	ImageHost   string `json:"imageHost"`
 	Username    string `json:"username"`
 	Password    string `json:"password"`
 	Project     string `json:"project"`
@@ -58,7 +61,7 @@ func decodeInput(r *http.Request) (Input, error) {
 		return Input{}, apperr.Validation("名称或凭据长度超出限制", nil)
 	}
 	return Input{
-		Name: in.Name, Kind: in.Kind, URL: in.URL,
+		Name: in.Name, Kind: in.Kind, URL: in.URL, ImageHost: in.ImageHost,
 		Username: in.Username, Password: in.Password, Project: in.Project,
 		InsecureTLS: in.InsecureTLS,
 		// 不传 enabled 时默认启用：新录入的仓库要是默认禁用，用户会以为配置没生效。
@@ -151,6 +154,18 @@ func (h *Handler) test(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"result": result})
+	return nil
+}
+
+// revealSecret 返回仓库凭据明文，供「编辑镜像仓库」时核对当前配置。
+// 只有管理员能拿到，并且每次查看都会写一条审计。
+func (h *Handler) revealSecret(w http.ResponseWriter, r *http.Request) error {
+	actor, _ := httpapi.UserFrom(r.Context())
+	secret, err := h.svc.RevealSecret(r.Context(), chi.URLParam(r, "registryID"), actor)
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"secret": secret})
 	return nil
 }
 

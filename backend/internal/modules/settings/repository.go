@@ -6,6 +6,8 @@ package settings
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/pcxx/ops-platform/internal/clock"
@@ -40,6 +42,19 @@ func (r *Repository) All(ctx context.Context) (map[string]string, error) {
 		out[key] = value
 	}
 	return out, rows.Err()
+}
+
+// Get 读取单个配置项。第二个返回值表示该键是否显式设置过。
+func (r *Repository) Get(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	err := r.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE setting_key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("读取设置 %s 失败: %w", key, err)
+	}
+	return value, true, nil
 }
 
 // Upsert 写入或更新一批配置项。所有键在一个事务里落库，避免半更新。

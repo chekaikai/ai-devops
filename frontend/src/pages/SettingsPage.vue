@@ -87,6 +87,7 @@ const GROUP_ICONS: Record<string, string> = {
   feishu: 'Promotion',
   webhook: 'Link',
   inspection: 'Timer',
+  assistant: 'MagicStick',
 }
 
 function groupIcon(key: string): string {

@@ -33,6 +33,9 @@ const (
 	// 自动巡检：开关 + 间隔（分钟）。
 	KeyAIOpsAutoEnabled  = "aiops_auto_enabled"
 	KeyAIOpsScanInterval = "aiops_scan_interval"
+
+	// 智能助手：是否允许助手生成发布类变更提案（默认关闭）。
+	KeyAssistantWriteEnabled = "assistant_write_enabled"
 )
 
 // Definition 描述一个配置项如何展示与校验。
@@ -106,6 +109,19 @@ var Groups = []Group{
 		Label: "通用 Webhook",
 		Fields: []Definition{
 			{Key: KeyWebhookURL, Label: "Webhook 地址", Description: "发布/告警事件以 JSON POST 推送到该地址", Kind: "text", Default: ""},
+		},
+	},
+	{
+		Key:   "assistant",
+		Label: "智能助手",
+		Fields: []Definition{
+			{
+				Key:         KeyAssistantWriteEnabled,
+				Label:       "允许助手发起变更",
+				Description: "开启后助手可生成发布 / 快速发布 / 回滚 / 取消 / 重试的提案；必须由用户在对话里点「确认执行」才会下发，且仅管理员与运维可用",
+				Kind:        "switch",
+				Default:     "false",
+			},
 		},
 	},
 }
@@ -221,14 +237,37 @@ func (s *Service) Update(ctx context.Context, in UpdateInput, actor identity.Use
 
 // secretField 返回指定键的定义及其是否敏感。
 func secretField(key string) (Definition, bool) {
+	def, ok := definitionOf(key)
+	return def, ok && def.Secret
+}
+
+// definitionOf 查找配置项定义。
+func definitionOf(key string) (Definition, bool) {
 	for _, g := range Groups {
 		for _, f := range g.Fields {
 			if f.Key == key {
-				return f, f.Secret
+				return f, true
 			}
 		}
 	}
 	return Definition{}, false
+}
+
+// Value 返回单个配置项的当前值，未显式设置时返回定义里的默认值。
+//
+// 其他模块用它做运行时开关（例如「允许助手发起变更」），改完立即生效。
+func (s *Service) Value(ctx context.Context, key string) string {
+	value, ok, err := s.repo.Get(ctx, key)
+	if err != nil {
+		s.log.Warn("读取设置失败，使用默认值", "key", key, "error", err)
+	}
+	if ok {
+		return value
+	}
+	if def, found := definitionOf(key); found {
+		return def.Default
+	}
+	return ""
 }
 
 func keysOf(m map[string]string) []string {

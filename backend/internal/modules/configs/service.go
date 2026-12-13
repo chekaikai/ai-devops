@@ -73,22 +73,12 @@ type Service struct {
 	bundle  ports.Bundle
 	audit   *audit.Repository
 	log     *slog.Logger
-	// deployMode 是配置下发的实际执行模式：mock 或 real。
-	// 与 bundle.Mode（Jenkins/构建的 ADAPTER_MODE）解耦，因为配置下发后端可独立切换。
-	deployMode string
 }
 
 func NewService(repo *Repository, catalogSvc *catalog.Service, jobsRepo *jobs.Repository,
 	bundle ports.Bundle, auditRepo *audit.Repository, log *slog.Logger) *Service {
-	return &Service{repo: repo, catalog: catalogSvc, jobs: jobsRepo, bundle: bundle, audit: auditRepo, log: log, deployMode: bundle.Mode}
+	return &Service{repo: repo, catalog: catalogSvc, jobs: jobsRepo, bundle: bundle, audit: auditRepo, log: log}
 }
-
-// SetDeployMode 由装配层设置配置下发的真实模式（ssh/ansible → real，mock → mock）。
-func (s *Service) SetDeployMode(mode string) { s.deployMode = mode }
-
-// AdapterMode 返回当前下发的执行模式：mock 或 real。
-// 前端据此在 mock 模式下明确标注「模拟下发」，避免把假的下发结果当成真实落地。
-func (s *Service) AdapterMode() string { return s.deployMode }
 
 // List 返回配置列表。
 func (s *Service) List(ctx context.Context, f Filter) ([]View, error) {
@@ -366,6 +356,12 @@ func (r *DeployRunner) Handle(ctx context.Context, job jobs.Job) error {
 	}
 
 	if err := r.repo.SetDeploymentStatus(dbctx, deployment.ID, "running"); err != nil {
+		return err
+	}
+
+	if r.bundle.Automation == nil {
+		err := fmt.Errorf("未配置配置下发执行器，请检查 CONFIG_DEPLOY_BACKEND（ssh / ansible）")
+		_ = r.repo.UpdateDeployment(dbctx, deployment.ID, "failed", "", err.Error(), time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 		return err
 	}
 

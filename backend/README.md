@@ -42,12 +42,12 @@
 │   │   ├── cryptox/                AES-256-GCM 凭据加解密
 │   │   ├── httpx/                  外部系统统一 HTTP 客户端
 │   │   ├── deploy/                 部署目标抽象：K8s / 虚拟机
-│   │   ├── ports/  adapters/       外部能力接口与 mock / real 实现
+│   │   ├── ports/  adapters/       外部能力接口与真实实现
 │   │   │   └── adapters/build/     Kaniko / docker build 构建引擎
 │   │   ├── modules/
 │   │   │   ├── auth/ users/        登录、JWT、RBAC、账号管理
 │   │   │   ├── hosts/              主机 CRUD、SSH 凭据、终端
-│   │   │   ├── metrics/            指标采集（SSH / Prometheus / mock）
+│   │   │   ├── metrics/            指标采集（SSH）
 │   │   │   ├── connectivity/       SSH 连接与远程执行
 │   │   │   ├── catalog/            服务目录、环境目标、git 凭据
 │   │   │   ├── releases/           发布单、流水线、审批、回滚、取消
@@ -110,7 +110,7 @@
 | 服务目录 | `/services` | 服务 CRUD、环境目标、构建配置（代码地址/分支/Dockerfile/构建参数/git 凭据）、**快速发布**、**回滚**（下拉选版本，默认上一个版本） |
 | 服务发布 | `/releases` | 发布单列表、新建发布（K8s/虚拟机）、立即发布（按历史单复用坐标）、详情、SSE 日志回放、重试、取消、删除、指定版本回滚 |
 | 审批中心 | `/approvals` | 多级会签审批、同意/驳回 |
-| 配置管理 | `/configs` | 版本化配置、Ansible / SSH / mock 三种下发后端 |
+| 配置管理 | `/configs` | 版本化配置、SSH / Ansible 两种真实下发后端 |
 | Jenkins/GitLab | `/integrations` | Jenkins / GitLab / Gitee 集成：地址与凭据加密、连通性测试、项目/分支/提交查询、服务级绑定 |
 | 镜像仓库 | `/registries` | Harbor / Docker Registry 纳管、镜像与 tag 浏览、默认仓库、镜像地址推导 |
 
@@ -138,9 +138,9 @@
 2. 未绑定且 `PLATFORM_BUILD=kaniko` ⇒ 平台内构建：
    - K8s 目标：在构建集群跑 Kaniko Job（git clone → build → push）；
    - 虚拟机目标：在后端所在机器执行 `docker build` → `docker push`；
-3. 以上都没有 ⇒ 内置适配器（开发/演示环境的 `ADAPTER_MODE=mock`）。
+3. 以上都没有 ⇒ 发布直接失败，并提示绑定 CI 或开启平台内构建。
 
-> 未绑定 Jenkins 不会报错；但**显式绑定了一个不可用的 Jenkins 会失败**，这是为了不悄悄回落到模拟。
+> 未绑定 Jenkins 且未开启平台内构建时会明确失败，不会回落到任何模拟构建。
 
 ### 4.2 平台内构建（Kaniko）
 - 构建 Job 创建在 `BUILD_NAMESPACE`（默认 `default`），可用 `BUILD_CLUSTER_*` 指定独立构建集群；
@@ -193,11 +193,10 @@
 ### 5.3 指标与外部系统
 | 变量 | 说明 |
 | --- | --- |
-| `METRICS_BACKEND` | `auto / mock / prometheus / ssh` |
+| `METRICS_BACKEND` | `auto / ssh`（当前只实现 SSH 采集） |
 | `METRICS_SSH_*` | 全局 SSH 采集凭据（主机未单独配置时使用） |
-| `PROMETHEUS_URL` / `PROMETHEUS_BEARER_TOKEN` | Prometheus 数据源 |
-| `ADAPTER_MODE` | `mock / real`（影响 Jenkins 与构建） |
-| `JENKINS_URL` / `JENKINS_USER` / `JENKINS_API_TOKEN` / `JENKINS_VERIFY_SSL` | 外部 Jenkins |
+| `PROMETHEUS_URL` / `PROMETHEUS_BEARER_TOKEN` | 预留的 Prometheus 数据源 |
+| `JENKINS_URL` / `JENKINS_USER` / `JENKINS_API_TOKEN` / `JENKINS_VERIFY_SSL` | 全局 Jenkins 兜底（填 URL 时账号与 Token 必须齐全） |
 | `ANSIBLE_*` / `CONFIG_DEPLOY_*` | 配置下发后端与参数 |
 
 ### 5.4 平台内构建
@@ -351,8 +350,7 @@ CREDENTIAL_KEY=<openssl rand -base64 32>
 JWT_ACCESS_SECRET=<至少 16 字符>
 CORS_ORIGINS=https://ops.example.com
 ARTIFACT_DIR=/opt/ops-platform/data/artifacts
-ADAPTER_MODE=real
-METRICS_BACKEND=auto
+METRICS_BACKEND=ssh
 METRICS_SSH_USER=root
 METRICS_SSH_KEY_PATH=/etc/ops-platform/id_ed25519
 PLATFORM_BUILD=kaniko
@@ -473,7 +471,6 @@ stringData:
   JWT_ACCESS_SECRET: "<至少 16 字符>"
   CORS_ORIGINS: "https://ops.example.com"
   ARTIFACT_DIR: "/data/artifacts"
-  ADAPTER_MODE: "real"
   PLATFORM_BUILD: "kaniko"
 ---
 apiVersion: v1
@@ -601,7 +598,7 @@ curl -fsS https://ops.example.com/ready
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | 凭据报「解密失败：密钥可能已更换」 | `CREDENTIAL_KEY` 变了；用原密钥启动，或重新录入该凭据 |
-| 发布成功但 Pod `ImagePullBackOff` | 镜像实际没构建/推送（`PLATFORM_BUILD=off` + mock 构建）；开启 `PLATFORM_BUILD=kaniko` 并确认构建日志有 `Pushed` |
+| 发布成功但 Pod `ImagePullBackOff` | 镜像实际没构建/推送；确认服务已绑定 Jenkins 或开启 `PLATFORM_BUILD=kaniko`，并检查构建日志有 `Pushed` |
 | Kaniko 构建 Pod `ImagePullBackOff` | 构建镜像拉不到（gcr.io / Docker Hub）；预先导入镜像或配置 `BUILD_REGISTRY_MIRRORS` |
 | Harbor 访问 404 | 填成了 Gitee/GitHub 等其他平台，或地址不是 Harbor 根地址；Harbor 用 `/api/v2.0`，GitLab 用 `/api/v4`，Gitee 用 `/api/v5` |
 | GitLab / Gitee 集成 404 | 地址/类型不匹配（Gitee 不是 GitLab）；集成管理里选择正确的类型 |
@@ -614,7 +611,7 @@ curl -fsS https://ops.example.com/ready
 ## 八、验证与工程约束
 - `go build ./...`、`go test ./...` 全绿；
 - 迁移文件按版本号嵌入二进制，启动自动执行；
-- 外部系统全部经 `ports` 接口抽象，mock / real 由 `ADAPTER_MODE` 切换；
+- 外部系统全部经 `ports` 接口抽象，只提供真实实现，缺少配置时明确失败；
 - 凭据统一走 `cryptox`（AES-256-GCM），不写日志、不回传明文；
 - 前端 `vue-tsc --noEmit` 与 `vite build` 必须通过。
 

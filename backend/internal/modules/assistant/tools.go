@@ -159,6 +159,55 @@ func buildTools(s *Service) map[string]tool {
 		},
 	}
 
+	tools["list_services"] = tool{
+		Name:        "list_services",
+		Description: "查询服务目录：服务名称、ID、部署方式、代码仓库与已配置的环境目标。用户要做发布、回滚时必须先调用它拿到 serviceId，不要凭印象编造 ID。",
+		Parameters: objectSchema(map[string]any{
+			"keyword": stringSchema("按名称、key 或仓库地址模糊匹配"),
+			"limit":   integerSchema("最多返回多少个服务，默认 30，最大 100"),
+		}),
+		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var in struct {
+				Keyword string `json:"keyword"`
+				Limit   int    `json:"limit"`
+			}
+			decodeArgs(args, &in)
+			limit := clamp(in.Limit, 30, 100)
+
+			if s.catalog == nil {
+				return "", fmt.Errorf("服务目录不可用")
+			}
+			list, err := s.catalog.List(ctx)
+			if err != nil {
+				return "", fmt.Errorf("读取服务目录失败: %w", err)
+			}
+			keyword := strings.ToLower(strings.TrimSpace(in.Keyword))
+			items := make([]map[string]any, 0, len(list))
+			for _, svc := range list {
+				if len(items) >= limit {
+					break
+				}
+				if keyword != "" {
+					haystack := strings.ToLower(svc.Name + " " + svc.Key + " " + svc.RepoURL)
+					if !strings.Contains(haystack, keyword) {
+						continue
+					}
+				}
+				envs := make([]string, 0, len(svc.Targets))
+				for _, target := range svc.Targets {
+					envs = append(envs, target.Env)
+				}
+				items = append(items, map[string]any{
+					"id": svc.ID, "name": svc.Name, "key": svc.Key,
+					"deployMode": svc.DeployMode, "runtime": svc.Runtime,
+					"repoUrl": svc.RepoURL, "defaultBranch": svc.DefaultBranch,
+					"targetEnvs": envs,
+				})
+			}
+			return marshal(map[string]any{"count": len(items), "items": items})
+		},
+	}
+
 	tools["list_recent_releases"] = tool{
 		Name:        "list_recent_releases",
 		Description: "查询最近的发布单（服务、环境、版本、状态、发起人、时间），可按状态过滤。用户问「最近发布情况」「有没有失败的发布」时使用。",
@@ -186,7 +235,7 @@ func buildTools(s *Service) map[string]tool {
 					break
 				}
 				items = append(items, map[string]any{
-					"service": row.ServiceName, "env": row.Env, "version": row.Version,
+					"id": row.ID, "service": row.ServiceName, "env": row.Env, "version": row.Version,
 					"status": row.Status, "requestedBy": row.RequestedByName,
 					"createdAt": row.CreatedAt, "finishedAt": row.FinishedAt,
 				})
@@ -402,6 +451,59 @@ func buildTools(s *Service) map[string]tool {
 				"failures": failures,
 			})
 		},
+	}
+
+	// ── 写工具：只生成待确认提案，不直接执行 ──────────────────
+
+	tools["prepare_release"] = tool{
+		Name:        "prepare_release",
+		Description: "生成「提交发布单」提案（虚拟机部署的服务）。只生成待确认提案，用户点击确认后才会真正提交并进入审批。必须先用 list_services 拿到 serviceId 和环境名。",
+		Parameters: objectSchema(map[string]any{
+			"serviceId": stringSchema("服务 ID（来自 list_services）"),
+			"env":       stringSchema("环境名，必须是该服务已配置的环境目标（如 dev / qas / prd）"),
+			"version":   stringSchema("版本号，形如 v1.4.2；留空由平台按提交时间自动生成"),
+			"branch":    stringSchema("代码分支，留空用服务默认分支"),
+		}, "serviceId", "env"),
+		Run: s.prepareRelease,
+	}
+
+	tools["prepare_quick_release"] = tool{
+		Name:        "prepare_quick_release",
+		Description: "生成「快速发布」提案：沿用该服务在该环境最近一次成功/终态的发布配置，只换版本。只生成待确认提案，用户确认后才会提交。",
+		Parameters: objectSchema(map[string]any{
+			"serviceId": stringSchema("服务 ID（来自 list_services）"),
+			"env":       stringSchema("环境名（如 dev / qas / prd）"),
+			"version":   stringSchema("版本号，留空沿用上次版本"),
+		}, "serviceId", "env"),
+		Run: s.prepareQuickRelease,
+	}
+
+	tools["prepare_rollback"] = tool{
+		Name:        "prepare_rollback",
+		Description: "生成「回滚」提案：把服务回滚到指定历史版本。只生成待确认提案；确认后立即下发执行（不走审批），必须向用户强调这一点。releaseId 来自 list_recent_releases。",
+		Parameters: objectSchema(map[string]any{
+			"releaseId": stringSchema("作为回滚基线的成功发布单 ID（来自 list_recent_releases）"),
+			"version":   stringSchema("回滚目标版本号，留空表示回滚到该发布单的版本"),
+		}, "releaseId"),
+		Run: s.prepareRollback,
+	}
+
+	tools["prepare_cancel"] = tool{
+		Name:        "prepare_cancel",
+		Description: "生成「取消发布单」提案。只生成待确认提案，用户确认后才会取消。releaseId 来自 list_recent_releases。",
+		Parameters: objectSchema(map[string]any{
+			"releaseId": stringSchema("要取消的发布单 ID"),
+		}, "releaseId"),
+		Run: s.prepareCancel,
+	}
+
+	tools["prepare_retry"] = tool{
+		Name:        "prepare_retry",
+		Description: "生成「重试发布单」提案（仅失败或已取消的发布单）。只生成待确认提案，用户确认后才会重新执行。",
+		Parameters: objectSchema(map[string]any{
+			"releaseId": stringSchema("要重试的发布单 ID"),
+		}, "releaseId"),
+		Run: s.prepareRetry,
 	}
 
 	return tools

@@ -24,6 +24,18 @@ type TargetView struct {
 	Replicas     int    `json:"replicas"`
 }
 
+// K8sTargetView 是服务最近一次成功 K8s 发布的目标，
+// 让服务目录卡片不用点进发布记录就能看到发到了哪个集群/命名空间/工作负载。
+type K8sTargetView struct {
+	ClusterID   string `json:"clusterId"`
+	ClusterName string `json:"clusterName"`
+	Namespace   string `json:"namespace"`
+	Deployment  string `json:"deployment"`
+	Workload    string `json:"workloadKind"`
+	// ImageRepo 是这次发布配的镜像仓库（不含 tag），供脚本预览拼出真实地址。
+	ImageRepo string `json:"imageRepo"`
+}
+
 // ServiceView 是服务的对外表示。
 type ServiceView struct {
 	ID             string `json:"id"`
@@ -42,6 +54,11 @@ type ServiceView struct {
 	BuildArgs      string       `json:"buildArgs"`
 	HasGitCred     bool         `json:"hasGitCred"` // 是否已配置 git 访问凭据（凭据本身不回传）
 	Targets        []TargetView `json:"targets"`
+	// K8sTarget 只在服务有过成功的 K8s 发布时才有值；纯虚拟机服务为 null。
+	K8sTarget *K8sTargetView `json:"k8sTarget,omitempty"`
+	// LastTargetType 是最近一次真实发布的目标类型（k8s / vm），没有发布历史时为空。
+	// 卡片按它展示真实的部署方式，而不是历史遗留的默认值。
+	LastTargetType string `json:"lastTargetType,omitempty"`
 }
 
 type Service struct {
@@ -60,6 +77,10 @@ func (s *Service) List(ctx context.Context) ([]ServiceView, error) {
 		return nil, err
 	}
 	targets, err := s.repo.AllTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	k8sTargets, err := s.repo.LatestTargets(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -83,9 +104,30 @@ func (s *Service) List(ctx context.Context) ([]ServiceView, error) {
 			// 返回空数组而不是 null：前端 target.map() 遇到 null 会直接崩。
 			view.Targets = []TargetView{}
 		}
+		if t, ok := k8sTargets[row.ID]; ok {
+			view.LastTargetType = t.TargetType
+			if t.TargetType == targetTypeK8s {
+				view.K8sTarget = &K8sTargetView{
+					ClusterID: t.ClusterID, ClusterName: t.ClusterName,
+					Namespace: t.Namespace, Deployment: t.Deployment, Workload: t.Workload,
+					ImageRepo: t.ImageRepo,
+				}
+			}
+		}
 		out = append(out, view)
 	}
 	return out, nil
+}
+
+// SetDeployMode 在发布成功后把服务的部署方式同步为最近一次成功发布的目标类型。
+// 只接受 k8s / ansible 两种取值，避免脏数据写进服务目录。
+func (s *Service) SetDeployMode(ctx context.Context, id, mode string) error {
+	switch mode {
+	case "k8s", "ansible":
+	default:
+		return apperr.Validation("部署方式只能是 k8s 或 ansible", nil)
+	}
+	return s.repo.SetDeployMode(ctx, id, mode)
 }
 
 // Detail 返回单个服务。
@@ -393,6 +435,10 @@ type BuildConfigInput struct {
 	BuildArgs      *string `json:"buildArgs"`
 	// GitCredential 为 nil 表示不修改；传入 "*" 表示清空。
 	GitCredential *string `json:"gitCredential"`
+	// Language 是服务使用的语言（java / node / python / go / other）。
+	// 它决定发布时用哪套通用 Jenkinsfile：编译容器、编译命令、产物位置都随语言变。
+	// 落库复用 services.runtime 列——同一个概念不新增第二列。
+	Language *string `json:"language"`
 }
 
 // UpdateBuildConfig 更新服务的平台内构建配置并返回最新视图。
@@ -447,10 +493,41 @@ func (s *Service) UpdateBuildConfig(ctx context.Context, id string, in BuildConf
 		}
 	}
 
-	if err := s.repo.UpdateBuildConfig(ctx, id, repoURL, defaultBranch, dockerfilePath, buildArgs, encrypted); err != nil {
+	// 语言（runtime 列）：决定发布时用哪套通用流水线模板。
+	// 只在调用方显式传了才改；传空字符串等于保持原值，避免「只改仓库地址」
+	// 那次 PATCH 把语言顺手清掉。
+	language := strings.TrimSpace(existing.Runtime)
+	if in.Language != nil {
+		raw := strings.TrimSpace(*in.Language)
+		if raw == "" {
+			raw = "java"
+		}
+		if !validLanguage(raw) {
+			return ServiceView{}, apperr.Validation("语言只能是 java / node / python / go / other", nil)
+		}
+		language = raw
+	}
+
+	if err := s.repo.UpdateBuildConfig(ctx, id, repoURL, defaultBranch, dockerfilePath, buildArgs, encrypted, language); err != nil {
 		return ServiceView{}, err
 	}
 	return s.Detail(ctx, id)
+}
+
+// validLanguage 校验语言取值。
+//
+// 清单与 releases/toolchain.go 的 toolchainFor 保持一致：那边负责把别名归一化
+// 成四种工具链，这边只拦明显写错的值，免得用户把 "jvaa" 存进去后
+// 渲染时静默落到「其他」而看不出原因。
+func validLanguage(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "java", "maven", "spring", "springboot", "jdk",
+		"node", "nodejs", "npm", "vue", "react", "frontend", "web",
+		"python", "py", "django", "flask", "fastapi",
+		"go", "golang", "other", "make", "makefile":
+		return true
+	}
+	return false
 }
 
 // validateRepoURL 只做最低限度的格式校验：空串表示「不自动构建」，
@@ -468,6 +545,22 @@ func validateRepoURL(raw string) error {
 		}
 	}
 	return apperr.Validation("代码地址需以 http(s)://、ssh://、git:// 或 git@ 开头", nil)
+}
+
+// JenkinsBound 判断服务是否绑定了 Jenkins 集成。
+//
+// 用于渲染发布脚本：绑了 Jenkins 的服务由 Jenkins 执行（给出 Jenkinsfile），
+// 没绑的由平台内构建执行（给出平台自己的脚本）。查不到一律按「未绑定」处理，
+// 让调用方回落到平台内构建，不至于因为一次查询失败就渲染出错误的流水线。
+func (s *Service) JenkinsBound(ctx context.Context, id string) bool {
+	if strings.TrimSpace(id) == "" {
+		return false
+	}
+	b, err := s.repo.ReadBindings(ctx, id)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(b.JenkinsIntegrationID) != ""
 }
 
 // GitCredential 返回服务配置的 git 访问凭据明文（供构建引擎 clone 私有仓库）。

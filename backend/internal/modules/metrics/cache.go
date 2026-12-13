@@ -37,7 +37,6 @@ func NewService(source ports.Metrics, ttl time.Duration, log *slog.Logger) *Serv
 	return &Service{source: source, ttl: ttl, log: log}
 }
 
-func (s *Service) Mode() string   { return s.source.Mode() }
 func (s *Service) Source() string { return s.source.Source() }
 
 // Invalidate 让缓存立即失效。主机增删改后必须调用，

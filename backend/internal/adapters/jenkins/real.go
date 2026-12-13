@@ -28,10 +28,10 @@ type Real struct {
 
 func NewReal(cfg config.JenkinsConfig) (*Real, error) {
 	if strings.TrimSpace(cfg.BaseURL) == "" {
-		return nil, fmt.Errorf("ADAPTER_MODE=real 但未配置 JENKINS_URL")
+		return nil, fmt.Errorf("未配置 JENKINS_URL")
 	}
 	if strings.TrimSpace(cfg.User) == "" || strings.TrimSpace(cfg.APIToken) == "" {
-		return nil, fmt.Errorf("ADAPTER_MODE=real 但未配置 JENKINS_USER / JENKINS_API_TOKEN")
+		return nil, fmt.Errorf("未配置 JENKINS_USER / JENKINS_API_TOKEN")
 	}
 	return &Real{
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
@@ -58,6 +58,17 @@ func (j *Real) TriggerBuild(ctx context.Context, job string, params map[string]s
 	}
 	req.SetBasicAuth(j.user, j.token)
 
+	// Jenkins 开启 CSRF 保护时，仅凭 Basic Auth 触发构建会被 400 拒绝，
+	// 需要带上 /crumbIssuer/api/json 返回的 crumb。Jenkins 未启用时该接口
+	// 返回 404，此时无需 crumb，直接触发即可。
+	crumbField, crumbValue, err := j.crumb(ctx)
+	if err != nil {
+		return ports.BuildRef{}, err
+	}
+	if crumbField != "" {
+		req.Header.Set(crumbField, crumbValue)
+	}
+
 	resp, err := j.client.Do(req)
 	if err != nil {
 		return ports.BuildRef{}, fmt.Errorf("触发构建失败: %w", err)
@@ -82,6 +93,38 @@ func (j *Real) TriggerBuild(ctx context.Context, job string, params map[string]s
 		return ports.BuildRef{}, err
 	}
 	return ports.BuildRef{QueueID: queueURL, BuildNo: buildNo}, nil
+}
+
+// crumb 读取 Jenkins 的 CSRF crumb。返回 (header 名, header 值)；
+// Jenkins 未启用 CSRF 保护时该接口返回 404，返回空串表示调用方无需带 crumb。
+func (j *Real) crumb(ctx context.Context) (string, string, error) {
+	endpoint := j.baseURL + "/crumbIssuer/api/json"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.SetBasicAuth(j.user, j.token)
+
+	resp, err := j.client.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("读取 CSRF crumb 失败: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return "", "", nil // 未启用 CSRF 保护
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("读取 CSRF crumb 失败: HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Crumb             string `json:"crumb"`
+		CrumbRequestField string `json:"crumbRequestField"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", "", fmt.Errorf("解析 CSRF crumb 失败: %w", err)
+	}
+	return payload.CrumbRequestField, payload.Crumb, nil
 }
 
 // waitForBuildNo 轮询队列项，直到 executable.number 出现（默认最多等 60 秒）。

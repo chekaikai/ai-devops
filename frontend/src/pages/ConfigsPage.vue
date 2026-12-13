@@ -22,12 +22,9 @@ const { data, isLoading, isFetching, refetch } = useQuery({
     const params = new URLSearchParams()
     if (envFilter.value) params.set('env', envFilter.value)
     if (keyword.value) params.set('keyword', keyword.value)
-    return request<{ items: ConfigItem[]; adapterMode?: string }>(`/api/configs?${params.toString()}`)
+    return request<{ items: ConfigItem[] }>(`/api/configs?${params.toString()}`)
   },
 })
-
-// 当前下发执行模式：mock 时前端要明确标注「模拟下发」，避免把假结果当成真实落地。
-const isMock = computed(() => data.value?.adapterMode === 'mock')
 
 const { data: services } = useQuery({
   queryKey: ['services'],
@@ -186,7 +183,6 @@ function statusText(status?: string) {
         <h1 class="page-title">{{ t('configs.title') }}</h1>
         <p class="page-desc">
           {{ t('configs.desc') }}
-          <el-tag v-if="isMock" type="warning" size="small" effect="light" class="src-tag">{{ t('configs.mockTag') }}</el-tag>
         </p>
       </div>
       <div class="page-actions">
@@ -205,16 +201,6 @@ function statusText(status?: string) {
         </el-button>
       </div>
     </div>
-
-    <el-alert
-      v-if="isMock"
-      type="warning"
-      :closable="false"
-      show-icon
-      :title="t('configs.mockTitle')"
-      class="mock-alert"
-      :description="t('configs.mockDesc')"
-    />
 
     <div class="panel" v-loading="isLoading">
       <el-table :data="data?.items ?? []" row-key="id">
@@ -354,15 +340,6 @@ function statusText(status?: string) {
 
     <!-- 下发日志 -->
     <el-dialog v-model="deployVisible" width="760px" :title="t('configs.deployTitle', { name: deployConfigName })" destroy-on-close>
-      <el-alert
-        v-if="isMock"
-        type="warning"
-        :closable="false"
-        show-icon
-        :title="t('configs.mockDeployTitle')"
-        class="deploy-alert"
-        :description="t('configs.mockDeployDesc')"
-      />
       <div class="deploy-head">
         <el-tag :type="statusType(deployStatus)" effect="light">
           {{ deployStatus === 'running' ? t('configs.deployingStatus') : deployStatus === 'success' ? t('configs.deploySuccess') : t('configs.deployFailed') }}
@@ -428,18 +405,5 @@ function statusText(status?: string) {
   align-items: center;
   gap: 10px;
   margin-bottom: 10px;
-}
-
-.src-tag {
-  margin-left: 8px;
-  vertical-align: middle;
-}
-
-.mock-alert {
-  margin-bottom: 14px;
-}
-
-.deploy-alert {
-  margin-bottom: 12px;
 }
 </style>

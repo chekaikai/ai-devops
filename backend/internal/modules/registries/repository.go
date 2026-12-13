@@ -20,12 +20,12 @@ type Row struct {
 	Name          string
 	Kind          string
 	URL           string
+	ImageHost     string
 	Username      string
 	Password      string
 	Project       string
 	InsecureTLS   bool
 	IsDefault     bool
-	Demo          bool
 	Enabled       bool
 	LastStatus    string
 	LastCheckedAt *string
@@ -38,12 +38,12 @@ type Repository struct{ db *store.DB }
 
 func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 
-const columns = `id, name, kind, url, username, password, project, insecure_tls,
-	is_default, demo, enabled, last_status, last_checked_at, last_error, created_at, updated_at`
+const columns = `id, name, kind, url, image_host, username, password, project, insecure_tls,
+	is_default, enabled, last_status, last_checked_at, last_error, created_at, updated_at`
 
 func (r *Repository) List(ctx context.Context) ([]Row, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT `+columns+` FROM image_registries
-		ORDER BY demo ASC, is_default DESC, name ASC`)
+		ORDER BY is_default DESC, name ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("查询镜像仓库失败: %w", err)
 	}
@@ -70,14 +70,11 @@ func (r *Repository) FindByID(ctx context.Context, id string) (*Row, error) {
 	return &row, nil
 }
 
-// FindDefault 返回发布表单默认使用的仓库。
-//
-// is_default 是用户显式设定的，必须最先尊重；只有没人被设为默认时，
-// 才让真实仓库优先于演示仓库（顺序不能反，否则手动切回演示仓库不生效）。
+// FindDefault 返回发布表单默认使用的仓库：is_default 优先，其次按创建时间。
 func (r *Repository) FindDefault(ctx context.Context) (*Row, error) {
 	row, err := scan(r.db.QueryRowContext(ctx,
 		`SELECT `+columns+` FROM image_registries WHERE enabled = 1
-		 ORDER BY is_default DESC, demo ASC, created_at ASC LIMIT 1`))
+		 ORDER BY is_default DESC, created_at ASC LIMIT 1`))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -90,19 +87,19 @@ func (r *Repository) FindDefault(ctx context.Context) (*Row, error) {
 func (r *Repository) Insert(ctx context.Context, row Row) error {
 	now := clock.Now()
 	_, err := r.db.ExecContext(ctx, `INSERT INTO image_registries
-		(id, name, kind, url, username, password, project, insecure_tls, is_default, demo,
+		(id, name, kind, url, image_host, username, password, project, insecure_tls, is_default,
 		 enabled, last_status, last_checked_at, last_error, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', ?, ?)`,
-		row.ID, row.Name, row.Kind, row.URL, row.Username, row.Password, row.Project,
-		boolInt(row.InsecureTLS), boolInt(row.IsDefault), boolInt(row.Demo),
+		row.ID, row.Name, row.Kind, row.URL, row.ImageHost, row.Username, row.Password, row.Project,
+		boolInt(row.InsecureTLS), boolInt(row.IsDefault),
 		boolInt(row.Enabled), now, now)
 	return err
 }
 
 func (r *Repository) Update(ctx context.Context, row Row) error {
-	const q = `UPDATE image_registries SET name=?, kind=?, url=?, username=?, password=?, project=?,
+	const q = `UPDATE image_registries SET name=?, kind=?, url=?, image_host=?, username=?, password=?, project=?,
 		insecure_tls=?, is_default=?, enabled=?, updated_at=? WHERE id=?`
-	res, err := r.db.ExecContext(ctx, q, row.Name, row.Kind, row.URL, row.Username,
+	res, err := r.db.ExecContext(ctx, q, row.Name, row.Kind, row.URL, row.ImageHost, row.Username,
 		row.Password, row.Project, boolInt(row.InsecureTLS), boolInt(row.IsDefault),
 		boolInt(row.Enabled), clock.Now(), row.ID)
 	if err != nil {
@@ -145,19 +142,18 @@ func (r *Repository) Delete(ctx context.Context, id string) error {
 
 func scan(s interface{ Scan(...any) error }) (Row, error) {
 	var (
-		row                                Row
-		insecure, isDefault, demo, enabled int
-		lastCheckedAt                      sql.NullString
+		row                          Row
+		insecure, isDefault, enabled int
+		lastCheckedAt                sql.NullString
 	)
-	err := s.Scan(&row.ID, &row.Name, &row.Kind, &row.URL, &row.Username, &row.Password,
-		&row.Project, &insecure, &isDefault, &demo, &enabled,
+	err := s.Scan(&row.ID, &row.Name, &row.Kind, &row.URL, &row.ImageHost, &row.Username, &row.Password,
+		&row.Project, &insecure, &isDefault, &enabled,
 		&row.LastStatus, &lastCheckedAt, &row.LastError, &row.CreatedAt, &row.UpdatedAt)
 	if err != nil {
 		return Row{}, err
 	}
 	row.InsecureTLS = insecure == 1
 	row.IsDefault = isDefault == 1
-	row.Demo = demo == 1
 	row.Enabled = enabled == 1
 	if lastCheckedAt.Valid {
 		row.LastCheckedAt = &lastCheckedAt.String

@@ -27,27 +27,35 @@ const dialogVisible = ref(false)
 const editing = ref<ImageRegistry | null>(null)
 const saving = ref(false)
 const form = reactive({
-  name: '', kind: 'docker' as 'docker' | 'harbor', url: '',
+  name: '', kind: 'docker' as 'docker' | 'harbor', url: '', imageHost: '',
   username: '', password: '', project: '', insecureTls: false, enabled: true,
 })
 
 function openCreate() {
   editing.value = null
   Object.assign(form, {
-    name: '', kind: 'docker', url: '', username: '', password: '',
+    name: '', kind: 'docker', url: '', imageHost: '', username: '', password: '',
     project: '', insecureTls: false, enabled: true,
   })
   dialogVisible.value = true
 }
 
-function openEdit(row: ImageRegistry) {
+async function openEdit(row: ImageRegistry) {
   editing.value = row
   Object.assign(form, {
-    name: row.name, kind: row.kind, url: row.url,
+    name: row.name, kind: row.kind, url: row.url, imageHost: row.imageHost ?? '',
     username: row.username, password: '', project: row.project,
     insecureTls: row.insecureTls, enabled: row.enabled,
   })
   dialogVisible.value = true
+  // 编辑时把已保存的口令取回来填上，便于核对当前配的是哪个账号/Token。
+  // 接口仅管理员可用，且每次查看都落审计。
+  try {
+    const res = await request<{ secret: string }>(`/api/registries/${row.id}/secret`)
+    if (editing.value?.id === row.id) form.password = res.secret ?? ''
+  } catch {
+    // 无权限或本来就没配凭据：保持空，不影响其它字段编辑
+  }
 }
 
 async function submit() {
@@ -63,6 +71,7 @@ async function submit() {
   try {
     const payload = {
       name: form.name.trim(), kind: form.kind, url: form.url.trim(),
+      imageHost: form.imageHost.trim(),
       username: form.username.trim(), password: form.password,
       project: form.project.trim(), insecureTls: form.insecureTls, enabled: form.enabled,
     }
@@ -239,7 +248,6 @@ function fmt(value: string | null) {
           <template #default="{ row }">
             <div class="cell-main">
               {{ row.name }}
-              <el-tag v-if="row.demo" size="small" type="info" effect="plain" class="ml">{{ t('registries.demo') }}</el-tag>
               <el-tag v-if="row.isDefault" size="small" type="success" effect="light" class="ml">{{ t('registries.default') }}</el-tag>
             </div>
             <div class="cell-sub mono">{{ row.url }}</div>
@@ -317,6 +325,10 @@ function fmt(value: string | null) {
           <el-input v-model="form.url" placeholder="https://harbor.example.com 或 10.0.0.8:5000" class="mono" />
           <div class="hint">{{ t('registries.addressHint') }}</div>
         </el-form-item>
+        <el-form-item :label="t('registries.imageHost')">
+          <el-input v-model="form.imageHost" :placeholder="t('registries.imageHostPlaceholder')" class="mono" />
+          <div class="hint">{{ t('registries.imageHostHint') }}</div>
+        </el-form-item>
         <div class="form-grid">
           <el-form-item :label="t('registries.username')">
             <el-input v-model="form.username" autocomplete="off" :placeholder="t('registries.usernamePlaceholder')" />
@@ -357,15 +369,6 @@ function fmt(value: string | null) {
 
     <!-- 镜像与 tag 浏览 -->
     <el-drawer v-model="browseVisible" :title="t('registries.browseTitle', { name: browseRegistry?.name ?? '' })" size="760px">
-      <el-alert
-        v-if="browseRegistry?.demo"
-        type="info"
-        :closable="false"
-        show-icon
-        class="mb"
-        :title="t('registries.demoTitle')"
-        :description="t('registries.demoDesc')"
-      />
       <div class="browse-layout">
         <div class="browse-col">
           <div class="browse-head">
@@ -393,7 +396,6 @@ function fmt(value: string | null) {
         <div class="browse-col">
           <div class="browse-head">
             <span>{{ t('registries.tags') }}{{ selectedImage ? ` · ${selectedImage}` : '' }}</span>
-            <el-tag v-if="tagData?.items?.[0]?.demo" size="small" type="info" effect="plain">{{ t('registries.demo') }}</el-tag>
           </div>
           <div v-loading="tagsLoading" class="browse-list">
             <div v-for="tag in tagData?.items ?? []" :key="tag.name" class="browse-item tag-item">

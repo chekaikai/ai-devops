@@ -29,13 +29,13 @@ type View struct {
 	Name          string  `json:"name"`
 	Kind          string  `json:"kind"`
 	URL           string  `json:"url"`
+	ImageHost     string  `json:"imageHost"`
 	Username      string  `json:"username"`
 	Project       string  `json:"project"`
 	ImagePrefix   string  `json:"imagePrefix"`
 	HasCredential bool    `json:"hasCredential"`
 	InsecureTLS   bool    `json:"insecureTls"`
 	IsDefault     bool    `json:"isDefault"`
-	Demo          bool    `json:"demo"`
 	Enabled       bool    `json:"enabled"`
 	LastStatus    string  `json:"lastStatus"`
 	LastCheckedAt *string `json:"lastCheckedAt"`
@@ -47,6 +47,7 @@ type Input struct {
 	Name        string
 	Kind        string
 	URL         string
+	ImageHost   string
 	Username    string
 	Password    string
 	Project     string
@@ -60,7 +61,6 @@ type TestResult struct {
 	Version   string `json:"version"`
 	LatencyMS int64  `json:"latencyMs"`
 	CheckedAt string `json:"checkedAt"`
-	Demo      bool   `json:"demo"`
 }
 
 // OptionItem 是发布表单下拉用的最小信息。
@@ -70,18 +70,16 @@ type OptionItem struct {
 	Kind        string `json:"kind"`
 	Host        string `json:"host"`
 	ImagePrefix string `json:"imagePrefix"`
-	Demo        bool   `json:"demo"`
 }
 
 type OptionsView struct {
 	Items       []OptionItem `json:"items"`
 	DefaultID   string       `json:"defaultId"`
 	DefaultName string       `json:"defaultName"`
-	Demo        bool         `json:"demo"`
 }
 
 // ImageCheck 是发布流水线跳过构建时的镜像校验结果。
-// Strict=true 表示「必须确认存在」，演示仓库与未绑定仓库不阻断发布但会明确提示。
+// Strict=true 表示「必须确认存在」；未绑定仓库不阻断发布但会明确提示。
 type ImageCheck struct {
 	Checked bool   `json:"checked"`
 	Strict  bool   `json:"strict"`
@@ -107,7 +105,6 @@ type registryClientFingerprint struct {
 	project     string
 	username    string
 	password    string
-	demo        bool
 	insecureTLS bool
 }
 
@@ -148,11 +145,11 @@ func (s *Service) Options(ctx context.Context) (OptionsView, error) {
 		}
 		view.Items = append(view.Items, OptionItem{
 			ID: row.ID, Name: row.Name, Kind: row.Kind, Host: row.Host(),
-			ImagePrefix: imagePrefix(row), Demo: row.Demo,
+			ImagePrefix: imagePrefix(row),
 		})
 	}
 	if def, err := s.repo.FindDefault(ctx); err == nil && def != nil {
-		view.DefaultID, view.DefaultName, view.Demo = def.ID, def.Name, def.Demo
+		view.DefaultID, view.DefaultName = def.ID, def.Name
 	}
 	return view, nil
 }
@@ -160,8 +157,13 @@ func (s *Service) Options(ctx context.Context) (OptionsView, error) {
 func (s *Service) Create(ctx context.Context, in Input, actor identity.User) (View, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	in.URL = strings.TrimRight(strings.TrimSpace(in.URL), "/")
+	in.ImageHost = strings.Trim(strings.TrimSpace(in.ImageHost), "/")
 	in.Kind = defaultString(in.Kind, KindDocker)
-	in.Project = strings.Trim(strings.TrimSpace(in.Project), "/")
+	project, err := normalizeProjects(in.Project)
+	if err != nil {
+		return View{}, err
+	}
+	in.Project = project
 	if in.Name == "" {
 		return View{}, apperr.Validation("仓库名称不能为空", nil)
 	}
@@ -184,19 +186,20 @@ func (s *Service) Create(ctx context.Context, in Input, actor identity.User) (Vi
 	}
 	row := Row{
 		ID: uuid.NewString(), Name: in.Name, Kind: in.Kind, URL: in.URL,
-		Username: strings.TrimSpace(in.Username), Password: password, Project: in.Project,
+		ImageHost: strings.TrimSuffix(in.ImageHost, "/"),
+		Username:  strings.TrimSpace(in.Username), Password: password, Project: in.Project,
 		InsecureTLS: in.InsecureTLS, Enabled: in.Enabled,
 	}
 	// 地址先做一次解析校验，别等测试连接时才发现填错。
 	if _, err := s.client(row); err != nil {
 		return View{}, apperr.Validation("仓库地址不合法: "+err.Error(), nil)
 	}
-	// 平台自带的演示仓库不该一直是默认：第一次录入真实仓库时自动交接。
+	// 第一个录入的仓库自动成为默认仓库。
 	def, err := s.repo.FindDefault(ctx)
 	if err != nil {
 		return View{}, err
 	}
-	row.IsDefault = def == nil || def.Demo
+	row.IsDefault = def == nil
 
 	if err := s.repo.Insert(ctx, row); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -224,8 +227,13 @@ func (s *Service) Update(ctx context.Context, id string, in Input, actor identit
 	}
 	in.Name = strings.TrimSpace(in.Name)
 	in.URL = strings.TrimRight(strings.TrimSpace(in.URL), "/")
+	in.ImageHost = strings.Trim(strings.TrimSpace(in.ImageHost), "/")
 	in.Kind = defaultString(in.Kind, KindDocker)
-	in.Project = strings.Trim(strings.TrimSpace(in.Project), "/")
+	project, err := normalizeProjects(in.Project)
+	if err != nil {
+		return View{}, err
+	}
+	in.Project = project
 	if in.Name == "" || in.URL == "" {
 		return View{}, apperr.Validation("仓库名称与地址不能为空", nil)
 	}
@@ -233,7 +241,7 @@ func (s *Service) Update(ctx context.Context, id string, in Input, actor identit
 		return View{}, apperr.Validation("仓库类型只能是 docker 或 harbor", nil)
 	}
 
-	row.Name, row.Kind, row.URL = in.Name, in.Kind, in.URL
+	row.Name, row.Kind, row.URL, row.ImageHost = in.Name, in.Kind, in.URL, strings.TrimSuffix(in.ImageHost, "/")
 	row.Username = strings.TrimSpace(in.Username)
 	row.Project = in.Project
 	row.InsecureTLS = in.InsecureTLS
@@ -260,6 +268,21 @@ func (s *Service) Update(ctx context.Context, id string, in Input, actor identit
 		return View{}, apperr.Internal("读取更新后的仓库失败", nil)
 	}
 	return toView(*updated), nil
+}
+
+// RevealSecret 返回仓库凭据明文，仅用于「编辑镜像仓库」时核对。
+// 只有管理员能调用，且每次查看都落审计。
+func (s *Service) RevealSecret(ctx context.Context, id string, actor identity.User) (string, error) {
+	row, err := s.mustFind(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	secret, err := s.cipher.Decrypt(row.Password)
+	if err != nil {
+		return "", apperr.Internal("解密仓库凭据失败，请重新录入该凭据", err)
+	}
+	s.record(ctx, actor, "registry.reveal_secret", row.ID, row.Name)
+	return secret, nil
 }
 
 func (s *Service) Delete(ctx context.Context, id string, actor identity.User) error {
@@ -303,7 +326,6 @@ func (s *Service) Test(ctx context.Context, id string) (TestResult, error) {
 	start := time.Now()
 	result := TestResult{
 		CheckedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-		Demo:      row.Demo,
 	}
 	client, err := s.client(row)
 	if err == nil {
@@ -318,8 +340,8 @@ func (s *Service) Test(ctx context.Context, id string) (TestResult, error) {
 	_ = s.repo.MarkProbe(ctx, id, "ok", "")
 	result.OK = true
 	result.Message = "镜像仓库连接正常"
-	if row.Demo {
-		result.Message = "演示仓库：未连接外部系统，镜像与 tag 为示例数据"
+	if strings.Contains(result.Version, "匿名") {
+		result.Message = "镜像仓库可达（未配置凭据，仅能匿名拉取公共项目；推送需填写账号与密码）"
 	}
 	return result, nil
 }
@@ -383,8 +405,8 @@ func (s *Service) ImageRepoFor(ctx context.Context, id, serviceKey string) (stri
 
 // VerifyImage 给「跳过构建」的发布流水线校验制品是否真的在仓库里。
 //
-// 只有显式绑定了真实仓库才做严格校验：历史发布单没有 registry_id，
-// 不能因为没配仓库就让一键发布莫名失败；演示仓库也只给提示不阻断。
+// 只有显式绑定了仓库才做严格校验：历史发布单没有 registry_id，
+// 不能因为没配仓库就让一键发布莫名失败。
 func (s *Service) VerifyImage(ctx context.Context, registryID, image string) (ImageCheck, error) {
 	if strings.TrimSpace(registryID) == "" {
 		return ImageCheck{Detail: "未绑定镜像仓库，跳过远端 tag 校验"}, nil
@@ -396,9 +418,6 @@ func (s *Service) VerifyImage(ctx context.Context, registryID, image string) (Im
 	if row == nil {
 		return ImageCheck{Checked: true, Strict: true, Detail: "绑定的镜像仓库已不存在，请重新选择"}, nil
 	}
-	if row.Demo {
-		return ImageCheck{Detail: "演示仓库：镜像 tag 为示例数据，未做真实校验"}, nil
-	}
 	repo, tag := splitImage(image)
 	if repo == "" || tag == "" {
 		return ImageCheck{Checked: true, Strict: true, Detail: "镜像地址不合法：" + image}, nil
@@ -406,17 +425,23 @@ func (s *Service) VerifyImage(ctx context.Context, registryID, image string) (Im
 	// Registry V2 的 tags/list 用的是不含域名的仓库名，且必须属于当前绑定的仓库，
 	// 否则「在 A 仓库里查 B 仓库的镜像」会永远查不到，还会给出误导性的失败原因。
 	expectedHost := row.Host()
-	actualHost := repo
+	actualHost := ""
 	if slash := strings.Index(repo, "/"); slash > 0 {
-		actualHost = repo[:slash]
+		// 只有「含 . / : 或等于 localhost」的第一段才是镜像仓库域名，
+		// demo/app 这种第一段是项目名，不算域名。
+		if first := repo[:slash]; strings.ContainsAny(first, ".:") || first == "localhost" {
+			actualHost = first
+		}
 	}
-	if actualHost != expectedHost {
-		return ImageCheck{
-			Checked: true, Strict: true,
-			Detail: fmt.Sprintf("镜像 %s 不属于仓库 %s（%s），请检查镜像地址", image, row.Name, expectedHost),
-		}, nil
+	// 同一个仓库可能有多个可达地址：平台连接用它登记的地址（row.URL），
+	// 而镜像本身可能被写成另一个同样能拉到它的地址（例如本机回环）。
+	// 域名不一致时按仓库视角用路径核对，避免把「能拉到」误判成「不属于本仓库」。
+	alias := actualHost != "" && actualHost != expectedHost
+	if alias {
+		repo = strings.TrimPrefix(repo, actualHost+"/")
+	} else {
+		repo = strings.TrimPrefix(repo, expectedHost+"/")
 	}
-	repo = strings.TrimPrefix(repo, expectedHost+"/")
 	client, err := s.client(*row)
 	if err != nil {
 		return ImageCheck{}, err
@@ -426,6 +451,10 @@ func (s *Service) VerifyImage(ctx context.Context, registryID, image string) (Im
 		return ImageCheck{Checked: true, Strict: true, Detail: "读取镜像 tag 失败：" + err.Error()}, nil
 	}
 	detail := fmt.Sprintf("已在 %s 确认 %s:%s", row.Name, repo, tag)
+	if alias && found {
+		detail = fmt.Sprintf("已在 %s 按路径确认 %s:%s（镜像域名 %s 与仓库地址 %s 不同，按路径核对）",
+			row.Name, repo, tag, actualHost, expectedHost)
+	}
 	if !found {
 		detail = fmt.Sprintf("镜像 %s:%s 在 %s 中不存在", repo, tag, row.Name)
 	}
@@ -448,7 +477,7 @@ func (s *Service) client(row Row) (*Client, error) {
 	fingerprint := registryClientFingerprint{
 		url: row.URL, kind: row.Kind, project: row.Project,
 		username: row.Username, password: row.Password,
-		demo: row.Demo, insecureTLS: row.InsecureTLS,
+		insecureTLS: row.InsecureTLS,
 	}
 	if row.ID != "" {
 		s.clientMu.Lock()
@@ -505,9 +534,6 @@ func (s *Service) PushCredential(ctx context.Context, registryID string) (PushCr
 	if err != nil {
 		return PushCredential{}, err
 	}
-	if row.Demo {
-		return PushCredential{}, nil
-	}
 	password, err := s.cipher.Decrypt(row.Password)
 	if err != nil {
 		return PushCredential{}, err
@@ -524,9 +550,7 @@ func (s *Service) PushCredential(ctx context.Context, registryID string) (PushCr
 
 // PushCredentialFor 解析这次构建实际该用的推送凭据。
 //
-// registryID 为空、指向演示仓库、或指向已被删除的仓库时，回落到底层默认仓库：
-// 演示仓库不连真实 registry，照着它推送只会以匿名身份被 401 拒绝，
-// 而镜像地址又确实落在默认仓库上（历史发布单、演示仓库模板都可能是这种状态）。
+// registryID 为空或指向已被删除的仓库时，回落到底层默认仓库；
 // 镜像不属于默认仓库域时不注入，避免把凭据发给别的 registry。
 func (s *Service) PushCredentialFor(ctx context.Context, registryID, image string) (PushCredential, error) {
 	cred, err := s.PushCredential(ctx, registryID)
@@ -534,8 +558,8 @@ func (s *Service) PushCredentialFor(ctx context.Context, registryID, image strin
 		return cred, nil
 	}
 	def, defErr := s.repo.FindDefault(ctx)
-	if defErr != nil || def == nil || def.Demo {
-		// 没有可用的真实默认仓库：把原始结果交回去（registry 不存在时 err 非空）。
+	if defErr != nil || def == nil {
+		// 没有可用的默认仓库：把原始结果交回去（registry 不存在时 err 非空）。
 		return cred, err
 	}
 	if image != "" && !strings.HasPrefix(image, def.Host()+"/") {
@@ -566,6 +590,32 @@ func (s *Service) record(ctx context.Context, actor identity.User, action, targe
 	})
 }
 
+// normalizeProjects 允许「demo,test」这种多项目写法。
+// 一台 Harbor 上不同服务往往落在不同项目，逐个录一条仓库配置太重；
+// 保存时统一成小写、逗号分隔，把项目名规范成 Harbor 的命名规则。
+func normalizeProjects(raw string) (string, error) {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '，' || r == '；' || r == ' ' || r == '\t' || r == '\n'
+	})
+	seen := make(map[string]bool, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, field := range fields {
+		name := strings.ToLower(strings.Trim(strings.TrimSpace(field), "/"))
+		if name == "" || seen[name] {
+			continue
+		}
+		for _, r := range name {
+			ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+			if !ok {
+				return "", apperr.Validation("项目名不合法："+name+"（只允许小写字母、数字和 . _ -）", nil)
+			}
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return strings.Join(out, ","), nil
+}
+
 func imagePrefix(row Row) string {
 	if p := strings.TrimSpace(row.Project); p != "" {
 		return strings.TrimSuffix(row.ImageRepo(""), "/") + "/"
@@ -582,10 +632,10 @@ func defaultString(value, fallback string) string {
 
 func toView(r Row) View {
 	return View{
-		ID: r.ID, Name: r.Name, Kind: r.Kind, URL: r.URL, Username: r.Username,
+		ID: r.ID, Name: r.Name, Kind: r.Kind, URL: r.URL, ImageHost: r.ImageHost, Username: r.Username,
 		Project: r.Project, ImagePrefix: imagePrefix(r),
 		HasCredential: r.Password != "", InsecureTLS: r.InsecureTLS,
-		IsDefault: r.IsDefault, Demo: r.Demo, Enabled: r.Enabled,
+		IsDefault: r.IsDefault, Enabled: r.Enabled,
 		LastStatus: r.LastStatus, LastCheckedAt: r.LastCheckedAt,
 		LastError: r.LastError, CreatedAt: r.CreatedAt,
 	}

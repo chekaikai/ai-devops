@@ -1,12 +1,13 @@
-// Package adapters 按配置选择具体的外部能力实现。
+// Package adapters 组装真实的外部能力实现。
 //
-// 选择逻辑集中在这里，业务代码只拿到 ports 接口，永远不知道自己面对的是
-// 真实 Prometheus、SSH 直连还是模拟数据。
+// 这里不提供任何模拟实现：配置缺失时要么在启动阶段直接失败，
+// 要么在调用时返回明确错误，绝不返回假成功。
 package adapters
 
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/pcxx/ops-platform/internal/adapters/ansible"
 	"github.com/pcxx/ops-platform/internal/adapters/jenkins"
@@ -18,72 +19,50 @@ import (
 
 // NewBundle 组装全部外部能力。
 //
-// 注意它返回 error：ADAPTER_MODE=real 时如果 Jenkins / Ansible 参数不全，
-// 必须在启动阶段就失败，而不是等第一次发布时才发现——那时用户已经在等结果了。
+// Jenkins 是可选的全局兜底：没配置时返回 nil，发布流水线会改用服务绑定的
+// Jenkins 集成或平台内构建；两者都没有时发布直接失败。
+// 只要配置了 Jenkins，就要求 URL / 账号 / Token 齐全（config 已校验）。
 func NewBundle(cfg config.Config, log *slog.Logger) (ports.Bundle, error) {
-	bundle := ports.Bundle{
-		Mode:       cfg.Adapters.Mode,
-		Metrics:    NewMetricsSource(cfg, log),
-		Jenkins:    jenkins.NewMock(),
-		Automation: ansible.NewMock(),
+	bundle := ports.Bundle{Metrics: NewMetricsSource(cfg, log)}
+
+	if strings.TrimSpace(cfg.Adapters.Jenkins.BaseURL) != "" {
+		realJenkins, err := jenkins.NewReal(cfg.Adapters.Jenkins)
+		if err != nil {
+			return ports.Bundle{}, err
+		}
+		bundle.Jenkins = realJenkins
+		log.Info("已启用全局 Jenkins 适配器", "url", cfg.Adapters.Jenkins.BaseURL)
+	} else {
+		log.Info("未配置全局 Jenkins，发布将使用服务绑定的 Jenkins 集成或平台内构建")
 	}
 
-	if cfg.Adapters.Mode != "real" {
-		log.Info("外部系统使用模拟适配器", "mode", "mock")
-		return bundle, nil
+	// ansible 后端在此装配；ssh 后端需要主机解析器，由组装根注入。
+	if cfg.Adapters.ConfigDeploy.Backend == "ansible" {
+		realAnsible, err := ansible.NewReal(cfg.Adapters.Ansible)
+		if err != nil {
+			return ports.Bundle{}, fmt.Errorf("%w", err)
+		}
+		bundle.Automation = realAnsible
+		log.Info("配置下发使用 Ansible", "playbookDir", cfg.Adapters.Ansible.PlaybookDir)
 	}
 
-	realJenkins, err := jenkins.NewReal(cfg.Adapters.Jenkins)
-	if err != nil {
-		return ports.Bundle{}, err
-	}
-	realAnsible, err := ansible.NewReal(cfg.Adapters.Ansible)
-	if err != nil {
-		return ports.Bundle{}, fmt.Errorf("%w", err)
-	}
-	bundle.Jenkins = realJenkins
-	bundle.Automation = realAnsible
-	log.Info("外部系统使用真实适配器", "mode", "real", "jenkins", cfg.Adapters.Jenkins.BaseURL)
 	return bundle, nil
 }
 
-// NewMetricsSource 按 METRICS_BACKEND 选择指标来源。
+// NewMetricsSource 构建指标来源。
 //
-// 返回的第二个值用于启动日志，让人一眼看出「这次的数字到底是从哪来的」——
-// 上一版最大的坑就是模拟数据没有明确标注，被当成了真实指标。
+// 当前只实现 SSH 直连采集：优先使用主机级凭据，缺失时回退到全局 SSH 凭据。
+// 采集失败会原样返回错误，前端显示「未采集到数据」，不会生成模拟值。
 func NewMetricsSource(cfg config.Config, log *slog.Logger) ports.Metrics {
-	backend := cfg.Adapters.Metrics.Backend
 	sshDefaults := connectivity.Credentials{
-		User:    cfg.Adapters.Metrics.SSH.User,
-		Port:    cfg.Adapters.Metrics.SSH.Port,
-		KeyPath: cfg.Adapters.Metrics.SSH.KeyPath,
-		Timeout: cfg.Adapters.Metrics.SSH.Timeout,
+		User:     cfg.Adapters.Metrics.SSH.User,
+		Port:     cfg.Adapters.Metrics.SSH.Port,
+		KeyPath:  cfg.Adapters.Metrics.SSH.KeyPath,
+		Password: cfg.Adapters.Metrics.SSH.Password,
+		Timeout:  cfg.Adapters.Metrics.SSH.Timeout,
 	}
-
-	switch backend {
-	case "mock":
-		return metrics.NewMockCollector()
-
-	case "ssh":
-		// 全局密码在这里注入；主机级凭据会在采集时覆盖它。
-		sshDefaults.Password = cfg.Adapters.Metrics.SSH.Password
-		return metrics.NewSSHCollector(sshDefaults, log)
-
-	case "prometheus", "auto":
-		// Prometheus 采集器属于后续批次。在此之前按「有全局 SSH 凭据就走 SSH，
-		// 否则走模拟」降级，并且明确打日志，绝不静默伪装成真实数据。
-		if cfg.Adapters.Prometheus.BaseURL != "" {
-			log.Warn("Prometheus 采集器尚未在本版实现，指标将回退到 SSH / 模拟数据",
-				"prometheusUrl", cfg.Adapters.Prometheus.BaseURL)
-		}
-		sshDefaults.Password = cfg.Adapters.Metrics.SSH.Password
-		if sshDefaults.Password != "" || sshDefaults.KeyPath != "" {
-			return metrics.NewSSHCollector(sshDefaults, log)
-		}
-		log.Warn("未配置全局 SSH 凭据，指标回退为模拟数据（前端会标注为模拟）")
-		return metrics.NewMockCollector()
+	if sshDefaults.Password == "" && sshDefaults.KeyPath == "" {
+		log.Info("指标采集使用 SSH 直连：未配置全局凭据，将使用主机级凭据")
 	}
-
-	log.Warn("未知的 METRICS_BACKEND，回退模拟数据", "value", backend)
-	return metrics.NewMockCollector()
+	return metrics.NewSSHCollector(sshDefaults, log)
 }

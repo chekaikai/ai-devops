@@ -21,7 +21,6 @@ type ImageItem struct {
 	Project       string `json:"project"`
 	ArtifactCount int    `json:"artifactCount"`
 	UpdatedAt     string `json:"updatedAt"`
-	Demo          bool   `json:"demo"`
 }
 
 // TagItem 是镜像的一个 tag。Digest / PushedAt 只有 Harbor 项目 API 能给，
@@ -31,7 +30,6 @@ type TagItem struct {
 	Digest   string `json:"digest"`
 	Size     int64  `json:"size"`
 	PushedAt string `json:"pushedAt"`
-	Demo     bool   `json:"demo"`
 }
 
 // challenge 是 /v2/ 返回 401 时的 WWW-Authenticate 内容。
@@ -254,21 +252,32 @@ func (c *Client) invalidate(scope string) {
 
 // Ping 校验连通性与凭据。返回 Registry V2 版本号（多数实现不返回，用 fixed 文案）。
 func (c *Client) Ping(ctx context.Context) (string, error) {
-	if c.row.Demo {
-		return "demo（演示数据，不连接外部系统）", nil
-	}
-	if err := c.do(ctx, "/v2/", "", nil); err != nil {
+	resp, err := c.http.Get(ctx, "/v2/")
+	if err != nil {
 		return "", err
 	}
-	return "Docker Registry V2", nil
+	switch resp.Status {
+	case http.StatusOK:
+		return "Docker Registry V2", nil
+	case http.StatusUnauthorized:
+		// 401 只说明「仓库可达、但需要认证」：没配凭据时 Harbor 不会为匿名请求签发 token，
+		// 可公共项目照样能匿名拉取，所以不该把这种仓库显示成连接失败。
+		// 配了凭据就必须真的换到 token，否则等于掩盖了错账号/错口令。
+		if c.user == "" && c.pass == "" {
+			return "Docker Registry V2（匿名）", nil
+		}
+		if _, err := c.authHeaders(ctx, ""); err != nil {
+			return "", err
+		}
+		return "Docker Registry V2", nil
+	default:
+		return "", fmt.Errorf("探测 /v2/ 失败（HTTP %d）：%s", resp.Status, resp.Snippet())
+	}
 }
 
 // Images 列出仓库里的镜像。Harbor 优先用项目 API 拿到项目与制品数，
 // 接口不可用时回落到标准 V2 的 /_catalog，保证自建 Harbor 与纯 Registry 都能用。
 func (c *Client) Images(ctx context.Context) ([]ImageItem, error) {
-	if c.row.Demo {
-		return demoImages(), nil
-	}
 	if c.row.Kind == KindHarbor {
 		items, err := c.harborImages(ctx)
 		if err == nil {
@@ -301,8 +310,8 @@ func (c *Client) v2Images(ctx context.Context) ([]ImageItem, error) {
 
 func (c *Client) harborImages(ctx context.Context) ([]ImageItem, error) {
 	projects := []string{}
-	if strings.TrimSpace(c.row.Project) != "" {
-		projects = append(projects, strings.TrimSpace(c.row.Project))
+	if configured := c.row.Projects(); len(configured) > 0 {
+		projects = append(projects, configured...)
 	} else {
 		var list []struct {
 			Name string `json:"name"`
@@ -348,9 +357,6 @@ func (c *Client) harborImages(ctx context.Context) ([]ImageItem, error) {
 
 // Tags 列出某个镜像的 tag，新版本排在前面（对 v1.9.0 / v1.10.0 做数字感知比较）。
 func (c *Client) Tags(ctx context.Context, repo string) ([]TagItem, error) {
-	if c.row.Demo {
-		return demoTags(repo), nil
-	}
 	if err := validateRepo(repo); err != nil {
 		return nil, err
 	}
@@ -470,38 +476,38 @@ func (r Row) Host() string {
 	return strings.TrimRight(strings.SplitN(host, "/", 2)[0], "/")
 }
 
+// PullHost 返回生成镜像地址时用的域名。
+// 平台连仓库走 url（可能是内网地址），而集群拉取、CI 推送可能要走另一个可达地址，
+// 比如本机 Docker 只信任 127.0.0.1:80 —— 这种情况下两者的镜像引用不能混用。
+func (r Row) PullHost() string {
+	host := strings.TrimSpace(r.ImageHost)
+	host = strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+	if host = strings.Trim(host, "/"); host != "" {
+		return host
+	}
+	return r.Host()
+}
+
+// Projects 把「默认项目」拆成列表：允许 demo,test 这种写法，
+// 一台 Harbor 上的多个项目共用一条仓库配置。第一个仍然作为默认前缀。
+func (r Row) Projects() []string {
+	out := []string{}
+	for _, part := range strings.FieldsFunc(r.Project, func(r rune) bool {
+		return r == ',' || r == ';' || r == '，' || r == '；' || r == ' ' || r == '\t' || r == '\n'
+	}) {
+		if name := strings.Trim(strings.TrimSpace(part), "/"); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // ImageRepo 拼出「仓库域名/项目/服务名」，发布表单用它生成完整镜像地址。
 func (r Row) ImageRepo(serviceKey string) string {
-	parts := []string{r.Host()}
-	if p := strings.Trim(strings.TrimSpace(r.Project), "/"); p != "" {
-		parts = append(parts, p)
+	parts := []string{r.PullHost()}
+	if projects := r.Projects(); len(projects) > 0 {
+		parts = append(parts, projects[0])
 	}
 	parts = append(parts, strings.TrimSpace(serviceKey))
 	return strings.Join(parts, "/")
-}
-
-// demo 数据必须与「真实仓库」在界面上明确区分：每个条目都带 Demo 标记。
-func demoImages() []ImageItem {
-	names := []string{"order-api", "user-center", "payment-gateway", "notify-worker", "web-portal", "auth-service"}
-	out := make([]ImageItem, 0, len(names))
-	for i, name := range names {
-		out = append(out, ImageItem{
-			Name: "library/" + name, Project: "library",
-			ArtifactCount: 5 - i%3, UpdatedAt: "2026-11-07T09:00:00.000Z", Demo: true,
-		})
-	}
-	return out
-}
-
-func demoTags(repo string) []TagItem {
-	tags := []string{"v1.4.2", "v1.4.1", "v1.4.0", "v1.3.9", "v1.2.0", "latest"}
-	out := make([]TagItem, 0, len(tags))
-	for i, tag := range tags {
-		out = append(out, TagItem{
-			Name: tag, Digest: fmt.Sprintf("sha256:demo%02d", i+1),
-			PushedAt: "2026-11-07T09:00:00.000Z", Demo: true,
-		})
-	}
-	_ = repo
-	return out
 }

@@ -75,7 +75,6 @@ type Summary struct {
 type Overview struct {
 	Items         []View  `json:"items"`
 	Summary       Summary `json:"summary"`
-	MetricsMode   string  `json:"metricsMode"`
 	MetricsSource string  `json:"metricsSource"`
 	Cached        bool    `json:"cached"`
 }
@@ -198,7 +197,6 @@ func (s *Service) Overview(ctx context.Context, f Filter) (Overview, error) {
 	return Overview{
 		Items:         items,
 		Summary:       summarize(items),
-		MetricsMode:   s.metrics.Mode(),
 		MetricsSource: s.metrics.Source(),
 		Cached:        cached,
 	}, nil
@@ -227,7 +225,6 @@ func (s *Service) OverviewCached(ctx context.Context, f Filter) (Overview, error
 	return Overview{
 		Items:         items,
 		Summary:       summarize(items),
-		MetricsMode:   s.metrics.Mode(),
 		MetricsSource: s.metrics.Source(),
 		Cached:        true,
 	}, nil

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/pcxx/ops-platform/internal/apperr"
 	"github.com/pcxx/ops-platform/internal/config"
 	"github.com/pcxx/ops-platform/internal/identity"
@@ -140,6 +142,23 @@ func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
 func (s *Service) Rules() Thresholds { return s.engine.Rules() }
 
 func (s *Service) LastRun() *RunResult { return s.lastRun }
+
+// ListRuns 返回巡检历史（不含发现项明细），用于页面展示与选择下载。
+func (s *Service) ListRuns(ctx context.Context, limit, offset int) ([]RunRecord, int, error) {
+	return s.repo.ListRuns(ctx, limit, offset)
+}
+
+// GetRun 返回单轮巡检的完整快照（含发现项），用于下载该轮报告。
+func (s *Service) GetRun(ctx context.Context, id string) (*RunRecord, error) {
+	rec, err := s.repo.GetRun(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, apperr.NotFound("巡检记录")
+	}
+	return rec, nil
+}
 
 func (s *Service) SetStatus(ctx context.Context, id, status string, actor identity.User) (Finding, error) {
 	switch status {
@@ -297,6 +316,15 @@ func (s *Service) Run(ctx context.Context, useLLM bool, categories []string) (Ru
 		cancel()
 	}
 	s.lastRun = &result
+	// 落库留档：历史报告从这里取。落库失败只记日志，不影响本轮巡检结果。
+	if err := s.repo.SaveRun(ctx, RunRecord{
+		ID: uuid.NewString(), RunAt: result.LastRunAt, Engine: result.Engine,
+		Categories: result.Categories, Scanned: result.Scanned, NewCount: result.NewCount,
+		Resolved: result.Resolved, DurationMS: result.DurationMS, Warnings: result.Warnings,
+		LLMEnabled: result.LLMEnabled, LLMModel: result.LLMModel, Findings: findings,
+	}); err != nil {
+		s.log.Warn("AIOps 巡检记录落库失败", "reason", err)
+	}
 	// 巡检结束推送汇总报告：有新增或恢复时才发，避免每轮空巡检都打扰。
 	if s.notifier != nil && (newCount > 0 || resolved > 0) {
 		if rn, ok := s.notifier.(ReportNotifier); ok {

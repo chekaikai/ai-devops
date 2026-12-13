@@ -50,14 +50,10 @@ const sourceLabel = computed(() => {
       return t('dashboard.sourceSsh')
     case 'prometheus':
       return t('dashboard.sourcePrometheus')
-    case 'mock':
-      return t('dashboard.sourceMock')
     default:
       return t('dashboard.sourceUnknown')
   }
 })
-
-const sourceType = computed(() => (data.value?.metricsSource === 'mock' ? 'warning' : 'success'))
 
 function openRelease(release: Release) {
   router.push({ name: 'release-detail', params: { id: release.id } })
@@ -351,16 +347,6 @@ const userName = computed(() => auth.user?.name || auth.user?.email || '')
               :color="(data?.hosts.diskPct ?? 0) > 85 ? '#dc2626' : '#d97706'"
             />
           </div>
-
-          <el-alert
-            v-if="data?.metricsSource === 'mock'"
-            type="warning"
-            :closable="false"
-            show-icon
-            :title="t('dashboard.mockTitle')"
-            :description="t('dashboard.mockDesc')"
-            class="mock-alert"
-          />
         </div>
       </div>
     </div>
@@ -492,10 +478,6 @@ const userName = computed(() => auth.user?.name || auth.user?.email || '')
   margin-bottom: 7px;
   font-size: 13px;
   color: var(--ink-2);
-}
-
-.mock-alert {
-  margin-top: 4px;
 }
 
 /* ── 首屏两栏：欢迎横幅（左） + 快捷入口（右） ── */

@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { request } from '@/lib/api'
-import type { AiopsModel, AiopsRun, Finding } from '@/lib/types'
+import type { AiopsModel, AiopsRun, AiopsRunRecord, Finding } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/lib/format'
 import { toastError } from '@/lib/toast'
@@ -84,6 +84,17 @@ const { data: lastRun } = useQuery({
   queryFn: () => request<{ run: AiopsRun | null }>('/api/aiops/last-run'),
 })
 
+// 巡检历史：每轮巡检由后端留档，可逐轮下载报告。
+const runPage = ref(1)
+const RUN_PAGE_SIZE = 10
+const { data: runsData, isLoading: runsLoading } = useQuery({
+  queryKey: ['aiops-runs', runPage],
+  queryFn: () => request<{ items: AiopsRunRecord[]; total: number }>(
+    `/api/aiops/runs?limit=${RUN_PAGE_SIZE}&offset=${(runPage.value - 1) * RUN_PAGE_SIZE}`,
+  ),
+})
+const downloadingRun = ref('')
+
 const { data: findings, isLoading, refetch } = useQuery({
   queryKey: ['aiops-findings', statusFilter, severityFilter],
   queryFn: () => {
@@ -108,6 +119,8 @@ const runMutation = useMutation({
     qc.invalidateQueries({ queryKey: ['aiops-findings'] })
     qc.invalidateQueries({ queryKey: ['aiops-stats'] })
     qc.invalidateQueries({ queryKey: ['aiops-last-run'] })
+    qc.invalidateQueries({ queryKey: ['aiops-runs'] })
+    runPage.value = 1
     const latest = await refetch()
     reportHtml.value = buildReport(latest.data?.items ?? res.run.findings ?? [], res.run)
     ElMessage.success(t('aiops.reportReady'))
@@ -168,7 +181,9 @@ function severityText(s: string) {
 }
 
 /** 生成一份自包含、可直接下载/打印的 HTML 巡检报告。 */
-function buildReport(items: Finding[], run?: AiopsRun) {
+type ReportSummary = Pick<AiopsRun, 'engine' | 'scanned' | 'newCount' | 'resolved' | 'durationMs' | 'llmModel'>
+
+function buildReport(items: Finding[], run?: ReportSummary) {
   const now = new Date()
   const generated = formatDateTime(now)
   const counts = {
@@ -243,17 +258,12 @@ function buildReport(items: Finding[], run?: AiopsRun) {
 </html>`
 }
 
-function downloadReport() {
-  const items = findings.value?.items ?? []
-  if (!items.length) {
-    ElMessage.warning(t('aiops.reportEmpty'))
-    return
-  }
-  const html = reportHtml.value || buildReport(items, lastRun.value?.run ?? undefined)
+function saveReport(html: string, at?: string) {
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
-  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')
+  const parsed = at ? new Date(at) : new Date()
+  const stamp = (Number.isNaN(parsed.getTime()) ? new Date() : parsed).toISOString().slice(0, 16).replace(/[-:T]/g, '')
   a.href = url
   a.download = `巡检报告-${stamp}.html`
   document.body.appendChild(a)
@@ -261,6 +271,38 @@ function downloadReport() {
   document.body.removeChild(a)
   setTimeout(() => URL.revokeObjectURL(url), 1000)
   ElMessage.success(t('aiops.reportDownloaded'))
+}
+
+function downloadReport() {
+  const items = findings.value?.items ?? []
+  if (!items.length) {
+    ElMessage.warning(t('aiops.reportEmpty'))
+    return
+  }
+  const html = reportHtml.value || buildReport(items, lastRun.value?.run ?? undefined)
+  saveReport(html)
+}
+
+/** 下载某一轮历史巡检的报告：明细取该轮留档快照，而不是当前发现项。 */
+async function downloadRunReport(runId: string) {
+  if (downloadingRun.value) return
+  downloadingRun.value = runId
+  try {
+    const res = await request<{ run: AiopsRunRecord }>(`/api/aiops/runs/${runId}`)
+    const rec = res.run
+    saveReport(buildReport(rec.findings ?? [], {
+      engine: rec.engine,
+      scanned: rec.scanned,
+      newCount: rec.newCount,
+      resolved: rec.resolved,
+      durationMs: rec.durationMs,
+      llmModel: rec.llmModel,
+    }), rec.runAt)
+  } catch (e) {
+    toastError(e, t('aiops.reportFailed'))
+  } finally {
+    downloadingRun.value = ''
+  }
 }
 
 function fmt(v: string) {
@@ -337,44 +379,87 @@ function fmt(v: string) {
     </div>
 
     <div class="grid-2">
-      <div class="panel" v-loading="isLoading">
-        <div class="panel-title">
-          <span>{{ t('aiops.findings', { n: findings?.total ?? 0 }) }}</span>
-          <div class="filters">
-            <el-select v-model="statusFilter" clearable :placeholder="t('aiops.allStatus')" size="small" style="width: 120px">
-              <el-option :label="t('aiops.statusUnresolved')" value="unresolved" /><el-option :label="t('aiops.statusOpen')" value="open" /><el-option :label="t('aiops.statusAcknowledged')" value="acknowledged" /><el-option :label="t('aiops.statusResolved')" value="resolved" />
-            </el-select>
-            <el-select v-model="severityFilter" clearable :placeholder="t('aiops.allSeverity')" size="small" style="width: 110px">
-              <el-option :label="t('aiops.severityCritical')" value="critical" /><el-option :label="t('aiops.severityWarning')" value="warning" /><el-option :label="t('aiops.severityInfo')" value="info" />
-            </el-select>
-          </div>
-        </div>
-
-        <div v-for="f in findings?.items ?? []" :key="f.id" class="finding" :class="f.severity" @click="expanded = expanded === f.id ? '' : f.id">
-          <div class="finding-head">
-            <el-tag size="small" :type="f.severity === 'critical' ? 'danger' : f.severity === 'warning' ? 'warning' : 'info'" effect="dark">
-              {{ severityLabel[f.severity] ?? f.severity }}
-            </el-tag>
-            <span class="finding-title">{{ f.title }}</span>
-            <el-tag size="small" effect="plain">{{ categoryLabel[f.category] ?? f.category }}</el-tag>
-            <el-tag v-if="f.status !== 'open'" size="small" type="success" effect="plain">{{ f.status === 'acknowledged' ? t('aiops.acknowledged') : t('aiops.resolved') }}</el-tag>
-            <span class="finding-time tiny">{{ fmt(f.detectedAt) }}</span>
-          </div>
-          <div class="finding-meta tiny muted">{{ f.target }} · {{ f.evidence }}</div>
-
-          <div v-if="expanded === f.id" class="finding-detail" @click.stop>
-            <div class="detail-block"><label>{{ t('aiops.evidence') }}</label><p>{{ f.evidence }}</p></div>
-            <div class="detail-block"><label>{{ t('aiops.analysis') }}</label><p>{{ f.analysis || '—' }}</p></div>
-            <div class="detail-block"><label>{{ t('aiops.suggestion') }}</label><p>{{ f.suggestion || '—' }}</p></div>
-            <div class="detail-ops">
-              <span class="tiny muted">{{ t('aiops.valueThreshold', { value: f.value.toFixed(1), threshold: f.threshold.toFixed(1) }) }}</span>
-              <el-button v-if="auth.canWrite && llmEnabled" size="small" text type="primary" :loading="analyzeMutation.isPending.value" @click="analyzeMutation.mutate(f.id)">{{ t('aiops.reanalyze') }}</el-button>
-              <el-button v-if="auth.canWrite && f.status === 'open'" size="small" text @click="statusMutation.mutate({ id: f.id, status: 'acknowledged' })">{{ t('aiops.acknowledge') }}</el-button>
-              <el-button v-if="auth.canWrite && f.status !== 'resolved'" size="small" text type="success" @click="statusMutation.mutate({ id: f.id, status: 'resolved' })">{{ t('aiops.markResolved') }}</el-button>
+      <div class="col-stack">
+        <div class="panel" v-loading="isLoading">
+          <div class="panel-title">
+            <span>{{ t('aiops.findings', { n: findings?.total ?? 0 }) }}</span>
+            <div class="filters">
+              <el-select v-model="statusFilter" clearable :placeholder="t('aiops.allStatus')" size="small" style="width: 120px">
+                <el-option :label="t('aiops.statusUnresolved')" value="unresolved" /><el-option :label="t('aiops.statusOpen')" value="open" /><el-option :label="t('aiops.statusAcknowledged')" value="acknowledged" /><el-option :label="t('aiops.statusResolved')" value="resolved" />
+              </el-select>
+              <el-select v-model="severityFilter" clearable :placeholder="t('aiops.allSeverity')" size="small" style="width: 110px">
+                <el-option :label="t('aiops.severityCritical')" value="critical" /><el-option :label="t('aiops.severityWarning')" value="warning" /><el-option :label="t('aiops.severityInfo')" value="info" />
+              </el-select>
             </div>
           </div>
+
+          <div v-for="f in findings?.items ?? []" :key="f.id" class="finding" :class="f.severity" @click="expanded = expanded === f.id ? '' : f.id">
+            <div class="finding-head">
+              <el-tag size="small" :type="f.severity === 'critical' ? 'danger' : f.severity === 'warning' ? 'warning' : 'info'" effect="dark">
+                {{ severityLabel[f.severity] ?? f.severity }}
+              </el-tag>
+              <span class="finding-title">{{ f.title }}</span>
+              <el-tag size="small" effect="plain">{{ categoryLabel[f.category] ?? f.category }}</el-tag>
+              <el-tag v-if="f.status !== 'open'" size="small" type="success" effect="plain">{{ f.status === 'acknowledged' ? t('aiops.acknowledged') : t('aiops.resolved') }}</el-tag>
+              <span class="finding-time tiny">{{ fmt(f.detectedAt) }}</span>
+            </div>
+            <div class="finding-meta tiny muted">{{ f.target }} · {{ f.evidence }}</div>
+
+            <div v-if="expanded === f.id" class="finding-detail" @click.stop>
+              <div class="detail-block"><label>{{ t('aiops.evidence') }}</label><p>{{ f.evidence }}</p></div>
+              <div class="detail-block"><label>{{ t('aiops.analysis') }}</label><p>{{ f.analysis || '—' }}</p></div>
+              <div class="detail-block"><label>{{ t('aiops.suggestion') }}</label><p>{{ f.suggestion || '—' }}</p></div>
+              <div class="detail-ops">
+                <span class="tiny muted">{{ t('aiops.valueThreshold', { value: f.value.toFixed(1), threshold: f.threshold.toFixed(1) }) }}</span>
+                <el-button v-if="auth.canWrite && llmEnabled" size="small" text type="primary" :loading="analyzeMutation.isPending.value" @click="analyzeMutation.mutate(f.id)">{{ t('aiops.reanalyze') }}</el-button>
+                <el-button v-if="auth.canWrite && f.status === 'open'" size="small" text @click="statusMutation.mutate({ id: f.id, status: 'acknowledged' })">{{ t('aiops.acknowledge') }}</el-button>
+                <el-button v-if="auth.canWrite && f.status !== 'resolved'" size="small" text type="success" @click="statusMutation.mutate({ id: f.id, status: 'resolved' })">{{ t('aiops.markResolved') }}</el-button>
+              </div>
+            </div>
+          </div>
+          <div v-if="!findings?.items.length && !isLoading" class="empty">{{ t('aiops.emptyFindings') }}</div>
         </div>
-        <div v-if="!findings?.items.length && !isLoading" class="empty">{{ t('aiops.emptyFindings') }}</div>
+
+        <div class="panel runs-panel" v-loading="runsLoading">
+          <div class="panel-title">
+            <span>{{ t('aiops.runHistory') }}</span>
+            <span class="tiny muted">{{ t('aiops.runHistoryHint') }}</span>
+          </div>
+          <el-table :data="runsData?.items ?? []" size="small">
+            <el-table-column :label="t('aiops.colRunTime')" width="108">
+              <template #default="{ row }">{{ fmt(row.runAt) }}</template>
+            </el-table-column>
+            <el-table-column :label="t('aiops.colEngine')" min-width="96">
+              <template #default="{ row }">
+                <div>{{ row.engine }}</div>
+                <div v-if="row.llmModel" class="tiny muted">{{ row.llmModel }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column :label="t('aiops.colNewResolved')" width="92" align="center">
+              <template #default="{ row }">{{ row.newCount }} / {{ row.resolved }}</template>
+            </el-table-column>
+            <el-table-column :label="t('aiops.colDuration')" width="80" align="right">
+              <template #default="{ row }">{{ row.durationMs }} ms</template>
+            </el-table-column>
+            <el-table-column :label="t('aiops.colActions')" width="72" fixed="right">
+              <template #default="{ row }">
+                <el-button size="small" text type="primary" :loading="downloadingRun === row.id" @click="downloadRunReport(row.id)">
+                  {{ t('aiops.downloadRunReport') }}
+                </el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-pagination
+            v-if="(runsData?.total ?? 0) > RUN_PAGE_SIZE"
+            v-model:current-page="runPage"
+            class="runs-pager"
+            layout="prev, pager, next"
+            :page-size="RUN_PAGE_SIZE"
+            :total="runsData?.total ?? 0"
+            small
+          />
+          <div v-if="!(runsData?.items ?? []).length && !runsLoading" class="empty">{{ t('aiops.runHistoryEmpty') }}</div>
+        </div>
       </div>
 
       <div class="panel rules-panel">
@@ -429,6 +514,7 @@ function fmt(v: string) {
 .warn-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: rgba(245, 158, 11, 0.14); color: #b9821c; border-radius: 8px; padding: 8px 12px; font-size: 12px; margin-bottom: 14px; }
 .grid-2 { display: grid; grid-template-columns: 1.6fr 1fr; gap: 14px; align-items: start; }
 @media (max-width: 1100px) { .grid-2 { grid-template-columns: 1fr; } }
+.col-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .filters { margin-left: auto; display: flex; gap: 8px; }
 .finding { border: 1px solid var(--line); border-left: 3px solid #9aa9bd; border-radius: 8px; padding: 10px 12px; margin-bottom: 9px; cursor: pointer; }
 .finding:hover { background: #fafbfe; }
@@ -473,6 +559,8 @@ function fmt(v: string) {
 .cat-strip :deep(.el-checkbox) { margin-right: 8px; }
 .cat-strip :deep(.el-checkbox__label) { font-size: 12px; }
 .inventory-panel { margin-top: 14px; }
+.runs-panel .panel-title { flex-direction: column; align-items: flex-start; gap: 2px; line-height: 1.4; }
+.runs-pager { display: flex; justify-content: flex-end; margin-top: 8px; }
 .inventory-panel .panel-head { display: flex; align-items: baseline; gap: 12px; padding: 12px 16px 4px; }
 .inventory-panel .panel-head h2 { margin: 0; font-size: 14px; }
 .svc-tag { margin: 2px 4px 2px 0; }

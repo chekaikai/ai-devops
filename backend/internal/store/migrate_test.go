@@ -91,9 +91,9 @@ func TestInitSQLBuildsCompleteSchema(t *testing.T) {
 			creates++
 		}
 	}
-	// 全部业务表 + schema_migrations 版本表 = 24 张。数量变化时同步更新这里，
+	// 全部业务表 + schema_migrations 版本表 = 25 张。数量变化时同步更新这里，
 	// 防止「新增表忘了写进 init.sql」或「迁移内容被误删」。
-	if creates != 24 {
-		t.Errorf("init.sql contains %d CREATE TABLE statements, want 24", creates)
+	if creates != 25 {
+		t.Errorf("init.sql contains %d CREATE TABLE statements, want 25", creates)
 	}
 }

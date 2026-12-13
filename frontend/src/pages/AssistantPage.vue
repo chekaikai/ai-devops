@@ -5,10 +5,22 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '@/lib/api'
-import type { AiopsModel, AssistantChatResponse, AssistantModel, AssistantStatus, AssistantToolTrace } from '@/lib/types'
+import { useAuthStore } from '@/stores/auth'
+import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
+import type {
+  AiopsModel,
+  AssistantActionProposal,
+  AssistantActionResult,
+  AssistantActionResponse,
+  AssistantChatResponse,
+  AssistantModel,
+  AssistantStatus,
+  AssistantToolTrace,
+} from '@/lib/types'
 
 const { t, te } = useI18n()
 const router = useRouter()
+const auth = useAuthStore()
 
 const STORAGE_KEY = 'assistant.history.v1'
 
@@ -16,8 +28,23 @@ interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   tools?: AssistantToolTrace[]
+  actions?: AssistantActionProposal[]
   error?: boolean
   model?: string
+}
+
+/** 单个提案的执行状态：执行中 / 成功结果 / 失败原因 / 用户主动收起。 */
+interface ActionState {
+  running?: boolean
+  result?: AssistantActionResult
+  error?: string
+  dismissed?: boolean
+}
+
+const actionStates = ref<Record<string, ActionState>>({})
+
+function actionState(token: string): ActionState {
+  return actionStates.value[token] ?? {}
 }
 
 const statusQuery = useQuery({
@@ -139,6 +166,7 @@ async function send() {
       role: 'assistant',
       content: res.reply.answer,
       tools: res.reply.tools,
+      actions: res.reply.actions?.length ? res.reply.actions : undefined,
       model: res.reply.model,
     })
   } catch (e) {
@@ -197,6 +225,80 @@ async function copyAnswer(content: string) {
 function goConfig() {
   router.push('/aiops/agents')
 }
+
+// ── 变更提案 ────────────────────────────────────────────────
+
+// 只有「开关打开 + 当前账号有写权限」时才能确认执行，其余情况只展示卡片。
+const canExecute = computed(() => !!status.value?.writeEnabled && !!status.value?.canWrite)
+
+function actionTitle(action: AssistantActionProposal): string {
+  const key = `assistant.actions.type.${action.type}`
+  return te(key) ? t(key) : action.title
+}
+
+async function confirmAction(action: AssistantActionProposal) {
+  const current = actionState(action.token)
+  if (current.running) return
+  if (!canExecute.value) {
+    ElMessage.warning(t('assistant.actions.needPermission'))
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      action.type === 'rollback'
+        ? t('assistant.actions.rollbackConfirm')
+        : t('assistant.actions.confirmTip', { title: actionTitle(action) }),
+      actionTitle(action),
+      { type: action.type === 'rollback' ? 'warning' : 'info' },
+    )
+  } catch {
+    return
+  }
+
+  actionStates.value = { ...actionStates.value, [action.token]: { running: true } }
+  try {
+    const res = await request<AssistantActionResponse>('/api/assistant/actions', {
+      method: 'POST',
+      body: { token: action.token },
+    })
+    actionStates.value = { ...actionStates.value, [action.token]: { result: res.result } }
+    ElMessage.success(res.result.message)
+  } catch (e) {
+    actionStates.value = {
+      ...actionStates.value,
+      [action.token]: { error: e instanceof Error ? e.message : t('assistant.error') },
+    }
+  }
+}
+
+function dismissAction(token: string) {
+  actionStates.value = { ...actionStates.value, [token]: { ...actionState(token), dismissed: true } }
+}
+
+function openRelease(id: string) {
+  router.push(`/releases/${id}`)
+}
+
+// 页头直接开关「允许助手发起变更」：不用再跳去设置页，
+// 开关值就是 settings 里的 assistant_write_enabled。
+const savingWrite = ref(false)
+
+async function onWriteChange(value: string | number | boolean) {
+  const enabled = Boolean(value)
+  savingWrite.value = true
+  try {
+    await request('/api/settings', {
+      method: 'PATCH',
+      body: { values: { assistant_write_enabled: enabled ? 'true' : 'false' } },
+    })
+    await statusQuery.refetch()
+    ElMessage.success(enabled ? t('assistant.writeOn') : t('assistant.writeOff'))
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('assistant.error'))
+  } finally {
+    savingWrite.value = false
+  }
+}
 </script>
 
 <template>
@@ -211,6 +313,17 @@ function goConfig() {
           </div>
         </div>
         <div class="head-actions">
+          <el-tooltip v-if="auth.isAdmin" :content="t('assistant.writeHint')" placement="bottom">
+            <span class="write-switch">
+              <span class="write-label">{{ t('assistant.writeToggle') }}</span>
+              <el-switch
+                :model-value="!!status?.writeEnabled"
+                size="small"
+                :loading="savingWrite"
+                @change="onWriteChange"
+              />
+            </span>
+          </el-tooltip>
           <el-select
             v-if="models.length"
             v-model="selectedModelId"
@@ -286,6 +399,85 @@ function goConfig() {
                 <div v-for="tool in message.tools" :key="tool.name + tool.summary" class="tool-item" :title="tool.summary">
                   <span class="tool-name">{{ toolLabel(tool.name) }}</span>
                   <span class="tool-summary mono">{{ tool.name }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="message.actions?.length" class="actions">
+              <div
+                v-for="action in message.actions"
+                :key="action.token"
+                class="action-card"
+                :class="{ danger: action.type === 'rollback' }"
+              >
+                <div class="action-head">
+                  <span class="action-icon">
+                    <el-icon><WarningFilled v-if="action.type === 'rollback'" /><Promotion v-else /></el-icon>
+                  </span>
+                  <div class="action-title-block">
+                    <span class="action-title">{{ actionTitle(action) }}</span>
+                    <span class="action-sub">{{ t('assistant.actions.subtitle') }}</span>
+                  </div>
+                  <el-tag
+                    v-if="!actionState(action.token).result"
+                    size="small"
+                    effect="plain"
+                    :type="action.type === 'rollback' ? 'danger' : 'warning'"
+                  >
+                    {{ t('assistant.actions.pending') }}
+                  </el-tag>
+                </div>
+
+                <div class="action-params">
+                  <div v-if="action.service" class="param">
+                    <span class="param-label">{{ t('assistant.actions.service') }}</span>
+                    <span class="param-value">{{ action.service }}</span>
+                  </div>
+                  <div v-if="action.env" class="param">
+                    <span class="param-label">{{ t('assistant.actions.env') }}</span>
+                    <span class="param-value mono">{{ action.env }}</span>
+                  </div>
+                  <div v-if="action.version" class="param">
+                    <span class="param-label">{{ t('assistant.actions.version') }}</span>
+                    <span class="param-value mono">{{ action.version }}</span>
+                  </div>
+                  <div v-if="action.releaseId" class="param">
+                    <span class="param-label">{{ t('assistant.actions.release') }}</span>
+                    <span class="param-value mono action-id" :title="action.releaseId">{{ action.releaseId }}</span>
+                  </div>
+                </div>
+
+                <p v-if="action.note" class="action-note">
+                  <el-icon><InfoFilled /></el-icon>
+                  <span>{{ action.note }}</span>
+                </p>
+
+                <div v-if="actionState(action.token).result" class="action-result">
+                  <ReleaseStatusTag :status="actionState(action.token).result!.status" />
+                  <span class="result-text">{{ actionState(action.token).result!.message }}</span>
+                  <el-button link size="small" type="primary" @click="openRelease(actionState(action.token).result!.releaseId)">
+                    {{ t('assistant.actions.viewRelease') }}
+                  </el-button>
+                </div>
+                <div v-else-if="actionState(action.token).error" class="action-result error">
+                  <el-icon><WarningFilled /></el-icon>
+                  <span class="result-text">{{ actionState(action.token).error }}</span>
+                </div>
+                <div v-else-if="!actionState(action.token).dismissed" class="action-foot">
+                  <template v-if="canExecute">
+                    <el-button size="small" :disabled="actionState(action.token).running" @click="dismissAction(action.token)">
+                      {{ t('assistant.actions.cancel') }}
+                    </el-button>
+                    <el-button
+                      size="small"
+                      :type="action.type === 'rollback' ? 'danger' : 'primary'"
+                      :loading="actionState(action.token).running"
+                      @click="confirmAction(action)"
+                    >
+                      {{ t('assistant.actions.confirm') }}
+                    </el-button>
+                  </template>
+                  <span v-else class="tiny muted">{{ t('assistant.actions.needPermission') }}</span>
                 </div>
               </div>
             </div>
@@ -412,6 +604,24 @@ function goConfig() {
 
 .model-select {
   width: 240px;
+}
+
+.write-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.write-label {
+  white-space: nowrap;
 }
 
 .model-option {
@@ -676,6 +886,141 @@ function goConfig() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── 变更提案卡片 ─────────────────────────────────────────── */
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 640px;
+}
+
+.action-card {
+  border: 1px solid rgba(75, 139, 255, 0.35);
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.action-card.danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.06);
+}
+
+.action-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.action-icon {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-size: 15px;
+}
+
+.action-card.danger .action-icon {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--danger);
+}
+
+.action-title-block {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.action-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.action-sub {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.action-params {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+
+.param {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.param-label {
+  flex-shrink: 0;
+  color: var(--ink-3);
+}
+
+.param-value {
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.action-id {
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+.action-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+.action-card.danger .action-note {
+  color: var(--danger);
+}
+
+.action-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.action-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.action-result.error {
+  color: var(--danger);
+}
+
+.result-text {
+  font-size: 12px;
 }
 
 /* ── 输入区 ───────────────────────────────────────────────── */

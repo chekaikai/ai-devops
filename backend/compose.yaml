@@ -63,9 +63,8 @@ services:
       BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       # ── 适配器与指标 ──────────────────────────────────────
-      ADAPTER_MODE: ${ADAPTER_MODE:-mock}
-      METRICS_BACKEND: ${METRICS_BACKEND:-auto}
-      CONFIG_DEPLOY_BACKEND: ${CONFIG_DEPLOY_BACKEND:-mock}
+      METRICS_BACKEND: ${METRICS_BACKEND:-ssh}
+      CONFIG_DEPLOY_BACKEND: ${CONFIG_DEPLOY_BACKEND:-ssh}
       # ── 平台内构建（可选）────────────────────────────────
       PLATFORM_BUILD: ${PLATFORM_BUILD:-off}
       KANIKO_IMAGE: ${KANIKO_IMAGE:-gcr.io/kaniko-project/executor:latest}
@@ -73,6 +72,12 @@ services:
       BUILD_NAMESPACE: ${BUILD_NAMESPACE:-default}
       BUILD_TIMEOUT_MS: ${BUILD_TIMEOUT_MS:-600000}
       BUILD_REGISTRY_MIRRORS: ${BUILD_REGISTRY_MIRRORS:-}
+      # 编译镜像：编译是流水线步骤（等价于 Jenkinsfile 里的 mvn），
+      # 由构建 Job 在 clone 之后、Kaniko 之前执行。留空则该语言不做编译步骤。
+      BUILD_JAVA_IMAGE: ${BUILD_JAVA_IMAGE:-}
+      BUILD_NODE_IMAGE: ${BUILD_NODE_IMAGE:-}
+      BUILD_GO_IMAGE: ${BUILD_GO_IMAGE:-}
+      BUILD_PYTHON_IMAGE: ${BUILD_PYTHON_IMAGE:-}
       # ── 外部系统（留空即不启用）──────────────────────────
       JENKINS_URL: ${JENKINS_URL:-}
       JENKINS_USER: ${JENKINS_USER:-}
