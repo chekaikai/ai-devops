@@ -84,6 +84,10 @@ const form = reactive({
   targetType: 'vm' as DeployTargetType,
   version: '',
   branch: 'master',
+  // 语言：决定本次发布用哪一套「通用 Jenkinsfile」模板
+  // （编译容器 / 编译命令 / 产物位置随语言变）。服务目录里存的 runtime 只是默认值，
+  // 每次发布都可以按这次要发的仓库改。
+  language: 'java',
   // 代码地址：配置后本次发布会自动构建镜像（类比 Jenkins 流水线的源码配置）。
   repoUrl: '',
   dryRun: true,
@@ -115,6 +119,50 @@ const form = reactive({
   // 多级会签链（级名，逗号分隔输入，如 "运营审批,安全审批"）
   approvalChain: '',
 })
+
+/**
+ * 支持的语言：值与后端 toolchains 的 Language 一致。
+ * 选中哪个，本次发布就用哪种语言的通用流水线模板（编译容器 / 命令 / 产物位置）。
+ */
+const LANGUAGES = [
+  { value: 'java', label: 'Java' },
+  { value: 'node', label: 'Node.js' },
+  { value: 'python', label: 'Python' },
+  { value: 'go', label: 'Go' },
+  { value: 'other', label: 'Other' },
+]
+
+/** 把服务目录里存的 runtime 归一化成下拉值（历史数据可能有 spring / vue / golang 等别名）。 */
+function normalizeLanguage(raw: string): string {
+  const s = (raw || '').trim().toLowerCase()
+  if (['', 'java', 'maven', 'spring', 'springboot', 'jdk'].includes(s)) return 'java'
+  if (['node', 'nodejs', 'npm', 'vue', 'react', 'frontend', 'web'].includes(s)) return 'node'
+  if (['python', 'py', 'django', 'flask', 'fastapi'].includes(s)) return 'python'
+  if (['go', 'golang'].includes(s)) return 'go'
+  return 'other'
+}
+
+/** 用户是否亲手改过语言：改过就不再被服务默认值覆盖。 */
+const languageTouched = ref(false)
+
+/**
+ * 各语言的默认监听端口，只用于「首次发布」生成默认 YAML 和 Service。
+ * Java/Go/Python 是各自的服务端口，Node 的产物交给 nginx 走 80。
+ * 用户手改过端口就以用户为准（YAML 一旦编辑过就不再联动）。
+ */
+const DEFAULT_PORT_BY_LANGUAGE: Record<string, number> = {
+  java: 8080,
+  node: 80,
+  python: 8000,
+  go: 8080,
+  other: 8080,
+}
+
+/** 换服务时把语言回落成该服务的默认值（用户本次已手改则保留）。 */
+function applyServiceLanguage(runtime: string | undefined) {
+  if (languageTouched.value) return
+  form.language = normalizeLanguage(runtime ?? '')
+}
 
 const scriptOpen = ref(false)
 const busy = ref(false)
@@ -279,6 +327,9 @@ const manifestTemplate = computed(() => {
   const name = form.deployment.trim() || 'service'
   const namespace = form.namespace.trim() || 'default'
   const kind = form.workloadKind
+  // 端口跟语言走：Java/Go 的后端镜像在 8080 上听，Node 构建出来的 dist 交给
+  // nginx 是 80。默认全写 80 会让 Java 服务一发布就探活失败，很难看出是 YAML 的锅。
+  const port = DEFAULT_PORT_BY_LANGUAGE[form.language] ?? 8080
   // 直接读表单字段，不引用后面才声明的 image / serviceKeyForImage 计算属性：
   // 这个 computed 会被下面的 immediate watch 在 setup 阶段求值。
   const repo = form.imageRepo.trim()
@@ -310,7 +361,7 @@ const manifestTemplate = computed(() => {
     `        - name: ${form.container.trim() || name}`,
     `          image: ${imageRef}`,
     '          ports:',
-    '            - containerPort: 80',
+    `            - containerPort: ${port}`,
   )
   // 首次发布连 Service 一起生成：默认 ClusterIP，选择器与工作负载标签对齐，
   // 发布完成后不用再去 K8s 页面手动补一个 Service。
@@ -329,8 +380,8 @@ const manifestTemplate = computed(() => {
     `    app: ${name}`,
     '  ports:',
     '    - name: http',
-    '      port: 80',
-    '      targetPort: 80',
+    `      port: ${port}`,
+    `      targetPort: ${port}`,
   )
   return lines.join('\n') + '\n'
 })
@@ -439,7 +490,14 @@ const scriptParams = computed(() => ({
   // 自动版本模式下版本号由后端在提单时生成，预览里交给模板的默认占位值。
   version: autoVersion.value ? '' : form.version.trim(),
   branch: form.branch.trim(),
+  // 语言决定用哪套通用 Jenkinsfile：由发布弹窗里的选择直接决定，
+  // 换语言脚本立刻重渲染，不需要先保存到服务配置。
+  language: form.language,
   image: autoVersion.value ? '' : image.value,
+  // 自动版本模式下 image 为空（tag 要等提单时才生成），但镜像仓库是确定的。
+  // 只传仓库地址，由后端拼 :<version>，预览脚本里的 HARBOR_HOST / IMAGE_REPO
+  // 才不会落到占位值。
+  imageRepo: form.imageRepo.trim(),
   namespace: form.namespace,
   deployment: form.deployment,
   container: form.container,
@@ -499,13 +557,6 @@ async function copyScript() {
 }
 
 // ── 联动 ────────────────────────────────────────────────────
-/**
- * 演示仓库不连真实 registry：沿用它做目标仓库，构建时就会以匿名身份推送被拒。
- * 历史上发布过演示仓库的服务，模板里还留着 demo 仓库 id，这里一律当作「未选」。
- */
-function isDemoRegistry(id: string) {
-  return Boolean(registryOptions.value?.items.find((i) => i.id === id)?.demo)
-}
 
 function autoImageRepo(serviceKey: string, registryId: string) {
   if (!serviceKey || !registryId) return
@@ -535,7 +586,7 @@ function applyTemplate(t: Release) {
   // 不被上一次发布的分支悄悄覆盖。
   if (isRedeploy.value) form.branch = t.branch || 'master'
   form.container = t.target.container ?? ''
-  if (t.registryId && !isDemoRegistry(t.registryId)) form.registryId = t.registryId
+  if (t.registryId) form.registryId = t.registryId
   if (t.target.imageRepo) form.imageRepo = t.target.imageRepo
   else if (t.image) form.imageRepo = splitImage(t.image).repo
   form.imageTag = splitImage(t.image).tag
@@ -581,12 +632,14 @@ function reset() {
   appliedTemplateId.value = ''
   envTouched.value = false
   suppressVersionSync.value = false
+  languageTouched.value = false
   scriptOpen.value = false
   form.serviceId = props.serviceId ?? ''
   form.env = props.env ?? ''
   form.targetType = fixedMode.value ?? 'vm'
   form.version = ''
   form.branch = 'master'
+  form.language = 'java'
   form.repoUrl = ''
   form.dryRun = true
   form.skipBuild = isRedeploy.value
@@ -630,6 +683,8 @@ watch(
     if (!form.serviceId && !isRedeploy.value) form.serviceId = list[0]?.id ?? ''
     const svc = list.find((s) => s.id === form.serviceId)
     if (!form.env) form.env = svc?.targets[0]?.env ?? ''
+    // 语言默认取服务目录里的运行时；用户在下拉里改过就不覆盖。
+    applyServiceLanguage(svc?.runtime)
     // 带服务 ID 打开时补上源码配置，分支下拉才有仓库可查。
     if (svc && !form.repoUrl) {
       form.repoUrl = svc.repoUrl ?? ''
@@ -648,6 +703,7 @@ watch(services, (value) => {
   const svc = value.items.find((s) => s.id === form.serviceId)
   if (!svc) return
   if (!form.env) form.env = svc.targets[0]?.env ?? ''
+  applyServiceLanguage(svc.runtime)
   // 列表晚于弹窗到达时补上源码配置；已有值不覆盖，避免冲掉用户手改。
   if (!form.repoUrl) {
     form.repoUrl = svc.repoUrl ?? ''
@@ -692,6 +748,9 @@ function onServiceChange() {
   }
   form.version = ''
   form.imageTag = ''
+  // 换服务 = 换了一套代码，语言必须跟着服务默认值走（之前的语言选择不再适用）。
+  languageTouched.value = false
+  applyServiceLanguage(svc?.runtime)
   // 代码地址 / 分支跟随服务配置；新服务由用户直接填写。
   form.repoUrl = svc?.repoUrl ?? ''
   form.branch = svc?.defaultBranch || 'master'
@@ -800,7 +859,7 @@ watch(currentDeployment, (dep) => {
 // 默认镜像仓库就位后，按服务名生成镜像地址。
 watch([registryOptions, () => serviceKeyForImage.value], ([options, key]) => {
   if (!visible.value) return
-  if (options?.defaultId && (!form.registryId || isDemoRegistry(form.registryId))) {
+  if (options?.defaultId && !form.registryId) {
     form.registryId = options.defaultId
   }
   if (!form.imageRepo && key && form.registryId) autoImageRepo(key, form.registryId)
@@ -927,6 +986,8 @@ async function submit() {
             body: {
               name: typed,
               key: newServiceKey.value || undefined,
+              // 新服务把本次选的语言记为默认运行时，下次发布就能直接带出来。
+              runtime: form.language,
               repoUrl: form.repoUrl.trim() || undefined,
               defaultBranch: form.branch.trim() || undefined,
             },
@@ -987,6 +1048,9 @@ async function submit() {
           // 留空让后端按提交时间生成版本号与镜像 tag。
           version: autoVersion.value ? '' : form.version.trim(),
           branch: form.branch.trim() || 'master',
+          // 本次发布选的语言：落在这条发布单上，执行时按它取通用流水线模板，
+          // 不受服务目录后续改动影响（发布单要能复现）。
+          language: form.language,
           // 自动版本模式不指定完整镜像：后端用 target.imageRepo + 版本号拼出来，
           // 避免这里传一个 latest 之类的固定 tag 把自动 tag 覆盖掉。
           image: autoVersion.value ? undefined : (image.value || undefined),
@@ -1065,6 +1129,18 @@ async function submit() {
 
       <!-- 源码配置：填写后发布即自动构建镜像（类比 Jenkins 流水线的源码地址）。 -->
       <div v-if="!isRedeploy" class="source-row">
+        <div class="field source-lang">
+          <span class="field-label">{{ t('publish.language') }}</span>
+          <!-- 选哪种语言，本次发布就用哪种语言的通用 Jenkinsfile（编译容器 / 命令 / 产物位置随之变化）。 -->
+          <el-select
+            v-model="form.language"
+            :placeholder="t('publish.languagePlaceholder')"
+            style="width: 100%"
+            @change="languageTouched = true"
+          >
+            <el-option v-for="l in LANGUAGES" :key="l.value" :label="l.label" :value="l.value" />
+          </el-select>
+        </div>
         <div class="field source-repo">
           <span class="field-label">{{ t('publish.repoUrl') }}</span>
           <el-input
@@ -1093,6 +1169,9 @@ async function submit() {
             <el-button text size="small" @click="refetchBranches()">{{ t('common.retry') }}</el-button>
           </div>
         </div>
+      </div>
+      <div v-if="!isRedeploy" class="param-hint lang-hint">
+        {{ t('publish.languageHint') }}
       </div>
       <div v-if="!isRedeploy && !form.repoUrl" class="param-hint repo-hint">
         {{ isNewService ? t('publish.repoUrlHintNew') : t('publish.repoUrlHintMissing') }}
@@ -1224,7 +1303,7 @@ async function submit() {
             <el-option
               v-for="r in registryOptions?.items ?? []"
               :key="r.id"
-              :label="r.name + (r.demo ? t('publish.demoSuffix') : '')"
+              :label="r.name"
               :value="r.id"
             />
           </el-select>
@@ -1656,10 +1735,10 @@ async function submit() {
   margin-bottom: 10px;
 }
 
-/* 源码配置行：代码地址占大头，分支短输入。 */
+/* 源码配置行：语言决定模板，代码地址占大头，分支短输入。 */
 .source-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 180px;
+  grid-template-columns: 150px minmax(0, 1fr) 180px;
   gap: 12px 16px;
   margin: 12px 0 0;
 }
@@ -1672,6 +1751,14 @@ async function submit() {
   margin-top: 6px;
   margin-bottom: 0;
   color: var(--ink-3);
+}
+
+/* 语言说明是解释性的，不用告警色。 */
+.lang-hint {
+  margin-top: 8px;
+  margin-bottom: 0;
+  color: var(--ink-3);
+  line-height: 1.5;
 }
 
 .branch-hint {

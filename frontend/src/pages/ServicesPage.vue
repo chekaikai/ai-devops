@@ -123,6 +123,18 @@ function artifactLabel(type: string) {
     default: return type
   }
 }
+
+// K8s 目标一行展示「集群 / 命名空间 / 工作负载」；集群名拿不到时退回 ID 前 8 位。
+function k8sTargetText(target: NonNullable<Service['k8sTarget']>) {
+  const cluster = target.clusterName || target.clusterId.slice(0, 8)
+  return `${cluster} / ${target.namespace} / ${target.deployment}`
+}
+
+// 部署方式按最近一次成功发布推导：K8s 发布显示 K8s，
+// 其余沿用服务目录里的历史值，避免存量服务因为没有发布记录而显示空白。
+function deployModeLabel(svc: Service) {
+  return svc.lastTargetType === 'k8s' ? 'K8s' : svc.deployMode
+}
 </script>
 
 <template>
@@ -157,7 +169,11 @@ function artifactLabel(type: string) {
         <div class="card-meta">
           <div class="meta-row"><span class="meta-label">{{ t('services.owner') }}</span><span>{{ svc.owner }}</span></div>
           <div class="meta-row"><span class="meta-label">{{ t('services.jenkins') }}</span><span class="mono tiny">{{ svc.jenkinsJob }}</span></div>
-          <div class="meta-row"><span class="meta-label">{{ t('services.deployMode') }}</span><span>{{ svc.deployMode }}</span></div>
+          <div class="meta-row"><span class="meta-label">{{ t('services.deployMode') }}</span><span>{{ deployModeLabel(svc) }}</span></div>
+          <div v-if="svc.k8sTarget" class="meta-row">
+            <span class="meta-label">{{ t('services.k8sTarget') }}</span>
+            <span class="mono tiny meta-ellipsis" :title="k8sTargetText(svc.k8sTarget)">{{ k8sTargetText(svc.k8sTarget) }}</span>
+          </div>
         </div>
 
         <div class="card-foot">
@@ -275,8 +291,12 @@ function artifactLabel(type: string) {
 .meta-row {
   display: flex;
   justify-content: space-between;
+  gap: 10px;
   font-size: 12.5px;
 }
+
+.meta-row > span:last-child { min-width: 0; }
+.meta-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .meta-label {
   color: var(--ink-3);

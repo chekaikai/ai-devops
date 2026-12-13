@@ -154,13 +154,29 @@ function isGroupActive(item: SidebarItem): boolean {
   return hasActive && (openGroup.value !== item.key || props.collapsed)
 }
 
+// 分组标题上的待办角标：把子项（如「审批中心」）的数量上浮到一级菜单。
+// 收起 / 未展开时也能看到有没有待办，不必先展开分组才知道。
+function groupBadge(item: SidebarItem): number {
+  let n = 0
+  for (const child of item.children ?? []) n += child.badge ?? 0
+  return n
+}
+
 function onGroupTitleClick(item: SidebarItem) {
   if (props.collapsed) {
     toggleFlyout(item)
     return
   }
-  openGroup.value = openGroup.value === item.key ? '' : item.key
+  const opening = openGroup.value !== item.key
+  openGroup.value = opening ? item.key : ''
   scheduleIndicator()
+  // 分组标题也是入口：展开时直接进入该组第一个页面。
+  // 之前只展开不导航，用户点「智能运维」后页面还停在别的菜单上，看起来像高亮跑偏了。
+  const first = item.children?.[0]
+  if (opening && first && first.path !== props.activePath) {
+    closeFlyout()
+    emit('navigate', first.path)
+  }
 }
 
 // ── 菜单拖拽排序（仅展开态，顶层菜单项） ──
@@ -327,6 +343,11 @@ onBeforeUnmount(() => {
         >
           <el-icon class="sb-icon"><component :is="item.icon" /></el-icon>
           <span class="sb-label">{{ item.label }}</span>
+          <!-- 待办数量同时显示在一级菜单上：不展开分组也能看到有没有待审批，
+               展开后子项（审批中心）上的数字是同一个来源，不会打架。 -->
+          <span v-if="groupBadge(item)" class="sb-badge sb-group-badge">{{
+            groupBadge(item) > 99 ? '99+' : groupBadge(item)
+          }}</span>
           <el-icon class="sb-arrow" :class="{ open: openGroup === item.key }"><ArrowRight /></el-icon>
         </div>
 
@@ -543,6 +564,25 @@ onBeforeUnmount(() => {
   line-height: 18px;
   text-align: center;
   flex-shrink: 0;
+}
+
+/* 分组标题上的角标：展开态时紧贴展开箭头左侧。 */
+.sb-group-badge {
+  margin-left: 6px;
+}
+
+/* 折叠态只剩图标：角标退化成一个小红点，避免把图标挤歪。 */
+.nav-collapsed .sb-group-badge {
+  position: absolute;
+  top: 5px;
+  right: 10px;
+  width: 8px;
+  min-width: 8px;
+  height: 8px;
+  padding: 0;
+  font-size: 0;
+  line-height: 8px;
+  border-radius: 50%;
 }
 
 /* ── 手风琴展开：高度自然让位 + 子项依次进入 ── */

@@ -145,6 +145,9 @@ CREATE TABLE releases (
   redeploy_from       VARCHAR(64)  NOT NULL DEFAULT '',
   image               VARCHAR(512) NOT NULL DEFAULT '',
   pipeline            MEDIUMTEXT   NOT NULL DEFAULT (''),
+  -- 本次发布选定的语言（java/node/python/go/other）：决定用哪套通用流水线模板。
+  -- 空串是历史数据，执行时按服务目录的 runtime 解释。
+  language            VARCHAR(32)  NOT NULL DEFAULT '',
   approval_chain      TEXT         NOT NULL DEFAULT (''),
   gray_weights        TEXT         NOT NULL DEFAULT (''),
   rollback_from       VARCHAR(64)  NOT NULL DEFAULT '',
@@ -360,17 +363,35 @@ CREATE TABLE aiops_findings (
   KEY idx_aiops_status (status, detected_at DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 每轮巡检的留档：汇总指标 + 当轮发现项快照（JSON），历史报告据此下载。
+CREATE TABLE aiops_runs (
+  id             VARCHAR(64)  NOT NULL,
+  run_at         VARCHAR(40)  NOT NULL,
+  engine         VARCHAR(64)  NOT NULL DEFAULT '',
+  categories     MEDIUMTEXT   NOT NULL DEFAULT (''),
+  scanned        INT          NOT NULL DEFAULT 0,
+  new_count      INT          NOT NULL DEFAULT 0,
+  resolved_count INT          NOT NULL DEFAULT 0,
+  duration_ms    BIGINT       NOT NULL DEFAULT 0,
+  warnings       MEDIUMTEXT   NOT NULL DEFAULT (''),
+  findings       MEDIUMTEXT   NOT NULL DEFAULT (''),
+  llm_enabled    TINYINT(1)   NOT NULL DEFAULT 0,
+  llm_model      VARCHAR(191) NOT NULL DEFAULT '',
+  PRIMARY KEY (id),
+  KEY idx_aiops_runs_time (run_at DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE image_registries (
   id              VARCHAR(64)  NOT NULL,
   name            VARCHAR(191) NOT NULL,
   kind            VARCHAR(32)  NOT NULL DEFAULT 'docker',
   url             VARCHAR(512) NOT NULL,
+  image_host      VARCHAR(255) NOT NULL DEFAULT '',
   username        VARCHAR(255) NOT NULL DEFAULT '',
   password        TEXT         NOT NULL DEFAULT (''),
   project         VARCHAR(255) NOT NULL DEFAULT '',
   insecure_tls    TINYINT(1)   NOT NULL DEFAULT 0,
   is_default      TINYINT(1)   NOT NULL DEFAULT 0,
-  demo            TINYINT(1)   NOT NULL DEFAULT 0,
   enabled         TINYINT(1)   NOT NULL DEFAULT 1,
   last_status     VARCHAR(32)  NOT NULL DEFAULT 'unknown',
   last_checked_at VARCHAR(40)  NULL,
@@ -417,14 +438,7 @@ CREATE TABLE settings (
   PRIMARY KEY (setting_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 平台自带的示例镜像仓库：demo=1 明确标记为演示数据，客户端不会真的发起外部请求。
-INSERT IGNORE INTO image_registries
-  (id, name, kind, url, username, password, project, insecure_tls, is_default, demo,
-   enabled, last_status, last_checked_at, last_error, created_at, updated_at)
-VALUES
-  ('demo-registry', '示例仓库（演示数据）', 'harbor', 'https://demo.registry.invalid',
-   'demo', '', 'library', 0, 1, 1, 1, 'unknown', NULL, '',
-   '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+-- 镜像仓库由管理员在「镜像仓库」模块中登记，不再内置任何示例仓库。
 
 -- ===== 0002_docker_hosts.sql =====
 -- Docker 环境：一台可通过 SSH 访问、已安装 Docker 的机器。

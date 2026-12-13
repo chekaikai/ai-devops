@@ -31,12 +31,12 @@ func autoVersion(now time.Time) string {
 // 它只实现 jobs.Handler：不决定「能不能发布」，只负责「批准了就一步步做完」。
 // 状态机在 service 里，所以这里没有任何「状态是否合法」的判断。
 // JenkinsResolver 按服务 ID 返回该服务绑定的真实 CI 客户端。
-// 返回 (nil, nil) 表示未绑定，执行器回落全局适配器（mock 演示路径）。
+// 返回 (nil, nil) 表示未绑定，执行器改用平台内构建；两者都不可用时发布失败。
 type JenkinsResolver func(ctx context.Context, serviceID string) (ports.Jenkins, error)
 
 // ImageCheck / ImageVerifier 是「跳过构建」时核对制品是否存在的领域能力。
 // 由组装根注入 registries 模块的实现，releases 不认识任何具体镜像仓库。
-// Strict 表示「必须确认存在」：演示仓库与未绑定仓库只提示、不阻断发布。
+// Strict 表示「必须确认存在」：未绑定仓库只提示、不阻断发布。
 type ImageCheck struct {
 	Checked bool
 	Strict  bool
@@ -59,7 +59,7 @@ type Runner struct {
 }
 
 // BuildResolver 组装一次平台内构建的 BuildSpec。
-// 返回 (nil, nil) 表示「该服务不适用平台构建」，执行器回落原有 Jenkins/mock 路径。
+// 返回 (nil, nil) 表示「该服务不适用平台构建」。
 type BuildResolver func(ctx context.Context, row Row, service catalog.ServiceRow) (*ports.BuildSpec, error)
 
 func NewRunner(repo *Repository, events *EventStore, catalogSvc *catalog.Service, bundle ports.Bundle, log *slog.Logger, resolveJenkins JenkinsResolver, resolveBuild BuildResolver, deployers deploy.Registry, verifyImage ImageVerifier) *Runner {
@@ -119,7 +119,6 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	}
 	r.events.Publish(dbctx, releaseID, Event{Type: "release.updated", ReleaseID: releaseID, Status: deploying})
 
-	mock := r.bundle.Mode != "real"
 	service, _ := r.catalog.MustFind(dbctx, row.ServiceID)
 
 	// 目标类型没有对应部署器时必须直接失败，绝不能回落到「什么都不做但显示成功」。
@@ -130,7 +129,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	}
 
 	// 服务级绑定优先于全局适配器。绑定解析失败必须让发布失败，
-	// 绝不能悄悄回落到 mock —— 那会让「以为发到了真 Jenkins」变成事实上的假发布。
+	// 绝不能悄悄回落到其它 CI —— 那会让「以为发到了真 Jenkins」变成事实上的假发布。
 	jenkins := r.bundle.Jenkins
 	bound := false
 	// 跳过构建时根本不接触 CI：服务绑定的 Jenkins 即使配置有误，
@@ -142,7 +141,7 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			return err
 		}
 		if resolved != nil {
-			jenkins, bound, mock = resolved, true, false
+			jenkins, bound = resolved, true
 		}
 	}
 
@@ -156,6 +155,14 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			return err
 		}
 		buildSpec = spec
+	}
+
+	// 既没有服务绑定的 CI、也没有全局 Jenkins 兜底、也没有可执行的平台构建：直接失败。
+	// 绝不能返回「成功」——那会让用户以为镜像已经构建并推送。
+	if !row.SkipBuild && !bound && buildSpec == nil && jenkins == nil {
+		err := fmt.Errorf("未绑定 Jenkins 集成，且未配置全局 Jenkins / 平台内构建，无法执行构建步骤；请在服务配置中绑定 CI，或配置 JENKINS_URL 与 PLATFORM_BUILD=kaniko")
+		r.fail(dbctx, releaseID, steps, err)
+		return err
 	}
 
 	targetGroup, targetPort := service.Key, 0
@@ -204,7 +211,6 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			branch:         row.Branch,
 			ansibleGroup:   targetGroup,
 			healthCheckURL: service.HealthCheckURL,
-			mock:           mock,
 			defs:           defs,
 			deployer:       deployer,
 			deployReq:      deployReq,
@@ -227,6 +233,18 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 		return nil
 	}
 	r.finish(dbctx, releaseID, StatusSuccess, "")
+	// 方案 A：发布成功后把服务目录的部署方式同步为本次目标。
+	// 这个字段原先只在新建服务时写默认值，K8s 服务因此一直显示 ansible。
+	// 预演没有真正发布，不回写。
+	if !row.DryRun {
+		mode := "ansible"
+		if row.TargetType == deploy.TypeK8s {
+			mode = "k8s"
+		}
+		if err := r.catalog.SetDeployMode(dbctx, service.ID, mode); err != nil {
+			r.log.Warn("同步服务部署方式失败", "releaseId", releaseID, "service", service.Key, "err", err)
+		}
+	}
 	r.log.Info("发布成功", "releaseId", releaseID, "service", service.Key, "version", row.Version, "env", row.Env)
 	return nil
 }
@@ -286,7 +304,6 @@ type stepEnv struct {
 	branch         string
 	ansibleGroup   string
 	healthCheckURL string
-	mock           bool
 	defs           []StepDefinition
 	deployer       deploy.Deployer
 	deployReq      deploy.Request
@@ -383,11 +400,7 @@ func (r *Runner) stepArtifact(ctx context.Context, env stepEnv, write func(strin
 	if err := sleepCtx(ctx, 300*time.Millisecond); err != nil {
 		return err
 	}
-	adapter := "real"
-	if env.mock {
-		adapter = "mock"
-	}
-	write(fmt.Sprintf("CI 适配器：%s；部署执行：%s", adapter, map[bool]string{true: "预演", false: "真实执行"}[env.deployReq.DryRun]))
+	write(fmt.Sprintf("部署执行：%s", map[bool]string{true: "预演", false: "真实执行"}[env.deployReq.DryRun]))
 	write(fmt.Sprintf("部署目标：%s（%s）", env.deployReq.Target.Type, env.deployReq.Target.Summary()))
 	write(fmt.Sprintf("本次镜像：%s", env.deployReq.Image))
 	if env.skipBuild {
@@ -429,7 +442,7 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 
 	ci := env.jenkins
 	if ci == nil {
-		ci = r.bundle.Jenkins
+		return fmt.Errorf("未绑定 CI 执行器，无法执行构建")
 	}
 	ref, err := ci.TriggerBuild(ctx, env.jenkinsJob, map[string]string{
 		"VERSION": env.version,
@@ -493,7 +506,7 @@ func (r *Runner) stepBuild(ctx context.Context, dbctx context.Context, releaseID
 //
 // 真实执行且绑定了真实仓库时，校验失败必须让发布失败 —— 否则会把一个
 // 根本不存在的镜像写进 K8s Deployment，现场表现为 ImagePullBackOff。
-// 预演与演示仓库只打印、不阻断，保证没有外部仓库时流水线仍可完整走查。
+// 预演只打印、不阻断，保证没有外部仓库时流水线仍可完整走查。
 func (r *Runner) stepReuse(ctx context.Context, env stepEnv, write func(string)) error {
 	write("代码仓库已是最新：跳过构建，直接复用镜像仓库中的制品")
 	write(fmt.Sprintf("目标镜像：%s", env.deployReq.Image))

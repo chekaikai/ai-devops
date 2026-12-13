@@ -107,7 +107,10 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	}
 
 	// 2. 创建 Job。
-	job := k.buildJob(jobName, buildNS, spec)
+	job, err := k.buildJob(jobName, buildNS, spec)
+	if err != nil {
+		return err
+	}
 	if err := client.CreateJob(ctx, job); err != nil {
 		return err
 	}
@@ -151,10 +154,16 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	_ = client.DeleteJob(context.Background(), buildNS, jobName)
 
 	if status.Failed > 0 || (status.Complete && status.Succeeded == 0) {
-		// Kaniko 容器没跑起来时（最常见是 git clone 失败），构建日志是空的，
+		// Kaniko 容器没跑起来时（git clone 或编译阶段失败），构建日志是空的，
 		// 必须把 initContainer 的日志补出来，否则用户只看到「构建失败」无从排查。
 		if streamed == 0 {
-			k.dumpContainerLogs(client, buildNS, pod, "clone", sink)
+			initNames := []string{"clone"}
+			if len(spec.BuildCommands) > 0 {
+				initNames = append(initNames, "compile")
+			}
+			for _, container := range initNames {
+				k.dumpContainerLogs(client, buildNS, pod, container, sink)
+			}
 		}
 		return fmt.Errorf("构建失败（%s），请查看上方日志", orDefault(status.Reason, "Job 退出码非 0"))
 	}
@@ -166,7 +175,7 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 }
 
 // buildJob 组装 Kaniko 构建 Job。
-func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobSpec {
+func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.JobSpec, error) {
 	labels := map[string]string{
 		"app.kubernetes.io/managed-by": "ops-platform",
 		"devops.pcxx/job-name":         name,
@@ -186,7 +195,7 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobS
 
 	// initContainer：git clone 源码。
 	cloneCmd := k.cloneCommand(spec)
-	initContainer := map[string]any{
+	initContainers := []map[string]any{{
 		"name":  "clone",
 		"image": k.gitImage,
 		// 构建镜像常常已提前导入本机/内网仓库；:latest 的默认 Always 会强制回源，
@@ -195,6 +204,31 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobS
 		"command":         []string{"/bin/sh", "-c"},
 		"args":            []string{cloneCmd},
 		"volumeMounts":    []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
+	}}
+
+	// initContainer：编译（mvn / npm 之类）。
+	// 编译是流水线步骤，不该塞进 Dockerfile：镜像只管运行，代码怎么编由这里决定。
+	// 它在 clone 之后、kaniko 之前顺序执行，产物直接落在共享 workspace 里，
+	// kaniko 随后 --context=dir:///workspace 就能看到 jar，Dockerfile 只需 COPY。
+	if len(spec.BuildCommands) > 0 {
+		if strings.TrimSpace(spec.BuildImage) == "" {
+			return k8s.JobSpec{}, fmt.Errorf("平台内构建失败：配置了编译步骤但没指定编译镜像（BuildImage）")
+		}
+		initContainers = append(initContainers, map[string]any{
+			"name":            "compile",
+			"image":           spec.BuildImage,
+			"imagePullPolicy": "IfNotPresent",
+			"command":         []string{"/bin/sh", "-c"},
+			"args":            []string{strings.Join(spec.BuildCommands, " && ")},
+			// Maven 默认把依赖下载到 $HOME/.m2；容器里 HOME 不一定有值，
+			// 显式给一个可写目录，避免 mvn 在只读路径上失败。
+			"env": []map[string]any{
+				{"name": "HOME", "value": "/root"},
+				{"name": "MAVEN_OPTS", "value": "-Dmaven.repo.local=/workspace/.m2"},
+			},
+			"volumeMounts": []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
+			"workingDir":   "/workspace",
+		})
 	}
 
 	// 主容器：Kaniko 构建。
@@ -239,13 +273,13 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) k8s.JobS
 		Name:           name,
 		Namespace:      namespace,
 		Labels:         labels,
-		InitContainers: []map[string]any{initContainer},
+		InitContainers: initContainers,
 		Containers:     []map[string]any{mainContainer},
 		Volumes:        volumes,
 		RestartPolicy:  "Never",
 		// 同一次构建失败重试也只会得到同样结果，快速失败并把日志留给用户。
 		BackoffLimit: &noRetry,
-	}
+	}, nil
 }
 
 // cloneCommand 生成 git clone 命令，凭据经 URL 内嵌（构建 Pod 用完即焚）。

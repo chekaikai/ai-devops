@@ -10,7 +10,7 @@
 --     已升级过的库请不要重复执行，执行前用 schema_migrations 或 SHOW TABLES 确认版本。
 --
 -- 本文件由历史迁移文件合并生成（版本号 0002 起，内容同 sql/init.sql 的后半段）。
--- 版本号与顺序：0002 → 0004 → ... → 0013。
+-- 版本号与顺序：0002 → 0004 → ... → 0014。
 
 -- ===== 0002_docker_hosts.sql =====
 -- Docker 环境：一台可通过 SSH 访问、已安装 Docker 的机器。
@@ -121,3 +121,37 @@ UPDATE config_deployments SET env = CASE env
 CREATE INDEX idx_audit_actor ON audit_logs (actor_id, created_at DESC);
 CREATE INDEX idx_audit_action ON audit_logs (action, created_at DESC);
 CREATE INDEX idx_audit_target ON audit_logs (target_id, created_at DESC);
+
+-- ===== 0014_aiops_runs.sql =====
+-- 巡检历史留档：每轮巡检保存汇总指标与当轮发现项快照（JSON），
+-- 使历史巡检报告可追溯、可下载，而不是只能看到最近一轮。
+CREATE TABLE IF NOT EXISTS aiops_runs (
+  id             VARCHAR(64)  NOT NULL,
+  run_at         VARCHAR(40)  NOT NULL,
+  engine         VARCHAR(64)  NOT NULL DEFAULT '',
+  categories     MEDIUMTEXT   NOT NULL DEFAULT (''),
+  scanned        INT          NOT NULL DEFAULT 0,
+  new_count      INT          NOT NULL DEFAULT 0,
+  resolved_count INT          NOT NULL DEFAULT 0,
+  duration_ms    BIGINT       NOT NULL DEFAULT 0,
+  warnings       MEDIUMTEXT   NOT NULL DEFAULT (''),
+  findings       MEDIUMTEXT   NOT NULL DEFAULT (''),
+  llm_enabled    TINYINT(1)   NOT NULL DEFAULT 0,
+  llm_model      VARCHAR(191) NOT NULL DEFAULT '',
+  PRIMARY KEY (id),
+  KEY idx_aiops_runs_time (run_at DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+-- 2026-12-13: 镜像仓库支持「镜像地址」与「管理地址」分离
+-- 平台连 Harbor 用 url（如 192.168.0.102），而集群拉取/CI 推送可能要用另一个可达地址（如 127.0.0.1:80）。
+ALTER TABLE image_registries ADD COLUMN image_host VARCHAR(255) NOT NULL DEFAULT '' AFTER url;
+
+-- ===== 0015_remove_demo_registry.sql =====
+-- 平台只对接真实镜像仓库，移除自带的演示仓库与 demo 标记列。
+DELETE FROM image_registries WHERE demo = 1;
+ALTER TABLE image_registries DROP COLUMN demo;
+
+
+-- ===== 0016_release_language.sql =====
+-- 语言改为「每次发布时选择」：同一个服务在不同发布里可以用不同语言的通用流水线。
+-- 发布单记下当时选的语言，执行时按它取模板（空串 = 历史单，按服务 runtime 解释）。
+ALTER TABLE releases ADD COLUMN language VARCHAR(32) NOT NULL DEFAULT '' AFTER pipeline;

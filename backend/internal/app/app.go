@@ -195,7 +195,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.settingsSvc.TestNotify = notifier.TestChannel
 
 	// 平台内构建引擎（不依赖外部 Jenkins）。开启 PLATFORM_BUILD=kaniko 时装配，
-	// 否则 bundle.Build 保持 nil，发布流水线回落原有 Jenkins / mock 路径。
+	// 否则 bundle.Build 保持 nil，发布流水线使用服务绑定的 Jenkins 集成。
 	// 两种引擎并存：K8s 目标走 Kaniko 构建 Pod，虚拟机目标走本机 docker build。
 	if cfg.Adapters.Build.Mode == "kaniko" {
 		// K8s 部署目标需要 Kaniko：优先独立构建集群，回落到目标集群本身。
@@ -271,7 +271,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			image = row.Target.Image(row.ServiceKey, row.Version)
 		}
 
-		// 仓库推送凭据：发布单上的仓库过期（演示仓库 / 已删除）时按默认仓库兜底，
+		// 仓库推送凭据：发布单上的仓库过期 / 已删除时按默认仓库兜底，
 		// 否则 Kaniko 会以匿名身份推送，报一个看不懂的 UNAUTHORIZED。
 		cred, err := a.registrySvc.PushCredentialFor(ctx, row.RegistryID, image)
 		if err != nil {
@@ -317,6 +317,23 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			artifactURL = a.artifactStore.SignURL(rel)
 		}
 
+		// 编译步骤：只在 K8s + Kaniko 这条链路上做。
+		// Kaniko 只执行 Dockerfile，不会替你先跑 mvn；而编译属于流水线，
+		// 不该写进 Dockerfile。所以在这里按运行时生成编译命令，交给构建 Job
+		// 在 clone 之后、kaniko 之前执行（与 Jenkinsfile 里的 mvn 是同一个角色）。
+		//
+		// 语言以「发布单上选的」为准（新增发布时选定，落库后固定），
+		// 历史单没有这一列时退回服务目录的 runtime。
+		var buildCommands []string
+		buildImage := ""
+		if method == ports.BuildMethodKaniko {
+			runtime := strings.TrimSpace(row.Language)
+			if runtime == "" {
+				runtime = service.Runtime
+			}
+			buildCommands, buildImage = compileSteps(runtime, cfg.Adapters.Build)
+		}
+
 		return &ports.BuildSpec{
 			Method:           method,
 			ClusterID:        clusterID,
@@ -326,6 +343,8 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			GitCred:          gitCred,
 			DockerfilePath:   service.DockerfilePath,
 			BuildArgs:        parseBuildArgs(service.BuildArgs),
+			BuildCommands:    buildCommands,
+			BuildImage:       buildImage,
 			Destination:      image,
 			RegistryHost:     cred.Host,
 			RegistryUsername: cred.Username,
@@ -339,25 +358,21 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 
 	events := releases.NewEventStore(db)
 	a.releaseService = releases.NewService(
-		a.releaseRepo, a.approvalRepo, a.catalogService, a.jobsRepo, events, a.auditRepo, db, log, commitResolver)
+		a.releaseRepo, a.approvalRepo, a.catalogService, a.jobsRepo, events, a.auditRepo, db, log, commitResolver,
+		// 脚本渲染要知道「平台内构建有没有开」：开了，未绑定 Jenkins 的服务
+		// 由平台自己跑 Kaniko，脚本就渲染成平台内构建的样子而不是 Jenkinsfile。
+		cfg.Adapters.Build.Mode == "kaniko")
 
-	// 配置下发后端：独立于 ADAPTER_MODE（后者管 Jenkins/构建）。
-	// ssh 时直接 SSH 到纳管主机推送配置，不依赖 Ansible；ansible / mock 保持原行为。
+	// 配置下发后端：ssh 时直接 SSH 到纳管主机推送配置，不依赖 Ansible；
+	// ansible 时使用 NewBundle 已装配的真实执行器。
 	a.configService = configs.NewService(a.configRepo, a.catalogService, a.jobsRepo, bundle, a.auditRepo, log)
-	switch cfg.Adapters.ConfigDeploy.Backend {
-	case "ssh":
+	if cfg.Adapters.ConfigDeploy.Backend == "ssh" {
 		cfgDep := cfg.Adapters.ConfigDeploy
 		resolve := func(ctx context.Context, group string) ([]connectivity.Host, error) {
 			return a.hostService.HostsByGroup(ctx, group)
 		}
 		bundle.Automation = configs.NewSSHPush(resolve, cfgDep.TargetDir, cfgDep.ReloadCmd, cfgDep.Timeout)
-		a.configService.SetDeployMode("real")
 		log.Info("配置下发使用 SSH 直连", "backend", "ssh")
-	case "ansible":
-		// ansible 后端是否真实取决于 ADAPTER_MODE=real 且 Ansible 参数齐全（NewBundle 已校验）。
-		if cfg.Adapters.Mode == "real" {
-			a.configService.SetDeployMode("real")
-		}
 	}
 
 	// 双栈发布目标：K8s 走集群 REST，虚拟机走纳管主机 SSH。
@@ -431,9 +446,11 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	// 让巡检引擎能动态采用「智能体配置」里添加的自定义模型（数据库优先，.env 兜底）。
 	a.aiopsSvc.SetAgentService(a.aiopsAgentSvc)
 
-	// 对话助手：与 AIOps 共用「自定义模型」配置，只读查询平台数据。
+	// 对话助手：与 AIOps 共用「自定义模型」配置；查询只读，
+	// 发布类变更只生成待确认提案，用户确认后才调用 releases 写方法。
 	a.assistantSvc = assistant.NewService(cfg.AIOps, a.aiopsAgentSvc,
-		a.hostService, a.releaseService, a.approvalService, a.k8sSvc, a.dockerSvc, a.auditRepo, log)
+		a.hostService, a.releaseService, a.approvalService, a.k8sSvc, a.dockerSvc,
+		a.catalogService, a.settingsSvc, a.auditRepo, log)
 
 	// 告警通知：复用上面的 notifier，巡检产生「新增告警」时自动推送。
 	a.aiopsSvc.SetNotifier(aiopsNotifyAdapter{notifier})
@@ -470,7 +487,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 
 	a.handler = a.buildRouter()
 
-	log.Info("指标来源已确定", "mode", a.metricsSvc.Mode(), "source", a.metricsSvc.Source())
+	log.Info("指标来源已确定", "source", a.metricsSvc.Source())
 	return a, nil
 }
 
@@ -772,7 +789,6 @@ func (a *App) buildRouter() http.Handler {
 		httpapi.WriteJSON(w, http.StatusOK, map[string]any{
 			"status":    "ok",
 			"uptimeSec": int(time.Since(a.started).Seconds()),
-			"adapters":  a.cfg.Adapters.Mode,
 			"metrics":   a.metricsSvc.Source(),
 			"runtime":   "go",
 		})
@@ -1021,4 +1037,35 @@ func deriveArtifactPath(artifactType, artifact, serviceKey, version string) stri
 		ext = ".war"
 	}
 	return "/app/" + serviceKey + "-" + version + ext
+}
+
+// compileSteps 按服务运行时给出「构建前的编译步骤」与要用的镜像。
+//
+// 编译是流水线的事，不是镜像的事：Dockerfile 只负责把产物打成运行镜像，
+// 代码用什么工具链编、带什么参数，由流水线决定。Jenkins 路径写在 Jenkinsfile 里，
+// 平台内构建路径就落在这里，两边保持同一套动作。
+//
+// 返回空命令表示该运行时不需要（或没配置）编译镜像：此时要求 Dockerfile
+// 自己完成编译（多阶段构建），否则会因缺少产物而失败——这是显式的取舍，
+// 不做静默兜底，免得用户以为平台偷偷帮他编了。
+func compileSteps(runtime string, bc config.BuildConfig) ([]string, string) {
+	// 语言 → 编译镜像。命令统一由 releases.CompileCommands 提供：
+	// 「预览里看到的脚本」和「平台实际跑的编译」共用一份定义，改一处两处都变。
+	lang, image := "", ""
+	switch strings.ToLower(strings.TrimSpace(runtime)) {
+	case "java", "maven", "spring", "springboot":
+		lang, image = "java", bc.JavaBuildImage
+	case "node", "vue", "react", "frontend":
+		lang, image = "node", bc.NodeBuildImage
+	case "go", "golang":
+		lang, image = "go", bc.GoBuildImage
+	case "python", "py":
+		lang, image = "python", bc.PythonBuildImage
+	default:
+		return nil, ""
+	}
+	if strings.TrimSpace(image) == "" {
+		return nil, ""
+	}
+	return releases.CompileCommands(lang), image
 }

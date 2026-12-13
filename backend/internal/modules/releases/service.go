@@ -102,6 +102,9 @@ type CreateInput struct {
 	Image string
 	// Pipeline 是用户编辑过的 Jenkinsfile。空串 = 用平台默认生成。
 	Pipeline string
+	// Language 是本次发布选定的语言（java / node / python / go / other）。
+	// 空串表示调用方没选，执行时按服务目录的 runtime 解释。
+	Language string
 	// ApprovalChain 是多级会签链的级名（如 ["运营审批","安全审批"]）。
 	// 空或长度为 1 时退化为单级审批。
 	ApprovalChain []string
@@ -137,8 +140,8 @@ type RedeployInput struct {
 //
 // CommitResolver 按「服务 + 分支」查真实的最新提交。
 //
-// 返回空串表示服务未绑定 GitLab，服务层回落到占位 sha —— 这样 mock 演示不受影响，
-// 而绑定了 GitLab 的服务，发布单里记录的是可追溯的真实 commit。
+// 返回空串表示服务未绑定 GitLab，发布单不记录 commit sha；
+// 绑定了 GitLab 的服务，发布单里记录的是可追溯的真实 commit。
 // 用函数注入而不是让 releases 依赖 integrations 包，保持模块边界单向。
 type CommitResolver func(ctx context.Context, serviceID, branch string) (string, string, error)
 
@@ -152,6 +155,20 @@ type Service struct {
 	db        *store.DB
 	log       *slog.Logger
 	commits   CommitResolver
+	// platformBuild 表示 PLATFORM_BUILD=kaniko：开启后未绑定 Jenkins 的服务
+	// 由平台自己的 Kaniko 构建 Pod 完成构建。
+	platformBuild bool
+}
+
+// BuildEngine 返回本次发布实际由谁执行构建：jenkins / platform。
+//
+// 与 PipelineScript 的判定保持一致，供前端在「构建配置」里直说
+// 「这个服务现在是谁在构建」，不必让用户自己从脚本形态里猜。
+func (s *Service) BuildEngine(jenkinsBound bool) string {
+	if jenkinsBound || !s.platformBuild {
+		return "jenkins"
+	}
+	return "platform"
 }
 
 func NewService(
@@ -164,17 +181,19 @@ func NewService(
 	db *store.DB,
 	log *slog.Logger,
 	commits CommitResolver,
+	platformBuild bool,
 ) *Service {
 	return &Service{
-		repo:      repo,
-		approvals: approvalRepo,
-		catalog:   catalogSvc,
-		jobs:      jobsRepo,
-		events:    events,
-		audit:     auditRepo,
-		db:        db,
-		log:       log,
-		commits:   commits,
+		repo:          repo,
+		approvals:     approvalRepo,
+		catalog:       catalogSvc,
+		jobs:          jobsRepo,
+		events:        events,
+		audit:         auditRepo,
+		db:            db,
+		log:           log,
+		commits:       commits,
+		platformBuild: platformBuild,
 	}
 }
 
@@ -381,6 +400,7 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 			RedeployFrom:    in.RedeployFrom,
 			Image:           image,
 			Pipeline:        in.Pipeline,
+			Language:        in.Language,
 			ApprovalChain:   encodeChain(chain),
 			GrayWeights:     encodeWeights(weights),
 		}); err != nil {
@@ -464,29 +484,43 @@ func (s *Service) Latest(ctx context.Context, serviceID, env string) (View, erro
 	return s.toView(ctx, *row, false), nil
 }
 
-// PipelineScript 渲染「这次发布在 Jenkins 里长什么样」。
+// PipelineScript 渲染「这次发布到底在哪儿执行」。
+//
+// 返回的第二个值是执行引擎：jenkins（绑定 Jenkins，脚本是 Jenkinsfile）
+// 或 platform（没绑 Jenkins，脚本描述平台自己的 Kaniko 构建 Pod）。
 //
 // 只读、不落库：脚本完全由入参推导，避免和历史发布单形成第二份真相。
 // 发布表单允许直接输入新服务名（服务目录里还没有实体），因此除了 serviceId，
 // 也接受调用方带来的 serviceKey / serviceName 作为兜底；环境目标缺失不算错误——
 // 首次发布时它本来就可能还没配好，缺的那部分会以 inventory/$ENV 之类的占位出现。
-func (s *Service) PipelineScript(ctx context.Context, in ScriptInput) (string, error) {
+func (s *Service) PipelineScript(ctx context.Context, in ScriptInput) (string, string, error) {
 	service, err := s.catalog.MustFind(ctx, in.ServiceID)
 	found := err == nil
 	if err != nil {
 		// 只有「服务不存在」可以退到调用方带来的 key；数据库等错误照常抛出。
 		var appErr *apperr.Error
 		if !errors.As(err, &appErr) || appErr.Code != apperr.CodeNotFound {
-			return "", err
+			return "", "", err
 		}
 		if strings.TrimSpace(in.ServiceKey) == "" {
-			return "", err
+			return "", "", err
 		}
 	}
 	if found {
 		in.ServiceKey = service.Key
 		in.ServiceName = service.Name
-		in.Runtime = service.Runtime
+		// 语言：调用方（构建配置弹窗，用户正在改下拉）给的优先，
+		// 没给就用服务目录里存的。它决定渲染哪套语言的通用 Jenkinsfile。
+		if strings.TrimSpace(in.Runtime) == "" {
+			in.Runtime = service.Runtime
+		}
+		// 平台内构建脚本要展示 clone 源与 Dockerfile 位置：这两项本来就属于
+		// 服务目录的构建配置，调用方不需要（也不应该）重复传一遍。
+		in.RepoURL = service.RepoURL
+		in.DockerfilePath = service.DockerfilePath
+		// 构建参数要进 Jenkinsfile 的 --build-arg：内网环境下 Dockerfile 的基础镜像
+		// 往往靠 BASE_IMAGE 指向 Harbor，漏了它构建就会去外网拉镜像直到超时。
+		in.BuildArgs = parseBuildArgs(service.BuildArgs)
 		// 制品类型以调用方为准；没传就用服务目录里设定的默认（image / jar / war）。
 		if strings.TrimSpace(in.ArtifactType) == "" {
 			in.ArtifactType = service.ArtifactType
@@ -508,7 +542,22 @@ func (s *Service) PipelineScript(ctx context.Context, in ScriptInput) (string, e
 	if strings.TrimSpace(in.ServiceName) == "" {
 		in.ServiceName = in.ServiceKey
 	}
-	return Script(in), nil
+	// 脚本里要说清楚「这次发布到底由谁执行」：绑了 Jenkins 就是 Jenkinsfile，
+	// 没绑就是平台内构建（Kaniko 构建 Pod）。同一个渲染器，出口不同。
+	// 只有「服务没绑 Jenkins」且「本实例开启了平台内构建」时才是平台脚本；
+	// 否则用户看到的仍应是 Jenkinsfile——那是它真实会被执行的东西。
+	jenkinsBound := found && s.catalog.JenkinsBound(ctx, in.ServiceID)
+	platformBuild := s.platformBuild && found && !jenkinsBound
+	// Engine=jenkins 是「纯预览」覆盖：让没绑 Jenkins 的服务也能看到同一套配置的
+	// Jenkinsfile（编译容器、命令、stage 完全一致），只换渲染出口，不改真实执行路径。
+	previewAsJenkins := strings.TrimSpace(in.Engine) == "jenkins"
+	in.PlatformBuild = platformBuild && !previewAsJenkins
+	engine := s.BuildEngine(jenkinsBound)
+	if previewAsJenkins {
+		// 这段脚本确实是 Jenkinsfile，界面据此显示「由 Jenkins 执行」的说明。
+		engine = "jenkins"
+	}
+	return Script(in), engine, nil
 }
 
 // Redeploy 以指定历史发布单为模板，一键复用它的目标、镜像与命令重新执行。
@@ -605,6 +654,9 @@ func (s *Service) redeployFrom(ctx context.Context, tmpl Row, in RedeployInput, 
 		RedeployFrom: tmpl.ID,
 		Image:        image,
 		Pipeline:     pipelineForRedeploy(tmpl, in),
+		// 语言沿用模板单：立即发布是「同一套流水线再来一次」，
+		// 否则用户上次选的 Node 模板会被服务默认的 Java 覆盖。
+		Language: tmpl.Language,
 	}, actor, false)
 }
 
@@ -814,7 +866,9 @@ func (s *Service) Rollback(ctx context.Context, sourceID string, in RollbackInpu
 		RedeployFrom: src.ID,
 		Image:        image,
 		Pipeline:     src.Pipeline,
-		GrayWeights:  weights,
+		// 回滚沿用来源单的语言：回滚的是同一份代码的同一条流水线。
+		Language:    src.Language,
+		GrayWeights: weights,
 	}, actor, true)
 	if err != nil {
 		return View{}, err

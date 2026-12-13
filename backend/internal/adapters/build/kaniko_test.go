@@ -71,7 +71,10 @@ func TestBuildJob(t *testing.T) {
 		RegistryPassword: "pw",
 	}
 
-	job := k.buildJob("build-app", "build", spec)
+	job, err := k.buildJob("build-app", "build", spec)
+	if err != nil {
+		t.Fatalf("组装构建 Job 失败: %v", err)
+	}
 
 	if len(job.InitContainers) != 1 {
 		t.Fatalf("期望 1 个 initContainer，got %d", len(job.InitContainers))
@@ -139,7 +142,10 @@ func TestBuildJobRegistryMirror(t *testing.T) {
 		Branch:      "master",
 		Destination: "registry/app:v1",
 	}
-	job := k.buildJob("build-app", "default", spec)
+	job, err := k.buildJob("build-app", "default", spec)
+	if err != nil {
+		t.Fatalf("组装构建 Job 失败: %v", err)
+	}
 	joined := strings.Join(job.Containers[0]["args"].([]string), " ")
 	if !strings.Contains(joined, "--registry-mirror=docker.1ms.run") {
 		t.Errorf("kaniko 参数缺少镜像加速地址: %q", joined)
@@ -159,9 +165,67 @@ func TestBuildJobNoRegistryCred(t *testing.T) {
 		Branch:      "master",
 		Destination: "registry/app:v1",
 	}
-	job := k.buildJob("build-app", "default", spec)
+	job, err := k.buildJob("build-app", "default", spec)
+	if err != nil {
+		t.Fatalf("组装构建 Job 失败: %v", err)
+	}
 	joined := strings.Join(job.Containers[0]["args"].([]string), " ")
 	if strings.Contains(joined, "@") {
 		t.Errorf("无凭据时不应内嵌 @: %q", joined)
+	}
+}
+
+// 编译步骤必须作为独立 initContainer 排在 clone 之后、kaniko 之前：
+// 编译属于流水线，不能塞进 Dockerfile，也不能和 kaniko 抢同一个容器。
+func TestBuildJobCompileStage(t *testing.T) {
+	k := NewKaniko(nil, "kaniko:latest", "alpine/git:latest", "default", 0)
+	spec := ports.BuildSpec{
+		RepoURL:       "https://x/y.git",
+		Branch:        "master",
+		Destination:   "registry/app:v1",
+		BuildCommands: []string{"mvn -B clean package -DskipTests"},
+		BuildImage:    "ci-maven:3.9",
+	}
+	job, err := k.buildJob("build-app", "default", spec)
+	if err != nil {
+		t.Fatalf("组装构建 Job 失败: %v", err)
+	}
+	if len(job.InitContainers) != 2 {
+		t.Fatalf("期望 clone + compile 两个 initContainer，实际 %d 个", len(job.InitContainers))
+	}
+	if job.InitContainers[0]["name"] != "clone" || job.InitContainers[1]["name"] != "compile" {
+		t.Errorf("initContainer 顺序必须是 clone → compile，实际 %v → %v",
+			job.InitContainers[0]["name"], job.InitContainers[1]["name"])
+	}
+	compile := job.InitContainers[1]
+	if compile["image"] != "ci-maven:3.9" {
+		t.Errorf("编译镜像不对: %v", compile["image"])
+	}
+	args := strings.Join(compile["args"].([]string), " ")
+	if !strings.Contains(args, "mvn -B clean package") {
+		t.Errorf("编译命令丢失: %q", args)
+	}
+	// 产物必须落在 kaniko 能看到的共享卷上，否则后面 COPY 会失败。
+	mounted := false
+	for _, m := range compile["volumeMounts"].([]map[string]any) {
+		if m["mountPath"] == "/workspace" {
+			mounted = true
+		}
+	}
+	if !mounted {
+		t.Errorf("编译容器未挂载 /workspace: %+v", compile["volumeMounts"])
+	}
+}
+
+// 配了编译步骤却没给编译镜像时必须直接报错，而不是静默跳过编译。
+func TestBuildJobCompileStageNeedsImage(t *testing.T) {
+	k := NewKaniko(nil, "kaniko:latest", "alpine/git:latest", "default", 0)
+	spec := ports.BuildSpec{
+		RepoURL:       "https://x/y.git",
+		Destination:   "registry/app:v1",
+		BuildCommands: []string{"mvn package"},
+	}
+	if _, err := k.buildJob("build-app", "default", spec); err == nil {
+		t.Error("配置了编译步骤但缺编译镜像，应报错")
 	}
 }

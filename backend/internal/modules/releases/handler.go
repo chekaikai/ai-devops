@@ -92,6 +92,9 @@ type createRequest struct {
 	SkipBuild *bool  `json:"skipBuild"`
 	// Pipeline 是用户在表单里编辑过的 Jenkinsfile；空串 = 平台默认生成。
 	Pipeline string `json:"pipeline"`
+	// Language 是本次发布选定的语言（java / node / python / go / other）：
+	// 决定用哪套通用流水线模板，空串按服务目录的 runtime 解释。
+	Language string `json:"language"`
 	// ApprovalChain 是多级会签链的级名（如 ["运营审批","安全审批"]）；空为单级。
 	ApprovalChain []string `json:"approvalChain"`
 	// GrayWeights 是灰度放量序列（百分比，如 [10,50,100]）；空为不灰度。
@@ -192,6 +195,16 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	if len(req.Pipeline) > maxPipelineLen {
 		problems = append(problems, "Jenkinsfile 过长（不能超过 64KB）")
 	}
+	// 语言：只接受通用流水线模板覆盖的那几种（允许 spring / vue 这类别名）。
+	// 空串表示这次没选，执行时按服务目录的 runtime 解释——因此这里不能被
+	// NormalizeLanguage 的空值默认值（java）顶掉。
+	language := strings.TrimSpace(req.Language)
+	if language != "" {
+		language = NormalizeLanguage(language)
+	}
+	if !ValidLanguage(req.Language) {
+		problems = append(problems, "语言只能是 java / node / python / go / other")
+	}
 	if len(problems) > 0 {
 		return apperr.Validation("参数校验失败", problems)
 	}
@@ -222,6 +235,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 		RegistryID:    strings.TrimSpace(target.RegistryID),
 		Image:         image,
 		Pipeline:      req.Pipeline,
+		Language:      language,
 		ApprovalChain: req.ApprovalChain,
 		GrayWeights:   req.GrayWeights,
 	}, actor)
@@ -263,19 +277,27 @@ func (h *Handler) pipelineScript(w http.ResponseWriter, r *http.Request) error {
 		return apperr.Validation("版本号需形如 v1.4.2 或 1.4.2", nil)
 	}
 
-	script, err := h.svc.PipelineScript(r.Context(), ScriptInput{
+	script, engine, err := h.svc.PipelineScript(r.Context(), ScriptInput{
 		ServiceID:   serviceID,
 		ServiceKey:  serviceKey,
 		ServiceName: serviceName,
-		Env:         env,
-		TargetType:  strings.TrimSpace(q.Get("targetType")),
-		Version:     version,
-		Branch:      strings.TrimSpace(q.Get("branch")),
-		Image:       strings.TrimSpace(q.Get("image")),
-		Namespace:   strings.TrimSpace(q.Get("namespace")),
-		Deployment:  strings.TrimSpace(q.Get("deployment")),
-		Container:   strings.TrimSpace(q.Get("container")),
-		HealthURL:   strings.TrimSpace(q.Get("healthUrl")),
+		// engine=jenkins 只影响预览出口：即使这个服务由平台内构建执行，
+		// 也让界面能看到同一套配置的 Jenkinsfile（不改真实执行路径）。
+		Engine: strings.TrimSpace(q.Get("engine")),
+		// 语言决定用哪套通用 Jenkinsfile（java/node/python/go/other）。
+		// 前端在下拉里改语言时还没保存，也要能立刻看到对应模板，所以允许调用方覆盖。
+		Runtime:    strings.TrimSpace(q.Get("language")),
+		Env:        env,
+		TargetType: strings.TrimSpace(q.Get("targetType")),
+		Version:    version,
+		Branch:     strings.TrimSpace(q.Get("branch")),
+		Image:      strings.TrimSpace(q.Get("image")),
+		// 自动版本模式下前端拿不到最终 tag，只传仓库地址（不含 tag）。
+		ImageRepo:  strings.TrimSpace(q.Get("imageRepo")),
+		Namespace:  strings.TrimSpace(q.Get("namespace")),
+		Deployment: strings.TrimSpace(q.Get("deployment")),
+		Container:  strings.TrimSpace(q.Get("container")),
+		HealthURL:  strings.TrimSpace(q.Get("healthUrl")),
 		// 制品类型与地址：jar / war 部署时由前端带过来，image 时留空。
 		ArtifactType: strings.TrimSpace(q.Get("artifactType")),
 		Artifact:     strings.TrimSpace(q.Get("artifact")),
@@ -286,7 +308,8 @@ func (h *Handler) pipelineScript(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"script": script})
+	// engine 让界面能直说「这段脚本是谁在跑」：jenkins 或 platform。
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"script": script, "engine": engine})
 	return nil
 }
 

@@ -80,6 +80,10 @@ type Row struct {
 	// Pipeline 是用户编辑过的 Jenkinsfile 快照。
 	// 空串表示「用平台默认生成」，非空则原样存档，下次发布继续沿用。
 	Pipeline string
+	// Language 是这条发布单选定的语言（java / node / python / go / other）。
+	// 空串表示历史数据，按服务目录的 runtime 解释；非空则以发布单为准，
+	// 这样同一次发布用哪套通用流水线模板是固定的、可复现的。
+	Language string
 	// ApprovalChain 是多级会签链的级名（JSON 数组，如 ["运营","运维","安全"]）。
 	// 空串或 "[]" 表示单级审批，行为与旧版完全一致。
 	ApprovalChain string
@@ -149,7 +153,7 @@ const selectRelease = `SELECT r.id, r.service_id, r.env, r.version, r.branch, r.
 	r.requested_by, r.requested_by_name, r.approved_by, r.approved_by_name, r.approved_at,
 	r.reject_reason, r.jenkins_build_no, r.failure_reason, r.started_at, r.finished_at,
 	r.created_at, r.updated_at, r.target_type, r.target_json, r.dry_run,
-	r.skip_build, r.registry_id, r.redeploy_from, r.image, r.pipeline,
+	r.skip_build, r.registry_id, r.redeploy_from, r.image, r.pipeline, r.language,
 	r.approval_chain, r.gray_weights, r.rollback_from, r.rollback_to_version,
 	s.name, s.service_key, s.jenkins_job
 	FROM releases r JOIN services s ON s.id = r.service_id`
@@ -171,7 +175,7 @@ func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
 		&row.RequestedBy, &row.RequestedByName, &approvedBy, &approvedByName, &approvedAt,
 		&rejectReason, &buildNo, &failureReason, &startedAt, &finishedAt,
 		&row.CreatedAt, &row.UpdatedAt, &row.TargetType, &targetJSON, &dryRun,
-		&skipBuild, &row.RegistryID, &row.RedeployFrom, &row.Image, &row.Pipeline,
+		&skipBuild, &row.RegistryID, &row.RedeployFrom, &row.Image, &row.Pipeline, &row.Language,
 		&approvalChain, &grayWeights, &rollbackFrom, &rollbackToVersion,
 		&row.ServiceName, &row.ServiceKey, &row.JenkinsJob,
 	)
@@ -278,14 +282,14 @@ func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, row Row) error {
 		requested_by, requested_by_name, approved_by, approved_by_name, approved_at,
 		reject_reason, jenkins_build_no, failure_reason, started_at, finished_at, created_at, updated_at,
 		target_type, target_json, dry_run, skip_build, registry_id, redeploy_from, image, pipeline,
-		approval_chain, gray_weights, rollback_from, rollback_to_version)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		language, approval_chain, gray_weights, rollback_from, rollback_to_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := tx.ExecContext(ctx, q,
 		row.ID, row.ServiceID, row.Env, row.Version, row.Branch, row.CommitSHA, row.Status,
 		row.RequestedBy, row.RequestedByName, row.CreatedAt, row.UpdatedAt,
 		row.TargetType, row.Target.JSON(), boolInt(row.DryRun),
 		boolInt(row.SkipBuild), row.RegistryID, row.RedeployFrom, row.Image, row.Pipeline,
-		row.ApprovalChain, row.GrayWeights, row.RollbackFrom, row.RollbackToVersion)
+		row.Language, row.ApprovalChain, row.GrayWeights, row.RollbackFrom, row.RollbackToVersion)
 	if err != nil {
 		return fmt.Errorf("写入发布单失败: %w", err)
 	}
