@@ -241,6 +241,29 @@ func (s *Service) UpdateWorkload(ctx context.Context, id, key, namespace, name s
 	return nil
 }
 
+// UpdateResourceForm 用图形化表单更新任意资源：前端只提交改动的字段，
+// 其余配置由服务端从实时对象保留（见 resource_form.go）。
+func (s *Service) UpdateResourceForm(ctx context.Context, id, key, namespace, name string, patch map[string]any, actor identity.User) error {
+	client, err := s.clientFor(ctx, id)
+	if err != nil {
+		return err
+	}
+	kind, err := s.resolveKind(ctx, client, id, key)
+	if err != nil {
+		return err
+	}
+	ns := resourceNamespace(kind, client, namespace)
+	if err := client.UpdateResourceForm(ctx, kind, ns, name, patch); err != nil {
+		if errors.Is(err, ErrResourceNotFound) {
+			return apperr.NotFound(kind.Kind + " " + qualifiedName(ns, name))
+		}
+		return apperr.Upstream("更新 "+kind.Kind+" 失败", err)
+	}
+	s.record(ctx, actor, "k8s.resource.update", id,
+		fmt.Sprintf("图形化更新 %s %s（集群 %s）", kind.Kind, qualifiedName(ns, name), id))
+	return nil
+}
+
 func (s *Service) DeleteResource(ctx context.Context, id, key, namespace, name string, actor identity.User) error {
 	client, err := s.clientFor(ctx, id)
 	if err != nil {

@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import PodTerminal from '@/components/PodTerminal.vue'
+import ResourceFormEditor from '@/components/k8s/ResourceFormEditor.vue'
+import { formModeOf } from '@/lib/k8sFormKinds'
 import { request } from '@/lib/api'
 import type { K8sCluster, K8sEvent, K8sResourceColumn, K8sResourceItem, K8sResourceKind, K8sResourceList, K8sSummary } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
@@ -24,6 +26,9 @@ const dialogVisible = ref(false)
 const editingId = ref('')
 const saving = ref(false)
 const testingId = ref('')
+const loadingConfig = ref(false)
+const draftTesting = ref(false)
+const draftResult = ref<{ ok: boolean; message: string } | null>(null)
 
 const form = reactive({
   name: '', description: '', apiServer: '', authType: 'token' as 'token' | 'kubeconfig',
@@ -50,17 +55,53 @@ watch(activeId, () => {
 
 function openCreate() {
   editingId.value = ''
+  draftResult.value = null
   Object.assign(form, { name: '', description: '', apiServer: '', authType: 'token', token: '', kubeconfig: '', caCert: '', skipTlsVerify: false, defaultNamespace: 'default', enabled: true })
   dialogVisible.value = true
 }
 
-function openEdit(row: K8sCluster) {
+async function openEdit(row: K8sCluster) {
   editingId.value = row.id
+  draftResult.value = null
   Object.assign(form, {
     name: row.name, description: row.description ?? '', apiServer: row.apiServer, authType: row.authType, token: '', kubeconfig: '',
     caCert: '', skipTlsVerify: row.skipTlsVerify, defaultNamespace: row.defaultNamespace, enabled: row.enabled,
   })
   dialogVisible.value = true
+  // kubeconfig 是整份长文本，只有管理员/运维能读取回显；token 仍不回显。
+  loadingConfig.value = true
+  try {
+    const res = await request<{ config: { kubeconfig: string; caCert: string } }>(`/api/k8s/${row.id}/config`)
+    if (editingId.value !== row.id) return
+    form.kubeconfig = res.config.kubeconfig ?? ''
+    form.caCert = res.config.caCert ?? ''
+  } catch (e) { toastError(e, t('k8s.loadConfigFailed')) }
+  finally { loadingConfig.value = false }
+}
+
+// 草稿测试：直接用弹窗里还没保存的值试连，失败原因先看清楚再决定是否保存。
+async function testDraftConnection() {
+  if (form.authType === 'token' && (!form.apiServer.trim() || (!editingId.value && !form.token.trim()))) {
+    ElMessage.warning(t('k8s.tokenRequired')); return
+  }
+  if (form.authType === 'kubeconfig' && !editingId.value && !form.kubeconfig.trim()) {
+    ElMessage.warning(t('k8s.kubeconfigRequired')); return
+  }
+  draftTesting.value = true
+  draftResult.value = null
+  try {
+    const res = await request<{ result: { ok: boolean; message: string; version: string; latencyMs: number } }>('/api/k8s/test', {
+      method: 'POST',
+      body: { ...form, clusterId: editingId.value },
+    })
+    draftResult.value = {
+      ok: res.result.ok,
+      message: res.result.ok
+        ? `${res.result.message} · ${res.result.version} · ${res.result.latencyMs}ms`
+        : res.result.message,
+    }
+  } catch (e) { toastError(e, t('k8s.testFailed')) }
+  finally { draftTesting.value = false }
 }
 
 async function saveCluster() {
@@ -525,8 +566,8 @@ function onRowClick(row: K8sResourceItem) {
 }
 
 function openDetail(row: K8sResourceItem, tab: 'overview' | 'form' | 'yaml' | 'events' = 'overview', autoEditYaml = false) {
-  // 没有 Pod 模板的资源类型没有表单，回退到概览。
-  if (tab === 'form' && !workloadEditable.value) tab = 'overview'
+  // 没有图形化表单的资源类型（CRD、events 等）回退到概览。
+  if (tab === 'form' && !formTabVisible.value) tab = 'overview'
   drawerItem.value = row
   drawerTab.value = tab
   drawerObject.value = null
@@ -536,7 +577,7 @@ function openDetail(row: K8sResourceItem, tab: 'overview' | 'form' | 'yaml' | 'e
   drawerEvents.value = []
   drawerVisible.value = true
   // 表单模式自己会拉对象，避免重复请求。
-  if (tab === 'form') void prepareWorkloadForm()
+  if (tab === 'form') void ensureFormLoaded()
   else loadObject()
   if (tab === 'yaml') {
     void loadYaml().then(() => {
@@ -547,9 +588,22 @@ function openDetail(row: K8sResourceItem, tab: 'overview' | 'form' | 'yaml' | 'e
 }
 
 /** 抽屉头部的「编辑」：直接切到图形化表单。 */
+/** 抽屉头部的「图形化编辑」：workload 走容器表单，其余可写类型走通用表单。 */
 function editWorkload() {
   drawerTab.value = 'form'
-  void prepareWorkloadForm()
+  void ensureFormLoaded()
+}
+
+/** 切到表单页时按形态加载：workload 填充容器表单，generic 只需实时对象。 */
+async function ensureFormLoaded() {
+  if (formMode.value === 'workload') await prepareWorkloadForm()
+  else await ensureDrawerObject()
+}
+
+/** 通用表单需要实时对象作为初始值；已有就不重复拉。 */
+async function ensureDrawerObject() {
+  if (!drawerItem.value || drawerObject.value) return
+  await loadObject()
 }
 
 /** 抽屉头部的「编辑 YAML」：切到 YAML 编辑器并直接进入编辑态。 */
@@ -560,7 +614,7 @@ async function editYaml() {
 }
 
 function onDrawerTab(name: string | number) {
-  if (name === 'form') void prepareWorkloadForm()
+  if (name === 'form') void ensureFormLoaded()
   if (name === 'yaml' && !yamlText.value) loadYaml()
   if (name === 'events' && !drawerEvents.value.length) loadEvents()
 }
@@ -663,6 +717,11 @@ const EDITABLE_WORKLOAD_KINDS = new Set([
   'replicationcontrollers', 'jobs', 'cronjobs',
 ])
 const workloadEditable = computed(() => EDITABLE_WORKLOAD_KINDS.has(activeKey.value))
+/** 当前资源类型的图形化编辑形态：workload 用本页表单，generic 用通用表单组件。 */
+const formMode = computed(() => formModeOf(activeKey.value))
+const formTabVisible = computed(() => formMode.value !== 'none')
+/** 能真正改字段的类型才给「编辑」按钮；readonly 类型（events/endpoints）只能看。 */
+const formEditable = computed(() => formMode.value === 'workload' || formMode.value === 'generic')
 const supportsReplicasEdit = computed(() =>
   ['deployments', 'statefulsets', 'replicasets', 'replicationcontrollers'].includes(activeKey.value))
 const isCronJob = computed(() => activeKey.value === 'cronjobs')
@@ -773,6 +832,31 @@ async function saveWorkloadForm() {
   } catch (e) {
     toastError(e, t('k8s.editSaveFailed'))
   } finally { workloadSaving.value = false }
+}
+
+// ── 通用资源图形化编辑 ──────────────────────────────────────
+// 除工作负载外的资源（Service / Ingress / ConfigMap / Secret / PVC / Node …）
+// 由 ResourceFormEditor 渲染按类型区分的表单，提交的是「改动字段的局部对象」，
+// 服务端合并到实时对象后再 PUT，未在表单里出现的字段原样保留。
+
+const resourceFormSaving = ref(false)
+
+async function saveResourceForm(patch: Record<string, any>) {
+  if (!drawerItem.value || !activeId.value) return
+  resourceFormSaving.value = true
+  try {
+    await request(
+      `/api/k8s/${activeId.value}/resources/${encodeURIComponent(activeKey.value)}/${encodeURIComponent(drawerItem.value.name)}/form?${objectParams(drawerItem.value)}`,
+      { method: 'PUT', body: patch },
+    )
+    ElMessage.success(t('k8s.editSaved'))
+    await loadObject()
+    refetchList()
+  } catch (e) {
+    toastError(e, t('k8s.editSaveFailed'))
+  } finally {
+    resourceFormSaving.value = false
+  }
 }
 
 // ── 新建资源 ─────────────────────────────────────────────────
@@ -1412,7 +1496,7 @@ async function copyText(text: string, successKey: string) {
                 <div class="row-actions" @click.stop>
                   <el-button size="small" class="op-btn btn-detail" @click="openDetail(row)">{{ t('k8s.details') }}</el-button>
                   <el-button
-                    v-if="workloadEditable && auth.canWrite"
+                    v-if="formEditable && auth.canWrite"
                     size="small"
                     class="op-btn btn-edit"
                     @click="openDetail(row, 'form')"
@@ -1423,7 +1507,6 @@ async function copyText(text: string, successKey: string) {
                     </el-button>
                     <template #dropdown>
                       <el-dropdown-menu>
-                        <el-dropdown-item v-if="workloadEditable" command="edit"><el-icon><EditPen /></el-icon>{{ t('k8s.editWorkload') }}</el-dropdown-item>
                         <el-dropdown-item command="yaml"><el-icon><Document /></el-icon>{{ t('k8s.editYaml') }}</el-dropdown-item>
                         <el-dropdown-item v-if="canScaleKind" command="scale"><el-icon><Operation /></el-icon>{{ t('k8s.scale') }}</el-dropdown-item>
                         <el-dropdown-item v-if="canRestartKind" command="restart"><el-icon><RefreshRight /></el-icon>{{ t('k8s.restart') }}</el-dropdown-item>
@@ -1454,9 +1537,9 @@ async function copyText(text: string, successKey: string) {
             <div class="tiny muted">{{ activeKind?.kind }} · {{ drawerItem?.namespace || t('k8s.allNamespaces') }}</div>
           </div>
           <el-tag :type="tagType(drawerItem?.statusType)" effect="plain">{{ drawerItem?.status }}</el-tag>
-          <div v-if="workloadEditable" class="drawer-head-actions">
+          <div v-if="formTabVisible" class="drawer-head-actions">
             <el-button size="small" type="primary" plain @click="editWorkload">
-              <el-icon><EditPen /></el-icon>{{ t('k8s.editWorkload') }}
+              <el-icon><EditPen /></el-icon>{{ t('k8s.editTab') }}
             </el-button>
             <el-button size="small" @click="editYaml">{{ t('k8s.editYaml') }}</el-button>
           </div>
@@ -1497,8 +1580,8 @@ async function copyText(text: string, successKey: string) {
           </div>
         </el-tab-pane>
 
-        <el-tab-pane v-if="workloadEditable" :label="t('k8s.editTab')" name="form">
-          <div v-loading="workloadLoading" class="workload-editor">
+        <el-tab-pane v-if="formTabVisible" :label="t('k8s.editTab')" name="form">
+          <div v-if="workloadEditable" v-loading="workloadLoading" class="workload-editor">
             <div class="workload-toolbar">
               <span class="tiny muted">{{ t('k8s.editHint') }}</span>
               <div class="yaml-actions">
@@ -1626,6 +1709,19 @@ async function copyText(text: string, successKey: string) {
               <div class="sub-title">{{ t('k8s.editArgs') }}</div>
               <el-input v-model="container.args" type="textarea" :rows="2" size="small" class="mono" :placeholder="t('k8s.editLinesHint')" />
             </div>
+          </div>
+
+          <ResourceFormEditor
+            v-else-if="formMode === 'generic'"
+            :kind="activeKind"
+            :object="drawerObject"
+            :saving="resourceFormSaving"
+            :can-write="auth.canWrite"
+            @save="saveResourceForm"
+          />
+
+          <div v-else class="tiny muted" style="padding: 16px">
+            {{ t('k8s.formReadonlyHint') }}
           </div>
         </el-tab-pane>
 
@@ -1930,10 +2026,23 @@ async function copyText(text: string, successKey: string) {
           <el-form-item :label="t('k8s.skipTls')"><el-switch v-model="form.skipTlsVerify" /></el-form-item>
         </div>
         <el-form-item :label="t('k8s.enable')"><el-switch v-model="form.enabled" /></el-form-item>
+        <el-alert
+          v-if="draftResult"
+          :type="draftResult.ok ? 'success' : 'error'"
+          :title="draftResult.message"
+          :closable="false"
+          show-icon
+          class="draft-result"
+        />
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ t('k8s.cancel') }}</el-button>
-        <el-button type="primary" :loading="saving" @click="saveCluster">{{ t('k8s.save') }}</el-button>
+        <div class="dialog-foot">
+          <el-button :loading="draftTesting" @click="testDraftConnection">{{ t('k8s.testConnection') }}</el-button>
+          <div class="dialog-actions">
+            <el-button @click="dialogVisible = false">{{ t('k8s.cancel') }}</el-button>
+            <el-button type="primary" :loading="saving" @click="saveCluster">{{ t('k8s.save') }}</el-button>
+          </div>
+        </div>
       </template>
     </el-dialog>
 
@@ -2331,6 +2440,8 @@ async function copyText(text: string, successKey: string) {
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .dialog-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dialog-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.draft-result { margin-top: 2px; }
+.draft-result :deep(.el-alert__title) { white-space: pre-wrap; line-height: 1.5; }
 
 .log-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .log-select { width: 190px; }

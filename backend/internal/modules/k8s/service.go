@@ -40,6 +40,18 @@ type TestResult struct {
 	CheckedAt string `json:"checkedAt"`
 }
 
+// ClusterConfigView 是编辑弹窗回显用的配置。
+// 只有 admin / operator 能读，且读取会写审计；列表接口仍然不回显任何凭据。
+type ClusterConfigView struct {
+	ID            string `json:"id"`
+	APIServer     string `json:"apiServer"`
+	AuthType      string `json:"authType"`
+	Kubeconfig    string `json:"kubeconfig"`
+	CACert        string `json:"caCert"`
+	HasToken      bool   `json:"hasToken"`
+	HasKubeconfig bool   `json:"hasKubeconfig"`
+}
+
 type ClusterInput struct {
 	Name             string
 	Description      string
@@ -118,6 +130,15 @@ func (s *Service) List(ctx context.Context) ([]ClusterView, error) {
 	}
 	out := make([]ClusterView, 0, len(rows))
 	for _, row := range rows {
+		// 早期 kubeconfig 认证的集群没有落 api_server，读取时从 kubeconfig 里解析一次，
+		// 列表和详情页就能显示真实地址，而不是“kubeconfig 内置地址”。
+		if row.AuthType == "kubeconfig" && strings.TrimSpace(row.APIServer) == "" {
+			if text, decErr := s.cipher.Decrypt(row.Kubeconfig); decErr == nil {
+				if server, parseErr := kubeconfigServer(text); parseErr == nil && server != "" {
+					row.APIServer = server
+				}
+			}
+		}
 		out = append(out, toView(row))
 	}
 	return out, nil
@@ -141,6 +162,12 @@ func (s *Service) Create(ctx context.Context, in ClusterInput, actor identity.Us
 	}
 	if in.AuthType == "kubeconfig" && strings.TrimSpace(in.Kubeconfig) == "" {
 		return ClusterView{}, apperr.Validation("kubeconfig 内容不能为空", nil)
+	}
+	// kubeconfig 自带 server 时以它为准：落库一份 api_server，列表和详情页才有真实地址可显示。
+	if in.AuthType == "kubeconfig" {
+		if server, parseErr := kubeconfigServer(in.Kubeconfig); parseErr == nil {
+			in.APIServer = server
+		}
 	}
 
 	token, err := s.cipher.Encrypt(in.Token)
@@ -208,6 +235,20 @@ func (s *Service) Update(ctx context.Context, id string, in ClusterInput, actor 
 			return ClusterView{}, apperr.Internal("加密 kubeconfig 失败", err)
 		}
 	}
+	// kubeconfig 认证的集群以内容里的 server 为准。
+	// 没有重新粘贴时，用已保存的 kubeconfig 回填 api_server，兼容早期没存地址的存量数据。
+	if row.AuthType == "kubeconfig" {
+		source := in.Kubeconfig
+		if strings.TrimSpace(source) == "" {
+			source, err = s.cipher.Decrypt(row.Kubeconfig)
+			if err != nil {
+				return ClusterView{}, apperr.Internal("解密 kubeconfig 失败，请重新录入", err)
+			}
+		}
+		if server, parseErr := kubeconfigServer(source); parseErr == nil && server != "" {
+			row.APIServer = server
+		}
+	}
 	if _, err := s.client(*row); err != nil {
 		return ClusterView{}, apperr.Validation("集群配置不合法: "+err.Error(), nil)
 	}
@@ -255,12 +296,123 @@ func (s *Service) Test(ctx context.Context, id string) (TestResult, error) {
 	result.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
 		_ = s.repo.MarkProbe(ctx, id, "failed", err.Error())
-		return TestResult{OK: false, Message: err.Error(), LatencyMS: result.LatencyMS, CheckedAt: result.CheckedAt}, nil
+		return TestResult{OK: false, Message: connectHint(err.Error()), LatencyMS: result.LatencyMS, CheckedAt: result.CheckedAt}, nil
 	}
 	_ = s.repo.MarkProbe(ctx, id, "ok", "")
 	result.OK = true
 	result.Message = "集群连接正常"
 	return result, nil
+}
+
+// Config 返回编辑表单需要回显的配置。kubeconfig 是整份长文本，不回显的话
+// 用户每次编辑都得重新粘贴；token 仍然只返回「是否已保存」，留空即不修改。
+func (s *Service) Config(ctx context.Context, id string, actor identity.User) (ClusterConfigView, error) {
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return ClusterConfigView{}, err
+	}
+	if row == nil {
+		return ClusterConfigView{}, apperr.NotFound("集群")
+	}
+	kubeconfig, err := s.cipher.Decrypt(row.Kubeconfig)
+	if err != nil {
+		return ClusterConfigView{}, apperr.Internal("解密 kubeconfig 失败，请重新录入", err)
+	}
+	out := ClusterConfigView{
+		ID: row.ID, APIServer: row.APIServer, AuthType: row.AuthType,
+		Kubeconfig: kubeconfig, CACert: row.CACert,
+		HasToken: row.Token != "", HasKubeconfig: strings.TrimSpace(kubeconfig) != "",
+	}
+	s.record(ctx, actor, "k8s.cluster.config.read", id, row.Name)
+	return out, nil
+}
+
+// TestDraft 用表单里还没保存的值试连：不落库、不更新 last_status。
+// 已保存的集群在凭据留空时会回退到库里的凭据，这样只改地址/跳过 TLS 也能先测再存。
+func (s *Service) TestDraft(ctx context.Context, in ClusterInput, clusterID string) (TestResult, error) {
+	effectiveAuth := defaultString(in.AuthType, "token")
+	row := ClusterRow{
+		AuthType:         effectiveAuth,
+		APIServer:        strings.TrimRight(strings.TrimSpace(in.APIServer), "/"),
+		Token:            strings.TrimSpace(in.Token),
+		Kubeconfig:       in.Kubeconfig,
+		CACert:           in.CACert,
+		SkipTLSVerify:    in.SkipTLSVerify,
+		DefaultNamespace: defaultString(in.DefaultNamespace, "default"),
+	}
+	if strings.TrimSpace(clusterID) != "" {
+		saved, err := s.repo.FindByID(ctx, clusterID)
+		if err != nil {
+			return TestResult{}, err
+		}
+		if saved == nil {
+			return TestResult{}, apperr.NotFound("集群")
+		}
+		// 认证方式没变时才回退旧凭据，避免「从 kubeconfig 切到 token」却拿旧 kubeconfig 去连。
+		if effectiveAuth == saved.AuthType {
+			if row.APIServer == "" {
+				row.APIServer = saved.APIServer
+			}
+			if row.Token == "" {
+				if row.Token, err = s.cipher.Decrypt(saved.Token); err != nil {
+					return TestResult{}, apperr.Internal("解密集群 Token 失败，请重新录入", err)
+				}
+			}
+			if strings.TrimSpace(row.Kubeconfig) == "" {
+				if row.Kubeconfig, err = s.cipher.Decrypt(saved.Kubeconfig); err != nil {
+					return TestResult{}, apperr.Internal("解密 kubeconfig 失败，请重新录入", err)
+				}
+			}
+			if row.CACert == "" {
+				row.CACert = saved.CACert
+			}
+		}
+	}
+	switch effectiveAuth {
+	case "token":
+		if row.APIServer == "" {
+			return TestResult{}, apperr.Validation("API Server 地址不能为空", nil)
+		}
+		if row.Token == "" {
+			return TestResult{}, apperr.Validation("ServiceAccount Token 不能为空", nil)
+		}
+	case "kubeconfig":
+		if strings.TrimSpace(row.Kubeconfig) == "" {
+			return TestResult{}, apperr.Validation("kubeconfig 内容不能为空", nil)
+		}
+	default:
+		return TestResult{}, apperr.Validation("认证方式只能是 token 或 kubeconfig", nil)
+	}
+
+	start := time.Now()
+	result := TestResult{CheckedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
+	client, err := NewClient(row, row.Token)
+	if err == nil {
+		result.Version, err = client.Ping(ctx)
+	}
+	result.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		result.Message = connectHint(err.Error())
+		return result, nil
+	}
+	result.OK = true
+	result.Message = "连接正常（配置尚未保存）"
+	return result, nil
+}
+
+// connectHint 针对容器里连宿主机 K8s 的常见坑，在原始错误后补一句可执行的建议。
+func connectHint(message string) string {
+	switch {
+	case strings.Contains(message, "EOF"),
+		strings.Contains(message, "connection reset by peer"),
+		strings.Contains(message, "connection refused"):
+		return message + "。如果平台运行在容器里，kubeconfig 里的 127.0.0.1、docker.hosts 这类宿主机别名在容器内不可达，请改成容器可达地址（如 https://host.docker.internal:26443）"
+	case strings.Contains(message, "x509"), strings.Contains(message, "certificate"):
+		return message + "。自签证书可在集群配置里打开「跳过 TLS 校验」，或把 CA 写进 kubeconfig 的 certificate-authority-data"
+	case strings.Contains(message, "timeout"), strings.Contains(message, "deadline exceeded"):
+		return message + "。请确认 API Server 地址与端口能从平台容器内访问"
+	}
+	return message
 }
 
 // Summary 是一次性拉取的大盘概览，前端集群详情页只要一个请求。

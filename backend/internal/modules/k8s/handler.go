@@ -8,6 +8,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/pcxx/ops-platform/internal/apperr"
 	"github.com/pcxx/ops-platform/internal/httpapi"
 	"github.com/pcxx/ops-platform/internal/identity"
 )
@@ -22,11 +23,14 @@ func (h *Handler) Routes() chi.Router {
 
 	r.Get("/", httpapi.Wrap(h.list))
 	r.With(write).Post("/", httpapi.Wrap(h.create))
+	// 草稿测试：用弹窗里还没保存的表单值试连，不落库。
+	r.With(write).Post("/test", httpapi.Wrap(h.testDraft))
 
 	r.Route("/{clusterID}", func(sub chi.Router) {
 		sub.Get("/summary", httpapi.Wrap(h.summary))
 		sub.Get("/options", httpapi.Wrap(h.options))
 		sub.Post("/test", httpapi.Wrap(h.test))
+		sub.With(write).Get("/config", httpapi.Wrap(h.config))
 		sub.With(write).Patch("/", httpapi.Wrap(h.update))
 		sub.With(write).Delete("/", httpapi.Wrap(h.remove))
 		sub.With(write).Post("/deployments/{deployment}/scale", httpapi.Wrap(h.scale))
@@ -46,6 +50,8 @@ func (h *Handler) Routes() chi.Router {
 		sub.With(write).Put("/resources/{kind}/{name}", httpapi.Wrap(h.updateResource))
 		// 图形化编辑工作负载：只改表单里的字段，其余配置由服务端从实时对象保留。
 		sub.With(write).Put("/resources/{kind}/{name}/workload", httpapi.Wrap(h.updateWorkload))
+		// 图形化编辑任意资源：前端提交改动字段（merge patch 语义），服务端合并后 PUT。
+		sub.With(write).Put("/resources/{kind}/{name}/form", httpapi.Wrap(h.updateResourceForm))
 		sub.With(write).Delete("/resources/{kind}/{name}", httpapi.Wrap(h.deleteResource))
 		sub.With(write).Post("/resources/{kind}/{name}/scale", httpapi.Wrap(h.scaleResource))
 		sub.With(write).Post("/resources/{kind}/{name}/restart", httpapi.Wrap(h.restartResource))
@@ -87,6 +93,12 @@ func decodeCluster(r *http.Request) (ClusterInput, error) {
 		return ClusterInput{}, err
 	}
 	return ClusterInput(in), nil
+}
+
+// draftTestRequest 是「草稿测试」的入参：表单字段 + 可选的已保存集群 ID。
+type draftTestRequest struct {
+	ClusterID string `json:"clusterId"`
+	clusterRequest
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
@@ -155,6 +167,29 @@ func (h *Handler) test(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"result": result})
+	return nil
+}
+
+func (h *Handler) testDraft(w http.ResponseWriter, r *http.Request) error {
+	var in draftTestRequest
+	if err := httpapi.DecodeJSON(r, &in); err != nil {
+		return err
+	}
+	result, err := h.svc.TestDraft(r.Context(), ClusterInput(in.clusterRequest), in.ClusterID)
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"result": result})
+	return nil
+}
+
+func (h *Handler) config(w http.ResponseWriter, r *http.Request) error {
+	actor, _ := httpapi.UserFrom(r.Context())
+	data, err := h.svc.Config(r.Context(), chi.URLParam(r, "clusterID"), actor)
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"config": data})
 	return nil
 }
 
@@ -333,6 +368,30 @@ func (h *Handler) updateWorkload(w http.ResponseWriter, r *http.Request) error {
 	actor, _ := httpapi.UserFrom(r.Context())
 	if err := h.svc.UpdateWorkload(r.Context(), chi.URLParam(r, "clusterID"), chi.URLParam(r, "kind"),
 		r.URL.Query().Get("namespace"), chi.URLParam(r, "name"), in.WorkloadForm, actor); err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
+}
+
+func (h *Handler) updateResourceForm(w http.ResponseWriter, r *http.Request) error {
+	var patch map[string]any
+	if err := httpapi.DecodeJSON(r, &patch); err != nil {
+		return err
+	}
+	// 这几类是请求体本身的问题，按 400 返回：包成上游错误会让前端以为是集群故障。
+	if len(patch) == 0 {
+		return apperr.Validation("没有需要更新的字段", nil)
+	}
+	if _, ok := patch["apiVersion"]; ok {
+		return apperr.Validation("图形化编辑不支持修改 apiVersion，请改用 YAML 编辑", nil)
+	}
+	if _, ok := patch["kind"]; ok {
+		return apperr.Validation("图形化编辑不支持修改 kind，请改用 YAML 编辑", nil)
+	}
+	actor, _ := httpapi.UserFrom(r.Context())
+	if err := h.svc.UpdateResourceForm(r.Context(), chi.URLParam(r, "clusterID"), chi.URLParam(r, "kind"),
+		r.URL.Query().Get("namespace"), chi.URLParam(r, "name"), patch, actor); err != nil {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})

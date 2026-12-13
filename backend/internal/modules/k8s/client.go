@@ -115,6 +115,28 @@ func resolveAuth(row ClusterRow, token string) (baseURL, bearer, caPEM, clientCe
 	return
 }
 
+// kubeconfigServer 解析当前 context 指向的 API Server 地址。
+// 列表页需要展示真实地址，而不是「kubeconfig 内置地址」这种占位文案。
+func kubeconfigServer(text string) (string, error) {
+	var cfg kubeConfig
+	if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {
+		return "", fmt.Errorf("kubeconfig 不是合法 YAML: %w", err)
+	}
+	clusterName := ""
+	for _, c := range cfg.Contexts {
+		if c.Name == cfg.CurrentContext || cfg.CurrentContext == "" {
+			clusterName = c.Context.Cluster
+			break
+		}
+	}
+	for _, c := range cfg.Clusters {
+		if c.Name == clusterName || clusterName == "" {
+			return strings.TrimRight(strings.TrimSpace(c.Cluster.Server), "/"), nil
+		}
+	}
+	return "", nil
+}
+
 type Client struct {
 	http             *httpx.Client
 	DefaultNamespace string
