@@ -539,7 +539,10 @@ func (s *Service) PushCredential(ctx context.Context, registryID string) (PushCr
 		return PushCredential{}, err
 	}
 	return PushCredential{
-		Host:     row.Host(),
+		// 必须用 PullHost（imageHost 优先）而不是 Host（url 的 IP）：
+		// 这里拿到的 Host 会成为 kaniko config.json 的 auths key，要和镜像地址
+		// 里的 registry 域名完全一致才能匹配上；配成 IP 就会匿名推送 → UNAUTHORIZED。
+		Host:     row.PullHost(),
 		Username: row.Username,
 		Password: password,
 		Insecure: row.InsecureTLS,
@@ -562,7 +565,12 @@ func (s *Service) PushCredentialFor(ctx context.Context, registryID, image strin
 		// 没有可用的默认仓库：把原始结果交回去（registry 不存在时 err 非空）。
 		return cred, err
 	}
-	if image != "" && !strings.HasPrefix(image, def.Host()+"/") {
+	// 归属判断必须用 PullHost（imageHost 优先）而不是 Host（只取 url）。
+	// 平台连仓库常用内网 IP（url=172.16.111.45:5000），但集群拉镜像用的是域名
+	// （imageHost=ctmc-nexus-01:5000）。拿 IP 前缀去比域名镜像必然不匹配，
+	// 结果是「默认仓库」被判成别的仓库，凭据与 insecure 标记一起被丢掉，
+	// Kaniko 遂以匿名 + HTTPS 推纯 HTTP 的 registry，报 HTTP response to HTTPS client。
+	if image != "" && !strings.HasPrefix(image, def.PullHost()+"/") {
 		return cred, nil
 	}
 	password, decErr := s.cipher.Decrypt(def.Password)
@@ -571,7 +579,7 @@ func (s *Service) PushCredentialFor(ctx context.Context, registryID, image strin
 	}
 
 	return PushCredential{
-		Host:     def.Host(),
+		Host:     def.PullHost(),
 		Username: def.Username,
 		Password: password,
 		Insecure: def.InsecureTLS,

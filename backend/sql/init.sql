@@ -561,4 +561,9 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
 (10, 'rename_build_step', '2026-12-11T00:00:00Z'),
 (11, 'monitor_datasource_kind', '2026-12-11T00:00:00Z'),
 (12, 'env_prd_dev_qas', '2026-12-11T00:00:00Z'),
-(13, 'audit_log_indexes', '2026-12-11T00:00:00Z');
+(13, 'audit_log_indexes', '2026-12-11T00:00:00Z'),
+-- 14~16 的结构已经直接写在本文件里（image_host、去掉 demo 列、releases.language），
+-- 记录版本是为了让启动时的自动迁移不重复执行这几步。
+(14, 'aiops_runs', '2026-12-13T00:00:00Z'),
+(15, 'remove_demo_registry', '2026-12-13T00:00:00Z'),
+(16, 'release_language', '2026-12-13T00:00:00Z');

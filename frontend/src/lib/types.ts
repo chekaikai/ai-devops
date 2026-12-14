@@ -68,12 +68,39 @@ export interface HostOverview {
   cached: boolean
 }
 
-export interface HostProbe {
+/** 单个 TCP 端口的探测结果，对应后端 hosts.TCPResult。 */
+export interface ProbePort {
   reachable: boolean
-  sshPort: { reachable: boolean; port: number; error?: string }
-  latencyMs?: number
-  error?: string
-  hostname?: string
+  port: number
+  error?: string | null
+}
+
+/**
+ * 「测试连通」结果，与后端 hosts.ProbeResult 一一对应。
+ *
+ * 注意：判定「连上了」不能只看端口——sshPort.reachable 只说明 22 端口开，
+ * 还要 sshError 为空（说明凭据正确、hostname 命令真的执行成功了）。
+ * 早期版本前端读的是顶层 reachable / latencyMs，后端已经不再返回这两个字段，
+ * 于是恒定显示「主机连接不上」，属于双方字段契约不一致。
+ */
+export interface HostProbe {
+  id: string
+  name: string
+  ip: string
+  sshPort: ProbePort
+  exporterPort: ProbePort
+  /** SSH 回读到的远端主机名，是「确实连到了这台机器」的证据。 */
+  remoteHostname?: string | null
+  /** 非空表示 SSH 链路有明确错误（端口不可达 / 凭据错误 / 命令失败）。 */
+  sshError?: string | null
+  checkedAt: string
+  /**
+   * 探测到的真实规格（登录后读远端 /etc/os-release、nproc、/proc/meminfo）。
+   * 后端会同步回写主机记录，所以探测一次就能纠正添加时手填的错值。
+   */
+  actualOs?: string
+  actualCpuCores?: number
+  actualMemMb?: number
 }
 
 export interface ServiceTarget {

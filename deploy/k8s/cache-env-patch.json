@@ -1,0 +1,6 @@
+{
+  "stringData": {
+    "BUILD_MAVEN_MIRROR": "http://172.16.111.45:8081/repository/maven-releases/",
+    "BUILD_CACHE_IMAGES": ""
+  }
+}

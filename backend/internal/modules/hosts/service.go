@@ -98,6 +98,11 @@ type ProbeResult struct {
 	SSHError       *string   `json:"sshError"`
 	ExporterPort   TCPResult `json:"exporterPort"`
 	CheckedAt      string    `json:"checkedAt"`
+	// 探测到的真实规格（登录成功后直接读远端机器的系统信息），
+	// 用来纠正「添加时手填 / 用了默认值」的规格，前端据此提示已同步。
+	ActualOS       string `json:"actualOs,omitempty"`
+	ActualCPUCores int    `json:"actualCpuCores,omitempty"`
+	ActualMemMB    int    `json:"actualMemMb,omitempty"`
 }
 
 // ── 输入 ────────────────────────────────────────────────────
@@ -488,13 +493,19 @@ func (s *Service) Probe(ctx context.Context, id string) (ProbeResult, error) {
 		probeStatus, probeErr = "failed", credErr.Error()
 	}
 	if probeStatus == "ok" {
-		out, execErr := connectivity.Exec(ctx, row.IP, creds, "hostname")
+		out, execErr := connectivity.Exec(ctx, row.IP, creds, probeFactsScript)
 		if execErr != nil {
 			probeStatus, probeErr = "failed", execErr.Error()
 		} else {
-			hostname := strings.TrimSpace(strings.Split(out, "\n")[0])
+			hostname, osName, cpuCores, memMB := parseFacts(out)
 			if hostname != "" {
 				result.RemoteHostname = &hostname
+			}
+			result.ActualOS, result.ActualCPUCores, result.ActualMemMB = osName, cpuCores, memMB
+			// 回写真实规格：列表页直接显示数据库值，探测一次就纠正了手填的错值。
+			// 回写失败不影响探测结论，只记日志。
+			if err := s.repo.UpdateFacts(ctx, row.ID, osName, cpuCores, memMB); err != nil {
+				slog.Warn("回写主机实际规格失败", "host", row.ID, "err", err)
 			}
 		}
 	}
@@ -507,6 +518,47 @@ func (s *Service) Probe(ctx context.Context, id string) (ProbeResult, error) {
 	}
 
 	return result, nil
+}
+
+// probeFactsScript 在远端一次性取回「这台机器到底是什么」：
+// 主机名、发行版、CPU 核数、物理内存。
+//
+// 直接用 /etc/os-release 与 /proc，不依赖 lsb_release / hostnamectl 是否存在，
+// 也不假设发行版是 Ubuntu——国产化环境（openEuler、麒麟等）同样适用。
+// 每行都用 KEY=VALUE 输出，缺少某一项不影响其它项解析。
+const probeFactsScript = `echo "HOST=$(hostname 2>/dev/null)"
+if [ -r /etc/os-release ]; then . /etc/os-release 2>/dev/null; echo "OS=${PRETTY_NAME:-$NAME}"; fi
+echo "CPU=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)"
+awk '/^MemTotal:/{printf "MEM=%d\n", $2/1024}' /proc/meminfo 2>/dev/null`
+
+// parseFacts 解析 probeFactsScript 的输出。
+// 缺失或非法的字段返回零值，由调用方决定是否回写（零值一律不覆盖已有数据）。
+func parseFacts(out string) (hostname, osName string, cpuCores, memMB int) {
+	for _, line := range strings.Split(out, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		switch key {
+		case "HOST":
+			hostname = value
+		case "OS":
+			osName = value
+		case "CPU":
+			if n, err := strconv.Atoi(value); err == nil && n > 0 {
+				cpuCores = n
+			}
+		case "MEM":
+			if n, err := strconv.Atoi(value); err == nil && n > 0 {
+				memMB = n
+			}
+		}
+	}
+	return hostname, osName, cpuCores, memMB
 }
 
 // TerminalTarget 是终端连接需要的目标信息。

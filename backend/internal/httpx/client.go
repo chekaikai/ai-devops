@@ -19,9 +19,43 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
+
+// sensitiveQuery 匹配会出现在 URL 查询串里的凭据参数。
+//
+// Gitee 的 access_token 就是查询参数，而 http.Client 在请求失败时返回的
+// *url.Error 会把完整 URL（含令牌）拼进错误文本，一路传到界面提示与访问日志。
+// 出错恰恰是最常见的对外可见时刻，所以这里统一做脱敏。
+var sensitiveQuery = regexp.MustCompile(`(?i)\b(access_token|private_token|token|api_key|apikey|secret|password|pwd)=([^&\s"'#]+)`)
+
+// redactURL 把 URL 里的凭据参数值替换成 ***。
+func redactURL(raw string) string {
+	return sensitiveQuery.ReplaceAllString(raw, "${1}=***")
+}
+
+// redactedError 保留原始错误链（errors.Is / net.Error / 超时判定都还能用），
+// 只改 Error() 文本，把凭据遮掉。
+type redactedError struct{ err error }
+
+func (e redactedError) Error() string { return redactURL(e.err.Error()) }
+func (e redactedError) Unwrap() error { return e.err }
+
+// proxyForExternal 只让「带点的域名」走环境变量里的出网代理。
+//
+// 部署在无外网网段时，HTTPS_PROXY 会指向一台可出网的跳板机。但内网短名
+// （tims-iotstage-node-04、ctmc-nexus-01 这类）只在内网 DNS 里存在，交给
+// 代理只会被拒：CONNECT 目标端口通常不在代理白名单里，直接回 403。
+// 所以短名一律直连；带点的域名与 IP 仍交给 ProxyFromEnvironment，
+// 由 NO_PROXY（支持 CIDR）决定哪些内网网段也要直连。
+func proxyForExternal(req *http.Request) (*url.URL, error) {
+	if host := req.URL.Hostname(); host != "" && !strings.Contains(host, ".") {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
 
 // Options 描述一次连接所需的静态配置。Secret 类字段只在内存中使用，绝不写日志。
 type Options struct {
@@ -38,6 +72,12 @@ type Options struct {
 	Headers       map[string]string
 	// MaxBodyBytes 限制响应体大小，避免一个几 GB 的日志把内存打爆。
 	MaxBodyBytes int64
+	// DisableProxy 强制直连，忽略 HTTP_PROXY / HTTPS_PROXY。
+	//
+	// 被管理的 K8s 集群 API、内网 Prometheus 这类「本身就在内网」的目标
+	// 必须直连：内网地址绝大多数只在内网 DNS 里能解析，交给出网代理
+	// 只会得到 403（CONNECT 端口不在白名单）或解析失败。
+	DisableProxy bool
 }
 
 // Client 绑定一个 baseURL 与一套鉴权配置，可并发使用。
@@ -107,7 +147,19 @@ func New(rawBase string, opts Options) (*Client, error) {
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if opts.DisableProxy {
+		proxyFn = nil // 显式直连：托管的内网集群 API 不能绕出网代理
+	} else {
+		proxyFn = proxyForExternal
+	}
+
 	transport := &http.Transport{
+		// 内网部署常见场景：集群节点无外网，只有一台构建机可出网，
+		// 通过 HTTP_PROXY / HTTPS_PROXY 指向该机的正向代理。
+		// 自定义 Transport 不会自动读环境变量，必须显式挂上。
+		// 内网地址（IP 网段走 NO_PROXY、短名走 proxyForExternal）一律直连。
+		Proxy:               proxyFn,
 		TLSClientConfig:     tlsConfig,
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 8,
@@ -199,7 +251,7 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, payload
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求 %s 失败: %w", c.base+path, err)
+		return nil, fmt.Errorf("请求 %s 失败: %w", redactURL(c.base+path), redactedError{err})
 	}
 	defer func() { _ = resp.Body.Close() }()
 

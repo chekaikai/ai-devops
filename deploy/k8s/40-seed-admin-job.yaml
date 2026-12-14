@@ -1,0 +1,38 @@
+# 首次部署创建平台管理员（库里已有账号时会直接跳过，可重复执行）。
+# 用法：kubectl -n ai-devops apply -f 40-seed-admin-job.yaml
+# 执行完可删除：kubectl -n ai-devops delete job seed-admin
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seed-admin
+  namespace: ai-devops
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: ai-devops-seed-admin
+    spec:
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: nexus-cred
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: seed-admin
+          image: ctmc-nexus-01:5000/ops-platform/ai-devops-backend:v1
+          imagePullPolicy: Always
+          command: ["/app/seed-admin"]
+          envFrom:
+            - secretRef:
+                name: ops-platform-env
+          env:
+            - name: BOOTSTRAP_ADMIN_EMAIL
+              value: "admin@pcxx.local"
+            - name: BOOTSTRAP_ADMIN_NAME
+              value: "平台管理员"
+            - name: BOOTSTRAP_ADMIN_PASSWORD
+              value: "Admin@12345"

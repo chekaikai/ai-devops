@@ -1,0 +1,12 @@
+# 制品目录（jar/war 落盘，容器重建不丢）
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ops-platform-artifacts
+  namespace: ai-devops
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: nfs-storage
+  resources:
+    requests:
+      storage: 10Gi

@@ -55,11 +55,12 @@ const dialogVisible = ref(false)
 const editing = ref<Host | null>(null)
 const saving = ref(false)
 
+// 规格（OS / CPU / 内存）不在这里猜：留空，添加后点「探测」由后端读远端真实值并回写。
 const blankForm = () => ({
   name: '',
   ip: '',
   env: '',
-  os: 'Ubuntu 22.04',
+  os: '',
   agentVersion: 'v1.4.0',
   status: 'online',
   sshUser: 'root',
@@ -158,15 +159,45 @@ async function remove(host: Host) {
 const probing = ref<string | null>(null)
 const probeResult = reactive<Record<string, HostProbe>>({})
 
+/** SSH 是否真的连上了：端口通只是第一步，sshError 为空才说明凭据与命令都正常。 */
+function sshOk(result: HostProbe) {
+  return Boolean(result.sshPort?.reachable) && !result.sshError
+}
+
+/** 内存 MB → GB。保留一位小数并去掉多余的 .0：
+ *  /proc/meminfo 的 MemTotal 会小于标称值（8G 机器通常 7.2~7.4G），
+ *  直接四舍五入成「7G」会让人误判机器规格。 */
+function memGb(memMb: number) {
+  return (memMb / 1024).toFixed(1).replace(/\.0$/, '')
+}
+
+/** 把探测到的真实规格拼成「4C / 8G · openEuler ...」；一项都没有时返回空串。 */
+function specText(cpu?: number, memMb?: number, os?: string) {
+  const parts: string[] = []
+  if (cpu && cpu > 0) parts.push(`${cpu}C`)
+  if (memMb && memMb > 0) parts.push(`${memGb(memMb)}G`)
+  const cores = parts.join(' / ')
+  return [cores, os].filter(Boolean).join(' · ')
+}
+
 async function probe(host: Host) {
   probing.value = host.id
   try {
     const result = await request<HostProbe>(`/api/hosts/${host.id}/probe`)
     probeResult[host.id] = result
-    if (result.reachable && result.sshPort.reachable) {
-      ElMessage.success(`${t('hosts.sshReachable')}${result.latencyMs ? `（${result.latencyMs}ms）` : ''}`)
+    if (sshOk(result)) {
+      const target = result.remoteHostname ? `：${result.remoteHostname}` : ''
+      // 后端已把实际规格回写到主机记录，这里刷新列表让「规格」列立刻变真值。
+      const spec = specText(result.actualCpuCores, result.actualMemMb, result.actualOs)
+      if (spec) {
+        ElMessage.success(`${t('hosts.sshReachable')}${target}（${t('hosts.specSynced')}：${spec}）`)
+        void queryClient.invalidateQueries({ queryKey: ['hosts'] })
+      } else {
+        ElMessage.success(`${t('hosts.sshReachable')}${target}`)
+      }
     } else {
-      ElMessage.warning(t('hosts.probeUnreachable'))
+      // 把后端给出的具体原因透出来，而不是笼统一句「连接不上」。
+      ElMessage.warning(result.sshError || t('hosts.probeUnreachable'))
     }
   } catch (e) {
     toastError(e, t('hosts.probeFailed'))
@@ -257,8 +288,8 @@ function barColor(value: number) {
 
         <el-table-column :label="t('hosts.colSpec')" width="120">
           <template #default="{ row }">
-            <span class="tiny">{{ row.cpuCores }}C / {{ Math.round(row.memMb / 1024) }}G</span>
-            <div class="tiny muted">{{ row.os }}</div>
+            <span class="tiny" :title="specText(row.cpuCores, row.memMb, row.os)">{{ row.cpuCores > 0 ? `${row.cpuCores}C / ${memGb(row.memMb)}G` : t('hosts.specPending') }}</span>
+            <div class="tiny muted" :title="row.os">{{ row.os || t('hosts.specPending') }}</div>
           </template>
         </el-table-column>
 
@@ -385,10 +416,16 @@ function barColor(value: number) {
         <div class="panel-title" style="padding: 0 0 10px">{{ t('hosts.probeResults') }}</div>
         <div v-for="(result, id) in probeResult" :key="id" class="probe-item">
           <span class="mono tiny">{{ hosts.find((h) => h.id === id)?.name ?? id }}</span>
-          <el-tag :type="result.reachable && result.sshPort.reachable ? 'success' : 'danger'" size="small">
-            {{ result.reachable && result.sshPort.reachable ? t('hosts.sshReachable') : t('hosts.probeUnreachable') }}
+          <el-tag :type="sshOk(result) ? 'success' : 'danger'" size="small">
+            {{ sshOk(result) ? t('hosts.sshReachable') : t('hosts.probeUnreachable') }}
           </el-tag>
-          <span v-if="result.latencyMs" class="tiny muted">{{ result.latencyMs }}ms</span>
+          <!-- 连通时展示远端主机名（证明连的就是这台机器）；失败时展示具体原因 -->
+          <span v-if="sshOk(result) && result.remoteHostname" class="tiny muted">{{ result.remoteHostname }}</span>
+          <span v-else-if="result.sshError" class="tiny muted">{{ result.sshError }}</span>
+          <!-- 9100 只影响 node_exporter 拉取；SSH 直连采集用不到，标灰不当失败处理 -->
+          <span v-if="!result.exporterPort?.reachable" class="tiny muted" :title="t('hosts.exporterHint')">
+            {{ t('hosts.exporterClosed') }}
+          </span>
         </div>
       </div>
     </div>

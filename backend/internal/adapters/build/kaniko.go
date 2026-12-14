@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -24,6 +25,219 @@ import (
 
 // KubeResolver 按集群 ID 返回 K8s 客户端与集群名。
 type KubeResolver func(ctx context.Context, clusterID string) (*k8s.Client, string, error)
+
+// proxyEnv 从当前进程环境变量里挑选出出网代理配置，注入构建 Job 容器。
+//
+// 集群节点通常没有外网，只有一台构建机（如 172.16.111.41 的 squid）可出网。
+// 后端 Pod 通过 HTTP_PROXY / HTTPS_PROXY 走代理访问 Gitee / 镜像源，
+// 构建 Job 是独立 Pod，不会继承这些变量，必须显式写入每个容器，
+// 否则 git clone 和拉基础镜像都会 i/o timeout。
+func proxyEnv() []map[string]any {
+	out := make([]map[string]any, 0, 4)
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if v := os.Getenv(k); v != "" {
+			out = append(out, map[string]any{"name": k, "value": v})
+		}
+	}
+	return out
+}
+
+// javaProxyOpts 把出网代理翻译成 JVM 系统属性（-D 形式），供 JAVA_TOOL_OPTIONS 使用。
+// JVM 不读 HTTP_PROXY/HTTPS_PROXY 环境变量，只有显式 -Dhttp.proxyHost 才生效；
+// node/npm 会读环境变量（无需处理），go 编译器走 GOPROXY（由 compileSteps 组装）。
+func javaProxyOpts() string {
+	opts := make([]string, 0, 4)
+	host, port := proxyHostPort(os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy"))
+	if host == "" {
+		host, port = proxyHostPort(os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy"))
+	}
+	if host != "" {
+		opts = append(opts,
+			"-Dhttp.proxyHost="+host, "-Dhttp.proxyPort="+port,
+			"-Dhttps.proxyHost="+host, "-Dhttps.proxyPort="+port,
+		)
+	}
+	if no := os.Getenv("NO_PROXY"); no != "" {
+		opts = append(opts, "-Dhttp.nonProxyHosts="+javaNonProxy(no))
+	}
+	return strings.Join(opts, " ")
+}
+
+// proxyHostPort 从 "http://host:port" 形式的代理地址中拆出 host 与 port。
+// 返回 host, port（port 无显式值时给 "80"）。
+func proxyHostPort(raw, rawLower string) (host, port string) {
+	v := raw
+	if v == "" {
+		v = rawLower
+	}
+	if v == "" {
+		return "", ""
+	}
+	v = strings.TrimPrefix(v, "http://")
+	v = strings.TrimPrefix(v, "https://")
+	if i := strings.IndexByte(v, '/'); i >= 0 {
+		v = v[:i]
+	}
+	if i := strings.IndexByte(v, ':'); i >= 0 {
+		return v[:i], v[i+1:]
+	}
+	return v, "80"
+}
+
+// javaNonProxy 把 NO_PROXY 的 CIDR/逗号列表转成 JVM 可识别的 "host|host" 形式。
+// JVM 不支持 CIDR，只支持精确 host / 通配符 *；这里保留原值并转 | 分隔。
+func javaNonProxy(no string) string {
+	parts := make([]string, 0, 8)
+	for _, p := range strings.Split(no, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, "|")
+}
+
+// mavenSettingsPrologue 生成一段 shell：在编译前把代理写进 Maven 的 settings.xml。
+//
+// Maven 3.9 的 maven-resolver 传输层不读 JVM 系统代理属性（-Dhttp.proxyHost 无效），
+// 只认 settings.xml 的 <proxies> 配置。集群无外网时必须先把代理落到
+// 一个固定可写路径，否则依赖下载仍会直连超时。
+//
+// 两个坑都要绕开，实测踩过：
+//  1. <proxy> 按 protocol 与目标请求匹配：只写 http 条目时，https 请求（aliyun、
+//     central 都是 https）匹配不到代理，会直接连出去直到 Connect timed out。
+//     必须 http、https 各写一条。
+//  2. 写 $HOME/.m2/settings.xml 依赖容器里 HOME 的值；镜像不同 HOME 可能为空或
+//     不可写，静默失败后 pvn 照样直连。所以写到共享 workspace 下的固定路径，
+//     由 compile 容器的 MAVEN_ARGS 显式 -s 指定，路径一定可写且不依赖 HOME。
+//
+// 代理地址从后端进程环境变量取（与 proxyEnv 同源）；没有代理时返回空字符串。
+// 依赖回落仓库模板：内网 nexus 缺构件时再去公网取，URL 由 BUILD_MAVEN_FALLBACK 指定。
+const mavenFallbackProfileTmpl = `  <profiles>
+    <profile>
+      <id>fallback-remote</id>
+      <repositories>
+        <repository>
+          <id>fallback-remote</id>
+          <url>%s</url>
+          <releases><enabled>true</enabled></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+      </repositories>
+      <pluginRepositories>
+        <pluginRepository>
+          <id>fallback-remote</id>
+          <url>%s</url>
+          <releases><enabled>true</enabled></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </pluginRepository>
+      </pluginRepositories>
+    </profile>
+  </profiles>
+  <activeProfiles>
+    <activeProfile>fallback-remote</activeProfile>
+  </activeProfiles>
+`
+
+// hostOnly 从仓库地址取主机名（去掉协议、路径和端口），用于 nonProxyHosts。
+func hostOnly(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "https://"), "http://")
+	s = strings.SplitN(s, "/", 2)[0]
+	return strings.SplitN(s, ":", 2)[0]
+}
+
+func mavenSettingsPrologue() string {
+	mirror := strings.TrimSpace(os.Getenv("BUILD_MAVEN_MIRROR"))
+
+	host, port := proxyHostPort(os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy"))
+	if host == "" {
+		host, port = proxyHostPort(os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy"))
+	}
+	// 既没有内网仓库镜像也没有出网代理时不用生成配置文件，保持直连行为。
+	if host == "" && mirror == "" {
+		return ""
+	}
+
+	nonProxy := javaNonProxy(os.Getenv("NO_PROXY"))
+	if mirrorHost := hostOnly(mirror); mirrorHost != "" && !strings.Contains(nonProxy, mirrorHost) {
+		// 内网仓库必须绕过代理：经 squid 转发一圈只会更慢，且 squid 只允许 443。
+		if nonProxy != "" {
+			nonProxy += "|"
+		}
+		nonProxy += mirrorHost
+	}
+
+	var b strings.Builder
+	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+	b.WriteString("<settings xmlns=\"http://maven.apache.org/SETTINGS/1.0.0\">\n")
+
+	if mirror != "" {
+		// 依赖优先走内网 nexus（已预热的构件 + 增量缓存），取不到再回落到 aliyun。
+		fmt.Fprintf(&b, `  <mirrors>
+    <mirror>
+      <id>internal-nexus</id>
+      <mirrorOf>central</mirrorOf>
+      <url>%s</url>
+    </mirror>
+  </mirrors>
+`, mirror)
+	}
+
+	if host != "" {
+		proxyEntry := func(protocol string) string {
+			return fmt.Sprintf(`    <proxy>
+      <id>build-squid-%s</id>
+      <active>true</active>
+      <protocol>%s</protocol>
+      <host>%s</host>
+      <port>%s</port>
+      <nonProxyHosts>%s</nonProxyHosts>
+    </proxy>
+`, protocol, protocol, host, port, nonProxy)
+		}
+		b.WriteString("  <proxies>\n")
+		b.WriteString(proxyEntry("http"))
+		b.WriteString(proxyEntry("https"))
+		b.WriteString("  </proxies>\n")
+	}
+
+	if mirror != "" {
+		// 默认只走内网 nexus（实测全套依赖 4 秒完成）。公网回落默认关闭：
+		// 集群本来无外网，探公网只会白等几秒；真缺构件时构建会直接报
+		// not found，便于按提示补传，而不是静默去外网拉。
+		// 需要兜底时把 BUILD_MAVEN_FALLBACK 设成一个可访问的仓库地址即可。
+		if fallback := strings.TrimSpace(os.Getenv("BUILD_MAVEN_FALLBACK")); fallback != "" {
+			fmt.Fprintf(&b, mavenFallbackProfileTmpl, fallback, fallback)
+		}
+	}
+	b.WriteString("</settings>\n")
+
+	return fmt.Sprintf("cat > %s <<'EOF'\n%sEOF\n", mavenSettingsPath, b.String())
+}
+
+// mavenSettingsPath 是 compile 容器里生成 settings.xml 的位置。
+// 放在 workspace（emptyDir，所有 initContainer 共享且可写）下，不依赖 HOME。
+const mavenSettingsPath = "/workspace/.mvn-proxy-settings.xml"
+
+// mavenArgs 返回要写进 MAVEN_ARGS 的启动参数。
+//
+// 只要生成了 settings.xml（有内网仓库镜像或出网代理）就要 -s 指向它；
+// 两者都没有时返回空值，避免给离线/直连环境强塞一个用不上的配置文件。
+func mavenArgs() string {
+	if strings.TrimSpace(os.Getenv("BUILD_MAVEN_MIRROR")) != "" {
+		return "-s " + mavenSettingsPath
+	}
+	host, _ := proxyHostPort(os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy"))
+	if host == "" {
+		host, _ = proxyHostPort(os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy"))
+	}
+	if host == "" {
+		return ""
+	}
+	return "-s " + mavenSettingsPath
+}
 
 // Kaniko 是平台内构建引擎，通过 K8s Job 跑 Kaniko。
 // 代码源、分支、凭据、构建参数已由组装层在创建 BuildSpec 时填好，
@@ -83,7 +297,11 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 		return fmt.Errorf("连接构建集群失败：%w", err)
 	}
 
-	jobName := fmt.Sprintf("build-%s", sanitizeName(spec.Destination))
+	// Job 名必须带唯一后缀。构建失败时 Job/Pod 常会留在集群里（便于事后捞日志），
+	// 而 K8s 不允许同名 Job 并存：下一次发布就会在「创建 Job」这步直接失败，
+	// 报一句「同名构建可能正在运行」，把真正原因（上一轮失败残留）盖掉。
+	// 日志仍按发布单归档，不依赖 Job 名追溯，加随机后缀不影响可读性。
+	jobName := fmt.Sprintf("build-%s-%s", sanitizeName(spec.Destination), uuid.NewString()[:6])
 	buildNS := k.namespace
 	if spec.BuildNamespace != "" {
 		buildNS = spec.BuildNamespace
@@ -158,6 +376,9 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 		// 必须把 initContainer 的日志补出来，否则用户只看到「构建失败」无从排查。
 		if streamed == 0 {
 			initNames := []string{"clone"}
+			if strings.TrimSpace(spec.CacheImage) != "" {
+				initNames = append(initNames, "deps")
+			}
 			if len(spec.BuildCommands) > 0 {
 				initNames = append(initNames, "compile")
 			}
@@ -203,6 +424,7 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 		"imagePullPolicy": "IfNotPresent",
 		"command":         []string{"/bin/sh", "-c"},
 		"args":            []string{cloneCmd},
+		"env":             proxyEnv(),
 		"volumeMounts":    []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
 	}}
 
@@ -214,18 +436,49 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 		if strings.TrimSpace(spec.BuildImage) == "" {
 			return k8s.JobSpec{}, fmt.Errorf("平台内构建失败：配置了编译步骤但没指定编译镜像（BuildImage）")
 		}
+		// initContainer：依赖缓存预热（可选，先于 compile 执行）。
+		// 平台内构建每次都是全新 Pod，工作区 .m2 是空的，mvn 得把插件和依赖整套
+		// 重新下载（实测 3 分半，占整条流水线 87% 的时间）。从内网缓存镜像把现成的
+		// .m2 拷进工作区即可命中本地仓库；缓存里没有的新依赖仍会在线补齐，不影响正确性。
+		if cacheImage := strings.TrimSpace(spec.CacheImage); cacheImage != "" {
+			initContainers = append(initContainers, map[string]any{
+				"name":            "deps",
+				"image":           cacheImage,
+				"imagePullPolicy": "IfNotPresent",
+				"command":         []string{"/bin/sh", "-c"},
+				"args": []string{
+					"mkdir -p /workspace/.m2 && " +
+						"if [ -d /m2 ]; then cp -a /m2/. /workspace/.m2/ && echo \"已导入依赖缓存\"; " +
+						"else echo \"缓存镜像无 /m2，跳过\"; fi",
+				},
+				"volumeMounts": []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
+			})
+		}
+
+		// Maven 3.9 的 maven-resolver 传输层不读 JVM 系统代理属性（-Dhttp.proxyHost 无效），
+		// 只认 settings.xml 的 <proxies>。集群无外网时必须在编译前生成一份带代理的
+		// settings.xml（写 workspace 固定路径，见 mavenSettingsPrologue），
+		// 否则依赖下载仍会直连超时。没有代理时 prologue 为空，行为不变。
+		prologue := mavenSettingsPrologue()
+		compileCmd := prologue + strings.Join(spec.BuildCommands, " && ")
 		initContainers = append(initContainers, map[string]any{
 			"name":            "compile",
 			"image":           spec.BuildImage,
 			"imagePullPolicy": "IfNotPresent",
 			"command":         []string{"/bin/sh", "-c"},
-			"args":            []string{strings.Join(spec.BuildCommands, " && ")},
+			"args":            []string{compileCmd},
 			// Maven 默认把依赖下载到 $HOME/.m2；容器里 HOME 不一定有值，
 			// 显式给一个可写目录，避免 mvn 在只读路径上失败。
-			"env": []map[string]any{
+			"env": append(proxyEnv(), []map[string]any{
 				{"name": "HOME", "value": "/root"},
 				{"name": "MAVEN_OPTS", "value": "-Dmaven.repo.local=/workspace/.m2"},
-			},
+				// JVM 不读 HTTP_PROXY 环境变量：mvn 下载依赖走 aliyun/central 时
+				// 必须显式注入 -Dhttp(s).proxyHost/Port，否则集群无外网会 Connect timed out。
+				{"name": "JAVA_TOOL_OPTIONS", "value": javaProxyOpts()},
+				// MAVEN_ARGS 由 mvn 3.9 自动拼到命令行前面，与用户命令里的 -s 互不干扰；
+				// 这样不必改各语言的编译命令，也能让 mvn 读到带代理的 settings.xml。
+				{"name": "MAVEN_ARGS", "value": mavenArgs()},
+			}...),
 			"volumeMounts": []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
 			"workingDir":   "/workspace",
 		})
@@ -245,7 +498,11 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 		"--image-download-retry=3",
 	}
 	if spec.RegistryInsecure {
-		kanikoArgs = append(kanikoArgs, "--insecure")
+		// Kaniko 的 push / pull 是两个独立开关，纯 HTTP 的内网 registry 两个都要开：
+		//   --insecure      推送时允许 http（否则 push 阶段报 server gave HTTP response to HTTPS client）
+		//   --insecure-pull 拉取基础镜像时允许 http（Dockerfile 的 FROM 走这条路，
+		//                   只开 --insecure 时会在 Retrieving image manifest 处失败）
+		kanikoArgs = append(kanikoArgs, "--insecure", "--insecure-pull")
 	}
 	for _, mirror := range k.mirrors {
 		kanikoArgs = append(kanikoArgs, "--registry-mirror="+mirror)
@@ -265,6 +522,7 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 		"image":           k.kanikoImage,
 		"imagePullPolicy": "IfNotPresent",
 		"args":            kanikoArgs,
+		"env":             proxyEnv(),
 		"volumeMounts":    mainMounts,
 	}
 
@@ -480,8 +738,9 @@ func sanitizeName(s string) string {
 		}
 	}
 	out := strings.Trim(b.String(), "-")
-	if len(out) > 52 {
-		out = out[:52]
+	// 留出 "build-" 前缀与 6 位随机后缀的空间（K8s 名称上限 63）。
+	if len(out) > 45 {
+		out = out[:45]
 	}
 	if out == "" {
 		out = "build-" + uuid.NewString()[:8]

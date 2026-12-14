@@ -26,6 +26,11 @@ type Auth struct {
 	AccessTTL      time.Duration
 	RefreshTTLDays int
 	RefreshCookie  string
+	// CookieSecure 决定 refresh cookie 是否带 Secure 标志：auto | true | false。
+	// auto 跟随 APP_ENV（production 视为 https 部署）。
+	// 纯 HTTP 入口（如 http://ip:nodeport）必须显式设为 false，
+	// 否则浏览器会丢弃带 Secure 的 cookie，刷新页面就回到登录页。
+	CookieSecure string
 }
 
 // SSHCredential 是 SSH 连接的可选凭据来源，主机级配置优先于此处的全局兜底。
@@ -101,6 +106,20 @@ type BuildConfig struct {
 	GoBuildImage     string // Go：Go 构建镜像，如 golang:1.23
 	PythonBuildImage string // Python：Python 构建镜像
 
+	// BaseImage 是 Dockerfile 的 FROM 兜底（按语言映射到内网基础镜像）。
+	// 集群无外网时 kaniko 拉不到 docker.io 的 eclipse-temurin / node / golang，
+	// 会在「Retrieving image manifest」处超时。这里配好内网镜像地址后，
+	// 平台在构建时自动注入 BASE_IMAGE 构建参数（Dockerfile 用 ARG BASE_IMAGE 接收），
+	// 用户不必改每个仓库的 Dockerfile。
+	// 形如：java=ctmc-nexus-01:5000/ops-platform/eclipse-temurin:17-jre
+	// 留空则该语言不注入，沿用 Dockerfile 默认值。
+	BaseImages map[string]string
+
+	// CacheImages 是编译依赖缓存种子镜像（按语言映射），形如
+	// java=ctmc-nexus-01:5000/ops-platform/m2-cache-java17:1。
+	// 构建时把镜像里的依赖缓存拷进工作区，避免每次构建重下全套依赖。
+	CacheImages map[string]string
+
 	// 独立构建集群（可选）。二选一：Kubeconfig 优先，其次 API Server + Token。
 	BuildClusterKubeconfig string // 完整 kubeconfig（YAML），含 CA 与 ServiceAccount Token
 	BuildClusterAPIServer  string // 直接填 API Server 地址（配合 BuildClusterToken 用）
@@ -154,6 +173,21 @@ type Config struct {
 
 func (c Config) IsProduction() bool { return c.Env == "production" }
 
+// SecureCookie 决定 refresh cookie 是否加 Secure 标志。
+// 显式配置优先；auto 时按 APP_ENV 推断（production 走 https）。
+// 部署在纯 HTTP 入口时必须配 COOKIE_SECURE=false，
+// 否则浏览器拒收 Secure cookie，刷新即掉登录。
+func (c Config) SecureCookie() bool {
+	switch c.Auth.CookieSecure {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		return c.IsProduction()
+	}
+}
+
 // Load 读取并校验配置。任何一项不合法都返回聚合后的错误，一次说清所有问题。
 func Load() (Config, error) {
 	loadDotEnv()
@@ -195,9 +229,15 @@ func Load() (Config, error) {
 		AccessTTL:      parseDuration(envString("ACCESS_TOKEN_TTL", "15m")),
 		RefreshTTLDays: envInt("REFRESH_TOKEN_TTL_DAYS", 7),
 		RefreshCookie:  "pcxx_rt",
+		CookieSecure:   strings.ToLower(envString("COOKIE_SECURE", "auto")),
 	}
 	if len(cfg.Auth.AccessSecret) < 16 {
 		problems = append(problems, "JWT_ACCESS_SECRET 至少 16 个字符")
+	}
+	switch cfg.Auth.CookieSecure {
+	case "auto", "true", "false":
+	default:
+		problems = append(problems, "COOKIE_SECURE 只能是 auto / true / false")
 	}
 	if cfg.Auth.RefreshTTLDays <= 0 {
 		problems = append(problems, "REFRESH_TOKEN_TTL_DAYS 必须为正整数")
@@ -254,6 +294,9 @@ func Load() (Config, error) {
 			NodeBuildImage:   envString("BUILD_NODE_IMAGE", ""),
 			GoBuildImage:     envString("BUILD_GO_IMAGE", ""),
 			PythonBuildImage: envString("BUILD_PYTHON_IMAGE", ""),
+			// 形如 java=img1,node=img2；留空表示不注入 BASE_IMAGE。
+			BaseImages: envMap("BUILD_BASE_IMAGES"),
+			CacheImages: envMap("BUILD_CACHE_IMAGES"),
 
 			BuildClusterKubeconfig: envString("BUILD_CLUSTER_KUBECONFIG", ""),
 			BuildClusterAPIServer:  envString("BUILD_CLUSTER_API_SERVER", ""),
@@ -414,6 +457,31 @@ func envList(key string) []string {
 		if v := strings.TrimSpace(part); v != "" {
 			out = append(out, v)
 		}
+	}
+	return out
+}
+
+// envMap 解析 key=value 形式的逗号分隔列表（如 java=img1,node=img2）。
+// 值里可能含逗号之外的字符（镜像地址含冒号和斜杠），只按第一个 = 切分。
+func envMap(key string) map[string]string {
+	raw := envString(key, "")
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]string, 4)
+	for _, part := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

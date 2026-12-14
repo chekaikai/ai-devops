@@ -1,0 +1,55 @@
+# 后端镜像（只含 API，不含前端静态资源）——前后端分开部署。
+#
+# 构建上下文必须是仓库根目录（要同时拿到 backend/ 目录）：
+#   docker build -f deploy/k8s/Dockerfile.backend -t ctmc-nexus-01:5000/ops-platform/ai-devops-backend:v1 .
+#
+# 内网无法直连 Docker Hub / proxy.golang.org，所以基础镜像与 Go 代理都做了可覆盖参数：
+#   --build-arg GO_IMAGE=docker.m.daocloud.io/library/golang:1.23-alpine
+#   --build-arg GOPROXY=https://goproxy.cn,direct
+
+ARG GO_IMAGE=golang:1.23-alpine
+ARG RUNTIME_IMAGE=alpine:3.20
+
+# ── 1. 编译 ────────────────────────────────────────────────────
+FROM ${GO_IMAGE} AS api
+WORKDIR /src
+
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY} \
+    GOFLAGS=-mod=mod \
+    CGO_ENABLED=0 \
+    GOOS=linux
+
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+COPY backend/ ./
+RUN go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server \
+ && go build -trimpath -ldflags="-s -w" -o /out/seed-admin ./cmd/seed-admin \
+ && go build -trimpath -ldflags="-s -w" -o /out/migrate-sqlite-to-mysql ./cmd/migrate-sqlite-to-mysql
+
+# ── 2. 运行时 ──────────────────────────────────────────────────
+FROM ${RUNTIME_IMAGE}
+
+# git：发布表单的分支下拉（git ls-remote）依赖它。
+RUN apk add --no-cache ca-certificates tzdata git openssh-client \
+ && addgroup -g 1000 -S app \
+ && adduser -u 1000 -G app -S -h /app app
+
+WORKDIR /app
+COPY --from=api /out/server /app/server
+COPY --from=api /out/seed-admin /app/seed-admin
+COPY --from=api /out/migrate-sqlite-to-mysql /app/migrate-sqlite-to-mysql
+
+# 制品目录独立于镜像层：容器重建不丢已上传的 jar/war（由 PVC 挂载覆盖）。
+RUN mkdir -p /data/artifacts && chown -R app:app /app /data
+
+USER app
+ENV APP_ENV=production \
+    API_PORT=8081 \
+    ARTIFACT_DIR=/data/artifacts
+
+EXPOSE 8081
+VOLUME ["/data/artifacts"]
+
+ENTRYPOINT ["/app/server"]

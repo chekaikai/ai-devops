@@ -164,6 +164,8 @@ func NewClient(row ClusterRow, token string) (*Client, error) {
 		ClientCertPEM: clientCert,
 		ClientKeyPEM:  clientKey,
 		MaxBodyBytes:  16 << 20,
+		// 被管理的集群永远在内网：即便平台自己配了出网代理，这里也必须直连。
+		DisableProxy: true,
 	})
 	if err != nil {
 		return nil, err

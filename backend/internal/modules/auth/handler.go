@@ -25,8 +25,10 @@ type Handler struct {
 	guard  *loginGuard
 }
 
-func NewHandler(svc *Service, cfg config.Auth, isProduction bool) *Handler {
-	return &Handler{svc: svc, cfg: cfg, secure: isProduction, guard: newLoginGuard()}
+// NewHandler 构造鉴权处理器。cookieSecure 决定 refresh cookie 是否带 Secure：
+// 纯 HTTP 入口必须传 false，否则浏览器拒收该 cookie，刷新页面就掉登录。
+func NewHandler(svc *Service, cfg config.Auth, cookieSecure bool) *Handler {
+	return &Handler{svc: svc, cfg: cfg, secure: cookieSecure, guard: newLoginGuard()}
 }
 
 // Routes 只挂载本模块路由。登录/刷新/登出是公开接口，

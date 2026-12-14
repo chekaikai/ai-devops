@@ -276,6 +276,34 @@ func (r *Repository) UpdateProbeStatus(ctx context.Context, id, at, status, errM
 	return nil
 }
 
+// UpdateFacts 回写探测到的真实规格。
+// 只覆盖有值的字段：某台机器读不到 /etc/os-release 时不应该把已有 OS 清空。
+func (r *Repository) UpdateFacts(ctx context.Context, id, osName string, cpuCores, memMB int) error {
+	sets := make([]string, 0, 3)
+	args := make([]any, 0, 4)
+	if osName != "" {
+		sets = append(sets, "os = ?")
+		args = append(args, osName)
+	}
+	if cpuCores > 0 {
+		sets = append(sets, "cpu_cores = ?")
+		args = append(args, cpuCores)
+	}
+	if memMB > 0 {
+		sets = append(sets, "mem_mb = ?")
+		args = append(args, memMB)
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	args = append(args, id)
+	q := "UPDATE hosts SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+	if _, err := r.db.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("回写主机实际规格失败: %w", err)
+	}
+	return nil
+}
+
 // AllForCredentialMigration 取出所有非空密码行，供启动时就地加密。
 func (r *Repository) AllForCredentialMigration(ctx context.Context) ([]Row, error) {
 	q := "SELECT " + selectColumns + " FROM hosts WHERE ssh_password <> ''"

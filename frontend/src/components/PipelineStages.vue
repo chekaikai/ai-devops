@@ -79,8 +79,8 @@ function duration(start?: string | null, end?: string | null) {
 
 .stage {
   flex: 1 1 0;
-  min-width: 118px;
-  padding: 10px 12px;
+  min-width: 150px;
+  padding: 12px 16px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);

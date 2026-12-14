@@ -1,0 +1,35 @@
+# 前端镜像（nginx + 静态资源）——前后端分开部署。
+#
+# 构建上下文必须是仓库根目录：
+#   docker build -f deploy/k8s/Dockerfile.frontend -t ctmc-nexus-01:5000/ops-platform/ai-devops-frontend:v1 .
+#
+# /api/ 由 nginx 反代到后端 Service（见 deploy/k8s/nginx.conf），浏览器只面对前端入口，
+# 因此 /api 是同源请求，不需要跨域配置。
+
+ARG NODE_IMAGE=node:20-alpine
+ARG NGINX_IMAGE=nginx:1.27-alpine
+
+# ── 1. 前端构建 ────────────────────────────────────────────────
+FROM ${NODE_IMAGE} AS web
+WORKDIR /web
+
+# 内网环境可换成私有 npm 源；41 构建机可直连 registry.npmjs.org。
+ARG NPM_REGISTRY=https://registry.npmjs.org
+RUN npm config set registry ${NPM_REGISTRY}
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY frontend/ ./
+# release 模式开启压缩与 outDir 清空（vite.config.ts 里由 mode=release 控制）。
+RUN npx vue-tsc --noEmit && npx vite build --mode release
+
+# ── 2. 运行时（nginx 托管静态资源 + 反代 /api）──────────────────
+FROM ${NGINX_IMAGE}
+
+RUN rm -f /etc/nginx/conf.d/default.conf
+COPY deploy/k8s/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=web /web/dist /usr/share/nginx/html
+
+EXPOSE 80
+STOPSIGNAL SIGQUIT

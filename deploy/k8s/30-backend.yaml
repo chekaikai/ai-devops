@@ -1,0 +1,87 @@
+# 后端：只跑 Go API（80/8081），前端由独立镜像提供，通过 Service 名互相访问。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-devops-backend
+  namespace: ai-devops
+  labels:
+    app: ai-devops-backend
+    app.kubernetes.io/part-of: ai-devops
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: ai-devops-backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: ai-devops-backend
+    spec:
+      imagePullSecrets:
+        - name: nexus-cred
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: api
+          image: ctmc-nexus-01:5000/ops-platform/ai-devops-backend:v1
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8081
+          envFrom:
+            - secretRef:
+                name: ops-platform-env
+          volumeMounts:
+            - name: artifacts
+              mountPath: /data/artifacts
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: ops-platform-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-devops-backend
+  namespace: ai-devops
+  labels:
+    app: ai-devops-backend
+spec:
+  type: ClusterIP
+  selector:
+    app: ai-devops-backend
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http

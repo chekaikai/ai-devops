@@ -1,0 +1,13 @@
+# 离线/内网路径：dist 由 41 上原生构建好，这里只把静态资源与 nginx 配置塞进镜像。
+#
+# 上下文 = /home/test/out/ctx（含 dist/ 与 nginx.conf）
+#   docker build -f Dockerfile.frontend.prebuilt -t <reg>/ops-platform/ai-devops-frontend:v1 .
+ARG BASE_IMAGE=docker.m.daocloud.io/library/nginx:1.27-alpine
+FROM ${BASE_IMAGE}
+
+RUN rm -f /etc/nginx/conf.d/default.conf
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY dist/ /usr/share/nginx/html/
+
+EXPOSE 80
+STOPSIGNAL SIGQUIT

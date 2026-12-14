@@ -1,0 +1,32 @@
+# 离线/内网路径：镜像由 41 上原生编译好（build-native-41.sh），这里只做组装。
+# 用于镜像站拉 golang/node 大镜像过慢的内网环境。
+#
+# 上下文 = /home/test/out/ctx（含 bin/ 与 nginx.conf）
+#   docker build -f Dockerfile.backend.prebuilt -t <reg>/ops-platform/ai-devops-backend:v1 .
+#
+# schema 升级走手工：镜像里刻意不带 migrations 目录，
+# 后端启动会打一条「迁移目录不存在，跳过自动迁移」然后继续 —— 这是预期行为。
+# 升级时按 deploy/k8s/README.md 的「Schema 升级」一节手工执行 SQL。
+ARG BASE_IMAGE=docker.m.daocloud.io/library/alpine:3.20
+FROM ${BASE_IMAGE}
+
+# 内网/国内网络下 alpine 官方 CDN 很慢，换成阿里云镜像源。
+ARG APK_MIRROR=https://mirrors.aliyun.com/alpine
+RUN sed -i "s#https://dl-cdn.alpinelinux.org/alpine#${APK_MIRROR}#g" /etc/apk/repositories \
+ && apk add --no-cache ca-certificates tzdata git openssh-client \
+ && addgroup -g 1000 -S app \
+ && adduser -u 1000 -G app -S -h /app app
+
+WORKDIR /app
+COPY bin/ /app/
+
+RUN mkdir -p /data/artifacts && chown -R app:app /app /data
+
+USER app
+ENV APP_ENV=production \
+    API_PORT=8081 \
+    ARTIFACT_DIR=/data/artifacts
+
+EXPOSE 8081
+VOLUME ["/data/artifacts"]
+ENTRYPOINT ["/app/server"]

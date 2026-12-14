@@ -99,6 +99,10 @@ type BuildSpec struct {
 	// BuildImage 是执行 BuildCommands 的容器镜像（如 ci-maven）。
 	// BuildCommands 非空时必须提供。
 	BuildImage string
+	// CacheImage 是可选的依赖缓存种子镜像：镜像内 /m2 目录会被拷进
+	// /workspace/.m2 再执行 BuildCommands。用来跳过每次构建的依赖全量下载，
+	// 空串表示不做缓存预热（依赖照旧在线拉取）。
+	CacheImage string
 
 	// 目标镜像（含 tag）。
 	Destination string

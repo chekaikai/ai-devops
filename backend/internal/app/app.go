@@ -326,11 +326,14 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 		// 历史单没有这一列时退回服务目录的 runtime。
 		var buildCommands []string
 		buildImage := ""
+		// 语言以「发布单上选的」为准（新增发布时选定，落库后固定），
+		// 历史单没有这一列时退回服务目录的 runtime。
+		// 提到块外：BASE_IMAGE 注入也需要按语言选内网基础镜像。
+		runtime := strings.TrimSpace(row.Language)
+		if runtime == "" {
+			runtime = service.Runtime
+		}
 		if method == ports.BuildMethodKaniko {
-			runtime := strings.TrimSpace(row.Language)
-			if runtime == "" {
-				runtime = service.Runtime
-			}
 			buildCommands, buildImage = compileSteps(runtime, cfg.Adapters.Build)
 		}
 
@@ -342,9 +345,10 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 			Branch:           branch,
 			GitCred:          gitCred,
 			DockerfilePath:   service.DockerfilePath,
-			BuildArgs:        parseBuildArgs(service.BuildArgs),
+			BuildArgs:        withBaseImage(parseBuildArgs(service.BuildArgs), runtime, cfg.Adapters.Build.BaseImages),
 			BuildCommands:    buildCommands,
 			BuildImage:       buildImage,
+			CacheImage:       cacheImageFor(runtime, cfg.Adapters.Build.CacheImages),
 			Destination:      image,
 			RegistryHost:     cred.Host,
 			RegistryUsername: cred.Username,
@@ -460,7 +464,7 @@ func New(cfg config.Config, db *store.DB, log *slog.Logger) (*App, error) {
 	a.userService = users.NewService(a.userRepo, a.auditRepo, log)
 
 	// HTTP 层
-	a.authHandler = auth.NewHandler(a.authService, cfg.Auth, cfg.IsProduction())
+	a.authHandler = auth.NewHandler(a.authService, cfg.Auth, cfg.SecureCookie())
 	a.terminalService = terminal.NewService(a.hostService, terminal.NewTicketStore(), a.auditRepo, log)
 
 	// hosts 需要发票据，但不能 import terminal（会形成循环依赖），
@@ -1003,6 +1007,47 @@ func parseBuildArgs(raw string) map[string]string {
 	if len(out) == 0 {
 		return nil
 	}
+	return out
+}
+
+// cacheImageFor 按语言挑依赖缓存种子镜像。
+//
+// 平台内构建每次都是全新 Pod，/workspace/.m2 为空 ⇒ mvn 要把插件和依赖
+// 全部重新下载（实测 3 分半，占整条流水线 87% 的时间）。配上缓存镜像后，
+// 构建前把镜像里的依赖拷进工作区，首次即可秒级开编；缓存里没有的新依赖
+// 仍会在线补齐，不会因为缓存过期而失败。
+func cacheImageFor(runtime string, images map[string]string) string {
+	if len(images) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(images[releases.NormalizeLanguage(runtime)])
+}
+
+// withBaseImage 给构建参数补上 BASE_IMAGE（Dockerfile 的 FROM 兜底）。
+//
+// 集群没有外网，Dockerfile 里写 eclipse-temurin / node / golang 会在
+// 「Retrieving image manifest」处卡住直到超时。平台按语言配置内网基础镜像后，
+// 构建时自动注入 BASE_IMAGE，仓库不必逐个改 Dockerfile；
+// 服务自己配了 BASE_IMAGE 时以服务的为准（显式覆盖优先）。
+func withBaseImage(args map[string]string, runtime string, images map[string]string) map[string]string {
+	if len(images) == 0 {
+		return args
+	}
+	if args != nil {
+		if _, ok := args["BASE_IMAGE"]; ok {
+			return args
+		}
+	}
+	key := releases.NormalizeLanguage(runtime)
+	img := strings.TrimSpace(images[key])
+	if img == "" {
+		return args
+	}
+	out := make(map[string]string, len(args)+1)
+	for k, v := range args {
+		out[k] = v
+	}
+	out["BASE_IMAGE"] = img
 	return out
 }
 

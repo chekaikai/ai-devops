@@ -82,6 +82,8 @@ const streaming = ref(false)
 const finalLogged = ref(false)
 const lastEventId = ref(0)
 const logBox = ref<HTMLElement | null>(null)
+// 是否跟随最新日志（用户向上翻历史时自动暂停）。
+const autoScroll = ref(true)
 
 let controller: AbortController | null = null
 let reconnectTimer: number | null = null
@@ -100,9 +102,24 @@ function pushLog(seq: number, line: string) {
   if (logs.value.length > 1200) logs.value.splice(0, logs.value.length - 1200)
 }
 
-async function scrollToEnd() {
+async function scrollToEnd(force = false) {
+  // 用户往上翻日志时暂停自动滚动，否则每来一行就被拽回底部、根本看不了历史。
+  if (!force && !autoScroll.value) return
   await nextTick()
   if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+}
+
+/** 用户手动滚动后，靠是否贴近底部来判断要不要继续自动跟随。 */
+function onLogScroll() {
+  const el = logBox.value
+  if (!el) return
+  autoScroll.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+}
+
+/** 「回到最新」：恢复跟随并立即贴底。 */
+async function jumpToLatest() {
+  autoScroll.value = true
+  await scrollToEnd(true)
 }
 
 function handleEvent(payload: Record<string, unknown>) {
@@ -152,7 +169,7 @@ function appendFinal(status: string, reason = '') {
   } else {
     return
   }
-  void scrollToEnd()
+  void scrollToEnd(true)
 }
 
 async function startStream() {
@@ -224,6 +241,7 @@ watch(releaseId, () => {
   logs.value = []
   finalLogged.value = false
   lastEventId.value = 0
+  autoScroll.value = true
   void startStream()
 })
 
@@ -291,6 +309,7 @@ async function retry() {
     ElMessage.success(t('releaseDetail.retryQueued'))
     logs.value = []
     lastEventId.value = 0
+    autoScroll.value = true
     void refetch()
     void startStream()
   } catch (e) {
@@ -527,13 +546,14 @@ function fmt(value: string | null) {
       </div>
     </div>
 
-    <div class="layout">
+    <div class="detail-body">
+      <!-- 流水线：整条横贯页面，5 个阶段均匀铺开，一眼看清卡在哪段 -->
       <div class="panel">
         <div class="panel-title">
           <span>{{ t('releaseDetail.pipeline') }}</span>
           <span class="tiny muted">{{ t('releaseDetail.doneCount', { n: release?.steps.filter((s) => s.status === 'success').length ?? 0 }) }}</span>
         </div>
-        <div class="panel-pad">
+        <div class="panel-pad pipeline-pad">
           <PipelineStages :steps="stageSteps" :now="tick" />
 
           <el-alert
@@ -555,50 +575,60 @@ function fmt(value: string | null) {
         </div>
       </div>
 
-      <div class="right">
-        <div class="panel meta">
-          <div class="panel-pad meta-grid">
-            <div class="meta-item">
-              <div class="meta-label">{{ t('releaseDetail.metaSubmitter') }}</div>
-              <div class="meta-value">{{ release?.requestedByName }}</div>
-            </div>
-            <div class="meta-item">
-              <div class="meta-label">{{ t('releaseDetail.metaApprover') }}</div>
-              <div class="meta-value">{{ release?.approvedByName ?? t('releaseDetail.metaPending') }}</div>
-            </div>
-            <div class="meta-item">
-              <div class="meta-label">{{ t('releaseDetail.metaJenkins') }}</div>
-              <div class="meta-value mono">{{ release?.jenkinsBuildNo ? '#' + release.jenkinsBuildNo : '—' }}</div>
-            </div>
-            <div class="meta-item">
-              <div class="meta-label">{{ t('releaseDetail.metaStartedAt') }}</div>
-              <div class="meta-value tiny">{{ fmt(release?.startedAt ?? null) }}</div>
-            </div>
-            <div class="meta-item">
-              <div class="meta-label">{{ t('releaseDetail.metaFinishedAt') }}</div>
-              <div class="meta-value tiny">{{ fmt(release?.finishedAt ?? null) }}</div>
-            </div>
-            <div class="meta-item">
-              <div class="meta-label">{{ t('releaseDetail.metaDuration') }}</div>
-              <div class="meta-value">{{ duration(release?.startedAt ?? null, release?.finishedAt ?? null) || '—' }}</div>
-            </div>
+      <!-- 元信息：压成一行，给日志让出高度 -->
+      <div class="panel">
+        <div class="panel-pad meta-grid">
+          <div class="meta-item">
+            <div class="meta-label">{{ t('releaseDetail.metaSubmitter') }}</div>
+            <div class="meta-value">{{ release?.requestedByName }}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">{{ t('releaseDetail.metaApprover') }}</div>
+            <div class="meta-value">{{ release?.approvedByName ?? t('releaseDetail.metaPending') }}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">{{ t('releaseDetail.metaJenkins') }}</div>
+            <div class="meta-value mono">{{ release?.jenkinsBuildNo ? '#' + release.jenkinsBuildNo : '—' }}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">{{ t('releaseDetail.metaStartedAt') }}</div>
+            <div class="meta-value tiny">{{ fmt(release?.startedAt ?? null) }}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">{{ t('releaseDetail.metaFinishedAt') }}</div>
+            <div class="meta-value tiny">{{ fmt(release?.finishedAt ?? null) }}</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">{{ t('releaseDetail.metaDuration') }}</div>
+            <div class="meta-value">{{ duration(release?.startedAt ?? null, release?.finishedAt ?? null) || '—' }}</div>
           </div>
         </div>
+      </div>
 
-        <div class="panel">
-          <div class="panel-title">
-            <span>{{ t('releaseDetail.liveLogs') }}</span>
+      <!-- 日志：占满剩余高度 -->
+      <div class="panel">
+        <div class="panel-title">
+          <span>{{ t('releaseDetail.liveLogs') }}</span>
+          <span class="log-head-extra">
+            <el-button
+              v-if="!autoScroll && logs.length"
+              size="small"
+              text
+              type="primary"
+              class="to-latest"
+              @click="jumpToLatest"
+            >{{ t('releaseDetail.backToLatest') }}</el-button>
             <span class="tiny muted">
               <span class="dot" :class="streaming ? 'dot-ok' : 'dot-idle'"></span>
               {{ streaming ? t('releaseDetail.receiving') : t('releaseDetail.ended') }}
               <template v-if="lastEventId"> · {{ t('releaseDetail.eventNo', { n: lastEventId }) }}</template>
             </span>
-          </div>
-          <div class="panel-pad">
-            <div v-if="logs.length === 0" class="empty">{{ t('releaseDetail.noLogs') }}</div>
-            <div v-else ref="logBox" class="log-view">
-              <span v-for="(item, index) in logs" :key="index" class="log-line" :class="item.kind">{{ item.line }}</span>
-            </div>
+          </span>
+        </div>
+        <div class="panel-pad log-pad">
+          <div v-if="logs.length === 0" class="empty log-empty">{{ t('releaseDetail.noLogs') }}</div>
+          <div v-else ref="logBox" class="log-view" @scroll.passive="onLogScroll">
+            <span v-for="(item, index) in logs" :key="index" class="log-line" :class="item.kind">{{ item.line }}</span>
           </div>
         </div>
       </div>
@@ -690,22 +720,15 @@ function fmt(value: string | null) {
   vertical-align: 2px;
 }
 
-.layout {
-  display: grid;
-  grid-template-columns: 340px 1fr;
+/* 所有区块竖排：流水线 → 元信息 → 日志，日志吃掉剩余高度 */
+.detail-body {
+  display: flex;
+  flex-direction: column;
   gap: 14px;
-  align-items: start;
 }
 
-@media (max-width: 1080px) {
-  .layout {
-    grid-template-columns: 1fr;
-  }
-}
-
-.right {
-  display: grid;
-  gap: 14px;
+.pipeline-pad {
+  padding: 14px 18px 10px;
 }
 
 .steps {
@@ -731,10 +754,18 @@ function fmt(value: string | null) {
   margin-top: 8px;
 }
 
+/* 元信息一行铺满（6 列），窄屏退成 3 列两行 */
 .meta-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 14px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px 18px;
+  padding: 12px 18px;
+}
+
+@media (max-width: 1080px) {
+  .meta-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .meta-label {
@@ -745,6 +776,48 @@ function fmt(value: string | null) {
 .meta-value {
   margin-top: 3px;
   font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── 日志面板：占满剩余高度，字号略放大 ─────────────────── */
+
+.log-pad {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 14px 14px;
+}
+
+.log-pad .log-view,
+.log-pad .log-empty {
+  /* 吃掉标题/流水线/元信息之外的剩余视口高度；窗口很矮时保底 400px，
+     很高的屏幕封顶 900px，避免日志被拉成空白一片 */
+  height: clamp(400px, calc(100vh - 520px), 900px);
+}
+
+.log-pad .log-view {
+  max-height: none;
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.log-pad .log-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.log-head-extra {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.to-latest {
+  height: auto;
+  padding: 0 2px;
 }
 .target-bar {
   display: flex;
