@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { hostEnvironmentRows } from '@/lib/environmentDistribution'
 import { computed, reactive, ref } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -22,11 +23,7 @@ const { data, isLoading, isFetching, refetch } = useQuery({
   refetchInterval: 30_000,
 })
 
-const envOptions = computed(() => {
-  const set = new Set<string>()
-  for (const h of data.value?.items ?? []) if (h.env) set.add(h.env)
-  return [...set].sort()
-})
+const envOptions = computed(() => hostEnvironmentRows(data.value?.items ?? []).map(row => row.name))
 
 const hosts = computed(() => {
   const items = data.value?.items ?? []
@@ -327,7 +324,8 @@ function barColor(value: number) {
           <template #default="{ row }">
             <span class="mono tiny">{{ row.ssh.user }}@{{ row.ssh.port }}</span>
             <div class="tiny">
-              <el-tag v-if="row.ssh.hasPassword" size="small" type="success" effect="plain">{{ t('hosts.hasPassword') }}</el-tag>
+              <el-tag v-if="row.ssh.credentialInvalid" size="small" type="danger">{{ t('hosts.invalidCredential') }}</el-tag>
+              <el-tag v-else-if="row.ssh.hasPassword" size="small" type="success" effect="plain">{{ t('hosts.hasPassword') }}</el-tag>
               <el-tag v-else size="small" type="info" effect="plain">{{ t('hosts.noCredential') }}</el-tag>
             </div>
           </template>

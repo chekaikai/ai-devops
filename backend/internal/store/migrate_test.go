@@ -91,9 +91,9 @@ func TestInitSQLBuildsCompleteSchema(t *testing.T) {
 			creates++
 		}
 	}
-	// 全部业务表 + schema_migrations 版本表 = 25 张。数量变化时同步更新这里，
-	// 防止「新增表忘了写进 init.sql」或「迁移内容被误删」。
-	if creates != 25 {
-		t.Errorf("init.sql contains %d CREATE TABLE statements, want 25", creates)
+	// 全部业务表 + schema_migrations 版本表 = 42 张（v24 新增流水线 GitLab 触发配置表）。
+	// 数量变化时同步更新这里，防止「新增表忘了写进 init.sql」或「迁移内容被误删」。
+	if creates != 42 {
+		t.Errorf("init.sql contains %d CREATE TABLE statements, want 42", creates)
 	}
 }

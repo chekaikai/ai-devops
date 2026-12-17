@@ -84,9 +84,11 @@ type BuildSpec struct {
 	BuildNamespace string
 
 	// 代码源。
-	RepoURL string // 完整 git 地址
-	Branch  string
-	GitCred string // 可选，私有仓库访问凭据（user:token 或 token）
+	ExpectedCommit string
+	RecordBuild    func(commit, digest string) error
+	RepoURL        string // 完整 git 地址
+	Branch         string
+	GitCred        string // 可选，私有仓库访问凭据（user:token 或 token）
 
 	// 构建定义。
 	DockerfilePath string            // 仓库内 Dockerfile 相对路径，空串 = 根目录

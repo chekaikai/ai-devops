@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -64,6 +65,24 @@ func (d *K8sDeployer) Apply(ctx context.Context, req Request, log func(string)) 
 	}
 	log(fmt.Sprintf("已连接集群 %s，提交工作负载更新", clusterName))
 	kind := t.WorkloadKindOrDefault()
+	// Existing Deployments use the same guarded revision update as the
+	// rolling/canary plugins, including quick rollback and re-deployment.
+	if revision, ok := client.(interface {
+		PatchDeploymentRevision(context.Context, string, string, k8s.RolloutStatus, string, int) (int, error)
+	}); ok && kind == WorkloadDeployment && strings.TrimSpace(t.Manifest) == "" {
+		before, readErr := client.RolloutStatus(ctx, kind, t.Namespace, t.Deployment, t.Container)
+		if readErr == nil {
+			generation, patchErr := revision.PatchDeploymentRevision(ctx, t.Namespace, t.Deployment, before, req.Image, max(1, before.SpecReplicas))
+			if patchErr != nil {
+				return patchErr
+			}
+			log(fmt.Sprintf("已更新 Deployment 修订 %d，等待控制器收敛", generation))
+			return nil
+		}
+		if !errors.Is(readErr, k8s.ErrWorkloadMissing) {
+			return readErr
+		}
+	}
 	var created bool
 	if strings.TrimSpace(t.Manifest) != "" {
 		log(fmt.Sprintf("按发布表单中的 YAML 创建 %s %s/%s（Service 等附加资源一并下发）", kind, t.Namespace, t.Deployment))
@@ -137,10 +156,10 @@ func (d *K8sDeployer) Rollout(ctx context.Context, req Request, log func(string)
 				return fmt.Errorf("%s 滚动更新失败：%s%s", kind, cond, diagnosisSuffix(diag))
 			}
 		}
-		ready := st.ObservedGeneration >= st.Generation &&
-			st.UpdatedReplicas >= st.Replicas &&
-			st.ReadyReplicas >= st.Replicas &&
-			st.AvailableReplicas >= st.Replicas
+		if st.Image != req.Image {
+			return fmt.Errorf("目标镜像已变化或容器不存在，停止等待")
+		}
+		ready := rolloutReady(st)
 		if ready {
 			log("所有副本已更新并就绪，流量已切到新版本")
 			return nil
@@ -326,7 +345,10 @@ func (d *K8sDeployer) Verify(ctx context.Context, req Request, log func(string))
 	if err != nil {
 		return fmt.Errorf("读取运行状态失败：%w", err)
 	}
-	if st.Image != "" && st.Image != req.Image {
+	if !rolloutReady(st) {
+		return fmt.Errorf("工作负载尚未完成更新，拒绝放行")
+	}
+	if st.Image != req.Image {
 		return fmt.Errorf("运行中镜像为 %s，与期望 %s 不一致", st.Image, req.Image)
 	}
 	log(fmt.Sprintf("运行镜像确认：%s", st.Image))
@@ -335,7 +357,7 @@ func (d *K8sDeployer) Verify(ctx context.Context, req Request, log func(string))
 		log("服务未配置健康地址，以 Deployment 就绪状态为准")
 		return nil
 	}
-	httpClient := &http.Client{Timeout: 5 * time.Second}
+	httpClient := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for round := 1; round <= 3; round++ {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, health, nil)
 		if err != nil {
@@ -346,8 +368,8 @@ func (d *K8sDeployer) Verify(ctx context.Context, req Request, log func(string))
 			return fmt.Errorf("健康检查第 %d 次失败：%w", round, err)
 		}
 		_ = resp.Body.Close()
-		log(fmt.Sprintf("健康探测 %d/3：GET %s → %d", round, health, resp.StatusCode))
-		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		log(fmt.Sprintf("健康探测 %d/3：HTTP %d", round, resp.StatusCode))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return fmt.Errorf("健康检查返回 HTTP %d", resp.StatusCode)
 		}
 		select {
@@ -358,4 +380,11 @@ func (d *K8sDeployer) Verify(ctx context.Context, req Request, log func(string))
 	}
 	log("健康检查通过，实例全部就绪")
 	return nil
+}
+
+// Ready/available include old replicas during a rolling update.
+func rolloutReady(st k8s.RolloutStatus) bool {
+	n := st.SpecReplicas
+	return n > 0 && st.Generation > 0 && st.ObservedGeneration >= st.Generation &&
+		st.ActualReplicas == n && st.UpdatedReplicas == n && st.ReadyReplicas == n && st.AvailableReplicas == n
 }

@@ -40,6 +40,7 @@ func (h *Handler) Routes() chi.Router {
 	r := chi.NewRouter()
 	write := httpapi.RequireRole(identity.RoleAdmin, identity.RoleOperator)
 
+	r.Get("/history", httpapi.Wrap(h.history))
 	r.Get("/stats", httpapi.Wrap(h.stats))
 	r.Get("/latest", httpapi.Wrap(h.latest))
 	// 发布表单里的 Jenkinsfile 预览：按当前参数实时渲染，不落库。
@@ -302,6 +303,11 @@ func (h *Handler) pipelineScript(w http.ResponseWriter, r *http.Request) error {
 		ArtifactType: strings.TrimSpace(q.Get("artifactType")),
 		Artifact:     strings.TrimSpace(q.Get("artifact")),
 		SkipBuild:    q.Get("skipBuild") == "true",
+		// 构建工具链的服务级覆盖：构建配置弹窗里改完还没保存，也要能立刻看到效果，
+		// 所以允许调用方覆盖；不传则用服务目录里存的值。
+		BuildImage:     strings.TrimSpace(q.Get("buildImage")),
+		BuildCommands:  q.Get("buildCommands"),
+		BuildBaseImage: strings.TrimSpace(q.Get("buildBaseImage")),
 		// 默认按预演渲染：和平台「不选就是预演」的默认值保持一致。
 		DryRun: q.Get("dryRun") != "false",
 	})

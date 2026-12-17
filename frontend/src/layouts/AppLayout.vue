@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useLocaleStore } from '@/stores/locale'
 import { applyPalette, getCustomBrand, getPalette, getTheme, PALETTES, type PaletteKey, type Theme } from '@/lib/theme'
 import { request } from '@/lib/api'
-import type { ApprovalList } from '@/lib/types'
+import type { ApprovalList, PipelineApprovalList } from '@/lib/types'
 import { toastError } from '@/lib/toast'
 import SidebarNav from '@/components/SidebarNav.vue'
 
@@ -100,7 +100,17 @@ const { data: approvals } = useQuery({
   refetchInterval: 30_000,
 })
 
-const pendingCount = computed(() => approvals.value?.pendingCount ?? 0)
+// 流水线审批也计入待办角标：审批统一在「审批中心」处理。
+const { data: pipelineApprovals } = useQuery({
+  queryKey: ['pipeline-approvals', 'pending-badge'],
+  queryFn: () => request<PipelineApprovalList>('/api/pipelines/approvals?status=pending'),
+  enabled: computed(() => auth.canApprove),
+  refetchInterval: 30_000,
+})
+
+const pendingCount = computed(
+  () => (approvals.value?.pendingCount ?? 0) + (pipelineApprovals.value?.pendingCount ?? 0),
+)
 
 interface MenuChild {
   path: string
@@ -148,10 +158,13 @@ const menuItems = computed<MenuItem[]>(() => {
       children: [
         { path: '/services', icon: 'Grid', label: t('menu.services') },
         { path: '/releases', icon: 'Promotion', label: t('menu.releases') },
+        { path: '/pipelines', icon: 'Operation', label: t('menu.pipelines') },
+        { path: '/release-history', icon: 'Tickets', label: t('deliveryHistory.title') },
         { path: '/approvals', icon: 'Stamp', label: t('menu.approvals'), badge: pendingCount.value },
         { path: '/configs', icon: 'Document', label: t('menu.configs') },
         { path: '/integrations', icon: 'Link', label: t('menu.integrations') },
         { path: '/registries', icon: 'Box', label: t('menu.registries') },
+        { path: '/build-toolchains', icon: 'Cpu', label: t('menu.buildToolchains') },
       ],
     },
     {
@@ -185,6 +198,8 @@ const menuItems = computed<MenuItem[]>(() => {
 // 当前路由对应的菜单项：/releases/:id 高亮到「服务发布」。
 const activeMenu = computed(() => {
   if (route.path.startsWith('/releases/')) return '/releases'
+  // 流水线的详情 / 执行详情都属于「流水线」这一项，不额外加菜单项。
+  if (route.path.startsWith('/pipelines') || route.path.startsWith('/pipeline-executions')) return '/pipelines'
   return route.path
 })
 
@@ -578,35 +593,33 @@ async function submitPassword() {
   display: flex;
   flex-direction: column;
   /* 侧栏取色全部走变量：浅色是原来的蓝白渐变，深色在下方 html.dark 里覆盖。 */
-  --sb-bg: linear-gradient(180deg, #f3f6fc 0%, #f8faff 55%, #f4f7fc 100%);
-  --sb-border: rgba(36, 91, 219, 0.09);
-  --sb-line: rgba(36, 91, 219, 0.07);
-  --sb-logo-bg: linear-gradient(135deg, #fbfdff 0%, #f7faff 52%, #f9fbfd 100%);
-  --sb-logo-text: #263b5c;
-  --sb-logo-sub: #6b7c96;
-  --sb-text: #5f6b7a;
-  --sb-icon: #7b8794;
-  --sb-hover: #edf2fb;
-  --sb-active-bg: #e8f0ff;
-  --sb-active-text: #2563eb;
-  --sb-opened-bg: rgba(241, 245, 249, 0.72);
-  --sb-opened-text: #334155;
+  --sb-bg: #ffffff;
+  --sb-border: rgba(15, 23, 42, 0.08);
+  --sb-line: rgba(15, 23, 42, 0.06);
+  --sb-logo-bg: transparent;
+  --sb-logo-text: #0f172a;
+  --sb-logo-sub: #64748b;
+  --sb-text: #475569;
+  --sb-icon: #64748b;
+  --sb-hover: #f1f5f9;
+  --sb-active-bg: color-mix(in srgb, var(--brand) 10%, transparent);
+  --sb-active-text: var(--brand);
+  --sb-opened-bg: rgba(241, 245, 249, 0.65);
+  --sb-opened-text: #0f172a;
   --sb-tool: #64748b;
-  --sb-tool-hover: #245bdb;
-  --sb-tool-hover-bg: #ffffff;
-  --sb-tool-border: rgba(96, 165, 250, 0.3);
-  --sb-trigger-bg: rgba(255, 255, 255, 0.7);
-  --sb-trigger-hover: #ffffff;
-  --sb-trigger-border: rgba(148, 163, 184, 0.26);
-  --sb-user-name: #1e293b;
-  --sb-user-role: #8492a6;
-  --sb-avatar-bg: #e8f0ff;
-  --sb-avatar-color: #2563eb;
+  --sb-tool-hover: var(--brand);
+  --sb-tool-hover-bg: #f8fafc;
+  --sb-tool-border: rgba(15, 23, 42, 0.1);
+  --sb-trigger-bg: #f8fafc;
+  --sb-trigger-hover: #f1f5f9;
+  --sb-trigger-border: rgba(15, 23, 42, 0.09);
+  --sb-user-name: #0f172a;
+  --sb-user-role: #64748b;
+  --sb-avatar-bg: color-mix(in srgb, var(--brand) 12%, transparent);
+  --sb-avatar-color: var(--brand);
   background: var(--sb-bg);
-  border: 1px solid var(--sb-border);
-  border-left: 0;
-  border-radius: 0 18px 18px 0;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.03);
+  border-right: 1px solid var(--sb-border);
+  box-shadow: 1px 0 0 rgba(15, 23, 42, 0.02);
   transition: width 0.26s cubic-bezier(0.22, 1, 0.36, 1), flex-basis 0.26s cubic-bezier(0.22, 1, 0.36, 1);
   overflow: hidden;
   z-index: 20;
@@ -840,30 +853,30 @@ async function submitPassword() {
 }
 
 html.dark .sidebar {
-  --sb-bg: linear-gradient(180deg, #0f1a2c 0%, #0b1526 55%, #0a1220 100%);
+  --sb-bg: #0c0f16;
   --sb-border: rgba(255, 255, 255, 0.07);
-  --sb-line: rgba(255, 255, 255, 0.07);
-  --sb-logo-bg: linear-gradient(135deg, #101c30 0%, #0d1728 52%, #0c1524 100%);
-  --sb-logo-text: #e8eef9;
-  --sb-logo-sub: #7f92ad;
-  --sb-text: #9fb0c7;
-  --sb-icon: #7f90a9;
-  --sb-hover: rgba(255, 255, 255, 0.055);
-  --sb-active-bg: rgba(47, 111, 237, 0.2);
-  --sb-active-text: #8ab4ff;
-  --sb-opened-bg: rgba(255, 255, 255, 0.04);
-  --sb-opened-text: #dbe6f5;
-  --sb-tool: #8fa0b8;
-  --sb-tool-hover: #cfe0ff;
+  --sb-line: rgba(255, 255, 255, 0.06);
+  --sb-logo-bg: transparent;
+  --sb-logo-text: #f1f5f9;
+  --sb-logo-sub: #7c8aa5;
+  --sb-text: #94a3b8;
+  --sb-icon: #64748b;
+  --sb-hover: rgba(255, 255, 255, 0.05);
+  --sb-active-bg: color-mix(in srgb, var(--brand) 16%, transparent);
+  --sb-active-text: #93c5fd;
+  --sb-opened-bg: rgba(255, 255, 255, 0.035);
+  --sb-opened-text: #e2e8f0;
+  --sb-tool: #94a3b8;
+  --sb-tool-hover: #f8fafc;
   --sb-tool-hover-bg: rgba(255, 255, 255, 0.07);
   --sb-tool-border: rgba(255, 255, 255, 0.1);
-  --sb-trigger-bg: rgba(255, 255, 255, 0.04);
-  --sb-trigger-hover: rgba(255, 255, 255, 0.08);
-  --sb-trigger-border: rgba(255, 255, 255, 0.1);
-  --sb-user-name: #e8eef9;
-  --sb-user-role: #8394ad;
-  --sb-avatar-bg: rgba(75, 139, 255, 0.18);
-  --sb-avatar-color: #8ab4ff;
+  --sb-trigger-bg: rgba(255, 255, 255, 0.035);
+  --sb-trigger-hover: rgba(255, 255, 255, 0.075);
+  --sb-trigger-border: rgba(255, 255, 255, 0.09);
+  --sb-user-name: #f1f5f9;
+  --sb-user-role: #7c8aa5;
+  --sb-avatar-bg: color-mix(in srgb, var(--brand) 18%, transparent);
+  --sb-avatar-color: #93c5fd;
 }
 
 .main-area {

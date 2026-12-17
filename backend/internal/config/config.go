@@ -98,13 +98,9 @@ type BuildConfig struct {
 	// 传给 Kaniko 的 --registry-mirror，解决构建机拉不到 index.docker.io 的问题。
 	RegistryMirrors []string
 
-	// 编译镜像按运行时区分：编译是流水线步骤，平台内构建也要能跑 mvn / npm，
-	// 但不同技术栈需要的工具链不同，所以按语言分别配置。
-	// 留空表示该语言不做编译步骤，直接按 Dockerfile 构建（适合多阶段 Dockerfile）。
-	JavaBuildImage   string // Java：Maven 编译镜像，如 ci-maven:3.9-temurin-17
-	NodeBuildImage   string // Node：前端构建镜像，如 node:20
-	GoBuildImage     string // Go：Go 构建镜像，如 golang:1.23
-	PythonBuildImage string // Python：Python 构建镜像
+	// 编译镜像不在这里配：它由「构建工具链」页面维护并存在数据库里。
+	// 同一个环境里 Java 8 和 Java 17 往往同时存在，按环境变量只能配一套，
+	// 版本差异只能靠改部署配置重启发版，满足不了按项目区分版本的需求。
 
 	// BaseImage 是 Dockerfile 的 FROM 兜底（按语言映射到内网基础镜像）。
 	// 集群无外网时 kaniko 拉不到 docker.io 的 eclipse-temurin / node / golang，
@@ -149,6 +145,17 @@ type AIOpsConfig struct {
 	ScanInterval time.Duration
 }
 
+// RetentionConfig 控制历史表（审计日志、事件流、已完成任务、发件箱、巡检留档）的保留天数。
+// 某项设为 0 表示不自动清理该表；CleanupInterval 为 0 表示关闭定时清理。
+type RetentionConfig struct {
+	AuditDays       int
+	EventsDays      int
+	JobsDays        int
+	OutboxDays      int
+	AIOpsRunsDays   int
+	CleanupInterval time.Duration
+}
+
 // Config 是校验后的完整配置，其它包只读不改。
 type Config struct {
 	Env         string
@@ -162,6 +169,9 @@ type Config struct {
 	CORSOrigins   []string
 	Adapters      AdaptersConfig
 	AIOps         AIOpsConfig
+	Retention     RetentionConfig
+	// SSHHostKeyPolicy 控制 SSH 主机指纹校验：tofu（默认，首次信任后严格比对）或 off。
+	SSHHostKeyPolicy string
 	// ArtifactDir 是平台内构建产出的非镜像制品（jar/war）的本地存储目录。
 	ArtifactDir string
 
@@ -290,12 +300,8 @@ func Load() (Config, error) {
 			Timeout:         time.Duration(envInt("BUILD_TIMEOUT_MS", 600000)) * time.Millisecond,
 			RegistryMirrors: envList("BUILD_REGISTRY_MIRRORS"),
 
-			JavaBuildImage:   envString("BUILD_JAVA_IMAGE", ""),
-			NodeBuildImage:   envString("BUILD_NODE_IMAGE", ""),
-			GoBuildImage:     envString("BUILD_GO_IMAGE", ""),
-			PythonBuildImage: envString("BUILD_PYTHON_IMAGE", ""),
 			// 形如 java=img1,node=img2；留空表示不注入 BASE_IMAGE。
-			BaseImages: envMap("BUILD_BASE_IMAGES"),
+			BaseImages:  envMap("BUILD_BASE_IMAGES"),
 			CacheImages: envMap("BUILD_CACHE_IMAGES"),
 
 			BuildClusterKubeconfig: envString("BUILD_CLUSTER_KUBECONFIG", ""),
@@ -314,6 +320,30 @@ func Load() (Config, error) {
 	}
 	if cfg.AIOps.LLMBaseURL != "" && cfg.AIOps.LLMAPIKey == "" {
 		problems = append(problems, "配置了 AIOPS_LLM_BASE_URL 时必须提供 AIOPS_LLM_API_KEY")
+	}
+
+	cfg.SSHHostKeyPolicy = strings.ToLower(strings.TrimSpace(envString("SSH_HOST_KEY_POLICY", "tofu")))
+	switch cfg.SSHHostKeyPolicy {
+	case "tofu", "off", "insecure", "none":
+	default:
+		problems = append(problems, fmt.Sprintf("SSH_HOST_KEY_POLICY=%q 不合法，只能是 tofu 或 off", cfg.SSHHostKeyPolicy))
+	}
+
+	cleanupHours := envInt("RETENTION_CLEANUP_INTERVAL_HOURS", 6)
+	if cleanupHours < 0 {
+		problems = append(problems, "RETENTION_CLEANUP_INTERVAL_HOURS 不能为负数")
+	}
+	cfg.Retention = RetentionConfig{
+		AuditDays:       envInt("RETENTION_AUDIT_DAYS", 180),
+		EventsDays:      envInt("RETENTION_EVENTS_DAYS", 30),
+		JobsDays:        envInt("RETENTION_JOBS_DAYS", 30),
+		OutboxDays:      envInt("RETENTION_OUTBOX_DAYS", 14),
+		AIOpsRunsDays:   envInt("RETENTION_AIOPS_RUNS_DAYS", 90),
+		CleanupInterval: time.Duration(cleanupHours) * time.Hour,
+	}
+	if cfg.Retention.AuditDays < 0 || cfg.Retention.EventsDays < 0 || cfg.Retention.JobsDays < 0 ||
+		cfg.Retention.OutboxDays < 0 || cfg.Retention.AIOpsRunsDays < 0 {
+		problems = append(problems, "RETENTION_*_DAYS 不能为负数（0 表示不自动清理）")
 	}
 
 	// Jenkins 是可选的全局兜底：服务可以在「集成」里单独绑定 Jenkins，
@@ -381,7 +411,11 @@ func Load() (Config, error) {
 // resolveCredentialKey 解析凭据加密密钥。
 // 支持两种写法：32 字节原始字符串，或 base64 编码的 32 字节。
 func resolveCredentialKey() ([]byte, error) {
-	raw := strings.TrimSpace(os.Getenv("CREDENTIAL_KEY"))
+	return ParseCredentialKey(os.Getenv("CREDENTIAL_KEY"))
+}
+
+func ParseCredentialKey(value string) ([]byte, error) {
+	raw := strings.TrimSpace(value)
 	if raw == "" {
 		return nil, errors.New("CREDENTIAL_KEY 未设置：SSH 密码将无法加密落库，请提供 32 字节密钥（base64 或原文）")
 	}

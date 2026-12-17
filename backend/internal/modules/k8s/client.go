@@ -630,7 +630,10 @@ func (c *Client) Scale(ctx context.Context, namespace, name string, replicas int
 // RolloutStatus 是发布流水线判断「新版本是否已经接管流量」的依据。
 // 比只看 readyReplicas 更严格：还要确认控制器已观察到这次变更（observedGeneration）。
 type RolloutStatus struct {
-	Generation int `json:"generation"`
+	UID            string
+	ActualReplicas int
+	ContainerIndex int
+	Generation     int `json:"generation"`
 	// SpecReplicas 是 spec.replicas（期望副本数），用来识别「被缩到 0 的服务」。
 	SpecReplicas       int      `json:"specReplicas"`
 	ObservedGeneration int      `json:"observedGeneration"`
@@ -684,6 +687,8 @@ func workloadCollectionPath(kind, namespace string) (string, error) {
 	return "/apis/apps/v1/namespaces/" + url.PathEscape(namespace) + "/" + segment, nil
 }
 
+var ErrWorkloadMissing = errors.New("工作负载不存在")
+
 // RolloutStatus 读取单个 Deployment / StatefulSet 的实时状态。container 为空时取第一个容器，
 // 指定了容器名则只返回该容器的镜像，供多容器工作负载做精确校验。
 func (c *Client) RolloutStatus(ctx context.Context, kind, namespace, name, container string) (RolloutStatus, error) {
@@ -696,14 +701,15 @@ func (c *Client) RolloutStatus(ctx context.Context, kind, namespace, name, conta
 		return RolloutStatus{}, err
 	}
 	if resp.Status == 404 {
-		return RolloutStatus{}, fmt.Errorf("%s %s/%s 不存在", workloadKindLabel(kind), namespace, name)
+		return RolloutStatus{}, fmt.Errorf("%s %s/%s: %w", workloadKindLabel(kind), namespace, name, ErrWorkloadMissing)
 	}
 	if err := resp.EnsureOK("读取工作负载状态"); err != nil {
 		return RolloutStatus{}, err
 	}
 	var payload struct {
 		Metadata struct {
-			Generation int `json:"generation"`
+			UID        string `json:"uid"`
+			Generation int    `json:"generation"`
 		} `json:"metadata"`
 		Spec struct {
 			Replicas int `json:"replicas"`
@@ -735,15 +741,18 @@ func (c *Client) RolloutStatus(ctx context.Context, kind, namespace, name, conta
 	}
 	specReplicas := payload.Spec.Replicas
 	image, first := "", ""
-	for _, ct := range payload.Spec.Template.Spec.Containers {
+	index := -1
+	for i, ct := range payload.Spec.Template.Spec.Containers {
 		if first == "" {
 			first = ct.Name
 		}
 		if container == "" {
 			if image == "" {
+				index = i
 				image = ct.Image
 			}
 		} else if ct.Name == container {
+			index = i
 			image = ct.Image
 		}
 	}
@@ -756,6 +765,7 @@ func (c *Client) RolloutStatus(ctx context.Context, kind, namespace, name, conta
 		replicas = payload.Status.Replicas
 	}
 	return RolloutStatus{
+		UID: payload.Metadata.UID, ActualReplicas: payload.Status.Replicas, ContainerIndex: index,
 		Generation: payload.Metadata.Generation, ObservedGeneration: payload.Status.ObservedGeneration,
 		SpecReplicas: specReplicas,
 		Replicas:     replicas, UpdatedReplicas: payload.Status.UpdatedReplicas,
@@ -1576,10 +1586,23 @@ func (c *Client) DeletePod(ctx context.Context, namespace, pod string) error {
 // JobSpec 描述一个平台内构建 Job 的最小结构。
 // 用 map 而非强类型 struct：Job 的字段组合随构建方式变化，
 // 平台内构建只关心 initContainer(clone) + 主容器(kaniko)。
+type Toleration struct {
+	Key               string `json:"key,omitempty"`
+	Operator          string `json:"operator,omitempty"`
+	Value             string `json:"value,omitempty"`
+	Effect            string `json:"effect,omitempty"`
+	TolerationSeconds *int64 `json:"tolerationSeconds,omitempty"`
+}
+
 type JobSpec struct {
-	Name      string
-	Namespace string
-	Labels    map[string]string
+	FSGroup                      int64
+	NodeSelector                 map[string]string
+	Tolerations                  []Toleration
+	AutomountServiceAccountToken *bool
+	ImagePullSecrets             []string
+	Name                         string
+	Namespace                    string
+	Labels                       map[string]string
 	// InitContainers 与 Containers 是完整容器描述（含 image/command/args/env/volumeMounts）。
 	InitContainers []map[string]any
 	Containers     []map[string]any
@@ -1591,11 +1614,12 @@ type JobSpec struct {
 	RestartPolicy           string
 	// BackoffLimit 是失败后的重试次数；nil 表示沿用 K8s 默认值（6）。
 	// 构建 Job 设为 0：同样的源码失败一次就够了，重试只会拖长排障时间。
-	BackoffLimit *int
+	ActiveDeadlineSeconds int64
+	BackoffLimit          *int
 }
 
 // CreateJob 创建一次构建 Job，等价于 kubectl apply 一个 batch/v1 Job。
-func (c *Client) CreateJob(ctx context.Context, spec JobSpec) error {
+func (c *Client) CreateJob(ctx context.Context, spec JobSpec) (string, error) {
 	namespace := spec.Namespace
 	if namespace == "" {
 		namespace = c.DefaultNamespace
@@ -1631,8 +1655,31 @@ func (c *Client) CreateJob(ctx context.Context, spec JobSpec) error {
 			},
 		},
 	}
+	podSpec := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if spec.FSGroup > 0 {
+		podSpec["securityContext"] = map[string]any{"fsGroup": spec.FSGroup, "seccompProfile": map[string]string{"type": "RuntimeDefault"}}
+	}
+	if len(spec.NodeSelector) > 0 {
+		podSpec["nodeSelector"] = spec.NodeSelector
+	}
+	if len(spec.Tolerations) > 0 {
+		podSpec["tolerations"] = spec.Tolerations
+	}
+	if len(spec.ImagePullSecrets) > 0 {
+		secrets := make([]map[string]string, 0, len(spec.ImagePullSecrets))
+		for _, name := range spec.ImagePullSecrets {
+			secrets = append(secrets, map[string]string{"name": name})
+		}
+		podSpec["imagePullSecrets"] = secrets
+	}
+	if spec.AutomountServiceAccountToken != nil {
+		podSpec["automountServiceAccountToken"] = *spec.AutomountServiceAccountToken
+	}
 	if spec.ServiceAccount != "" {
-		job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["serviceAccountName"] = spec.ServiceAccount
+		podSpec["serviceAccountName"] = spec.ServiceAccount
+	}
+	if spec.ActiveDeadlineSeconds > 0 {
+		job["spec"].(map[string]any)["activeDeadlineSeconds"] = spec.ActiveDeadlineSeconds
 	}
 	if spec.BackoffLimit != nil {
 		job["spec"].(map[string]any)["backoffLimit"] = *spec.BackoffLimit
@@ -1641,15 +1688,25 @@ func (c *Client) CreateJob(ctx context.Context, spec JobSpec) error {
 	path := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs"
 	resp, err := c.http.DoWithContentType(ctx, "POST", path, job, "application/json")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if resp.Status == 403 {
-		return fmt.Errorf("RBAC 权限不足：当前 Token 不能创建 Job（需要 create jobs 权限）")
+		return "", fmt.Errorf("RBAC 权限不足：当前 Token 不能创建 Job（需要 create jobs 权限）")
 	}
 	if resp.Status == 409 {
-		return fmt.Errorf("job %s 已存在（同名构建可能正在运行）", spec.Name)
+		return "", fmt.Errorf("job %s 已存在（同名构建可能正在运行）", spec.Name)
 	}
-	return resp.EnsureOK("创建构建 Job")
+	if err := resp.EnsureOK("创建构建 Job"); err != nil {
+		return "", err
+	}
+	var obj struct{ Metadata struct{ UID string } }
+	if err := resp.JSON(&obj); err != nil {
+		return "", err
+	}
+	if obj.Metadata.UID == "" {
+		return "", fmt.Errorf("创建 Job 未返回 UID")
+	}
+	return obj.Metadata.UID, nil
 }
 
 // JobStatus 返回 Job 是否完成以及成功与否。
@@ -1733,10 +1790,18 @@ func (c *Client) JobPods(ctx context.Context, namespace, jobName string) ([]stri
 // 这是平台内构建的实时日志来源：Kaniko 的构建输出按行回传，前端 SSE 直接透传。
 // 不走 httpx：httpx 是一次性读全 body 且限长，不适合长日志流。
 func (c *Client) StreamLogs(ctx context.Context, namespace, pod, container string, sink func(line string)) error {
+	return c.streamPodLogs(ctx, namespace, pod, container, "follow=true&tailLines=200", sink)
+}
+
+// StreamJobLogs follows a Job container from its first available line.
+func (c *Client) StreamJobLogs(ctx context.Context, namespace, pod, container string, sink func(string)) error {
+	return c.streamPodLogs(ctx, namespace, pod, container, "follow=true", sink)
+}
+
+func (c *Client) streamPodLogs(ctx context.Context, namespace, pod, container, query string, sink func(string)) error {
 	if container == "" {
 		container = "kaniko"
 	}
-	query := "follow=true&tailLines=200"
 	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(pod) +
 		"/log?container=" + url.QueryEscape(container) + "&" + query
 
@@ -1813,7 +1878,7 @@ func (c *Client) streamClient() (*http.Client, error) {
 // DeleteJob 删除构建 Job（级联删除其 Pod）。
 // CreateSecret 创建（或更新）一个 Opaque Secret，用于给构建 Pod 挂载凭据文件。
 // 只供平台内构建链路使用，内容通过 stringData 传输，不在本地/日志里落明文。
-func (c *Client) CreateSecret(ctx context.Context, namespace, name string, data map[string]string) error {
+func (c *Client) CreateSecret(ctx context.Context, namespace, name, jobName, jobUID string, data map[string]string) error {
 	if namespace == "" {
 		namespace = c.DefaultNamespace
 	}
@@ -1822,7 +1887,8 @@ func (c *Client) CreateSecret(ctx context.Context, namespace, name string, data 
 		"kind":       "Secret",
 		"type":       "Opaque",
 		"metadata": map[string]any{
-			"name": name,
+			"name":            name,
+			"ownerReferences": []map[string]string{{"apiVersion": "batch/v1", "kind": "Job", "name": jobName, "uid": jobUID}},
 			"labels": map[string]string{
 				"app.kubernetes.io/managed-by": "ops-platform",
 			},
@@ -1834,20 +1900,13 @@ func (c *Client) CreateSecret(ctx context.Context, namespace, name string, data 
 	if err != nil {
 		return err
 	}
-	if resp.Status == 409 {
-		// 同名残留（上次构建异常退出）：先删再建，避免卡住本次构建。
-		if delErr := c.DeleteSecret(ctx, namespace, name); delErr != nil {
-			return delErr
-		}
-		resp, err = c.http.DoWithContentType(ctx, "POST", path, secret, "application/json")
-		if err != nil {
-			return err
-		}
-	}
 	if resp.Status == 403 {
 		return fmt.Errorf("RBAC 权限不足：当前 Token 不能创建 Secret（需要 create secrets 权限）")
 	}
-	return resp.EnsureOK("创建构建凭据 Secret")
+	if resp.Status < 200 || resp.Status >= 300 {
+		return fmt.Errorf("创建构建凭据 Secret 失败（HTTP %d）", resp.Status)
+	}
+	return nil
 }
 
 // DeleteSecret 删除构建凭据。Secret 不存在视为清理完成。
@@ -1909,4 +1968,121 @@ func (c *Client) DeleteJob(ctx context.Context, namespace, name string) error {
 		return fmt.Errorf("删除构建 Job 失败（HTTP %d）", resp.StatusCode)
 	}
 	return nil
+}
+
+// BuildResult reads messages written by the clone init container and Kaniko itself.
+func (c *Client) BuildResult(ctx context.Context, ns, pod string) (string, string, error) {
+	resp, err := c.http.Get(ctx, "/api/v1/namespaces/"+url.PathEscape(ns)+"/pods/"+url.PathEscape(pod))
+	if err != nil {
+		return "", "", err
+	}
+	if err := resp.EnsureOK("读取构建结果"); err != nil {
+		return "", "", err
+	}
+	type status struct {
+		Name  string
+		State struct{ Terminated struct{ Message string } }
+	}
+	var obj struct {
+		Status struct{ InitContainerStatuses, ContainerStatuses []status }
+	}
+	if err := resp.JSON(&obj); err != nil {
+		return "", "", err
+	}
+	var sha, digest string
+	for _, s := range obj.Status.InitContainerStatuses {
+		if s.Name == "clone" {
+			sha = strings.TrimSpace(s.State.Terminated.Message)
+		}
+	}
+	for _, s := range obj.Status.ContainerStatuses {
+		if s.Name == "kaniko" {
+			digest = strings.TrimSpace(s.State.Terminated.Message)
+		}
+	}
+	return sha, digest, nil
+}
+
+// SwitchServiceSelector changes a Service only if its current selector still matches.
+func (c *Client) SwitchServiceSelector(ctx context.Context, namespace, name string, expected, next map[string]string) error {
+	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/services/" + url.PathEscape(name)
+	patch := []map[string]any{
+		{"op": "test", "path": "/spec/selector", "value": expected},
+		{"op": "replace", "path": "/spec/selector", "value": next},
+	}
+	resp, err := c.http.DoWithContentType(ctx, "PATCH", path, patch, "application/json-patch+json")
+	if err != nil {
+		return err
+	}
+	return resp.EnsureOK("切换 Service selector")
+}
+
+// DeleteJobInstance requests foreground deletion of the exact job created by the caller.
+func (c *Client) DeleteJobInstance(ctx context.Context, namespace, name, uid string) error {
+	if namespace == "" {
+		namespace = c.DefaultNamespace
+	}
+	path := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs/" + url.PathEscape(name)
+	options := map[string]any{
+		"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground",
+		"preconditions": map[string]string{"uid": uid},
+	}
+	resp, err := c.http.DoWithContentType(ctx, http.MethodDelete, path, options, "application/json")
+	if err != nil {
+		return err
+	}
+	if resp.Status == http.StatusNotFound {
+		return nil
+	}
+	return resp.EnsureOK("清理流水线 Job")
+}
+
+// PatchDeploymentRevision changes image and scale together. A concurrent rollout,
+// HPA update or recreation invalidates the generation/UID captured by the caller.
+func (c *Client) PatchDeploymentRevision(ctx context.Context, ns, name string, before RolloutStatus, image string, replicas int) (int, error) {
+	if before.UID == "" || before.ContainerIndex < 0 || before.Image == "" || replicas < 0 {
+		return 0, fmt.Errorf("缺少 Deployment 修订信息或容器不存在")
+	}
+	field := fmt.Sprintf("/spec/template/spec/containers/%d/image", before.ContainerIndex)
+	patch := []map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": before.UID},
+		{"op": "test", "path": "/metadata/generation", "value": before.Generation},
+		{"op": "test", "path": field, "value": before.Image},
+		{"op": "replace", "path": field, "value": image},
+		{"op": "add", "path": "/spec/replicas", "value": replicas},
+	}
+	resp, err := c.http.DoWithContentType(ctx, http.MethodPatch, deploymentPath(ns, name), patch, "application/json-patch+json")
+	if err != nil {
+		return 0, err
+	}
+	if err = resp.EnsureOK("更新 Deployment 修订（请检查是否有并发变更）"); err != nil {
+		return 0, err
+	}
+	var result struct{ Metadata struct{ Generation int } }
+	if err = resp.JSON(&result); err != nil {
+		return 0, err
+	}
+	if result.Metadata.Generation < 1 {
+		return 0, fmt.Errorf("缺少更新后的修订号")
+	}
+	return result.Metadata.Generation, nil
+}
+
+// RunnerClient issues a short-lived, namespace-scoped manager identity.
+// Never pass the registered cluster's credentials into a build Pod.
+func (c *Client) RunnerClient(ctx context.Context, namespace string) (*Client, error) {
+	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/serviceaccounts/pipeline-job-manager/token"
+	payload := map[string]any{"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": map[string]int{"expirationSeconds": 1200}}
+	resp, err := c.http.DoWithContentType(ctx, http.MethodPost, path, payload, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != 200 && resp.Status != 201 {
+		return nil, fmt.Errorf("无法签发 Runner 临时凭据（HTTP %d），请检查命名空间及 RBAC", resp.Status)
+	}
+	var result struct{ Status struct{ Token string } }
+	if err = resp.JSON(&result); err != nil || result.Status.Token == "" {
+		return nil, fmt.Errorf("Runner 临时凭据响应无效")
+	}
+	return NewClientFromRaw(RawClusterConn{APIServer: c.baseURL, Namespace: namespace, Token: result.Status.Token, CACert: c.caPEM, SkipTLS: c.skipTLS})
 }

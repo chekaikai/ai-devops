@@ -15,6 +15,7 @@ export interface LoginResponse {
 }
 
 export interface HostSSH {
+  credentialInvalid?: boolean
   user: string
   hasPassword: boolean
   port: number
@@ -130,6 +131,12 @@ export interface Service {
   buildArgs: string
   /** 是否已配置 git 访问凭据（凭据本身不回传） */
   hasGitCred: boolean
+  /** 构建工具链的服务级覆盖：空串表示沿用「构建工具链」页面里的默认值 */
+  buildImage: string
+  /** 服务级编译命令覆盖（多行，每行一条）；空串表示沿用工具链默认命令 */
+  buildCommands: string
+  /** 服务级运行基础镜像覆盖（Dockerfile 的 BASE_IMAGE）；空串表示沿用工具链默认 */
+  buildBaseImage: string
   targets: ServiceTarget[]
   /** 最近一次成功 K8s 发布的目标；没有 K8s 发布历史时为 undefined */
   k8sTarget?: {
@@ -831,4 +838,219 @@ export interface AssistantChatResponse {
 
 export interface AssistantActionResponse {
   result: AssistantActionResult
+}
+
+// ── 流水线（第二阶段 DAG 引擎）────────────────────────────────
+// 字段与后端 model 包一一对应，不做二次映射。
+
+export type PipelineStatus =
+  | 'pending'
+  | 'queued'
+  | 'running'
+  | 'success'
+  | 'failed'
+  | 'canceled'
+  | 'timeout'
+  | 'waiting_approval'
+  | 'skipped'
+
+export interface PipelineStepDef {
+  position?: { x: number; y: number }
+  key: string
+  name: string
+  plugin?: string
+  input?: Record<string, unknown>
+  needs?: string[]
+  condition?: string
+  retries?: number
+  timeoutSec?: number
+  continueOnError?: boolean
+  approval?: boolean
+}
+
+export interface PipelineStageDef {
+  key: string
+  name: string
+  steps: PipelineStepDef[]
+}
+
+export interface PipelineDefinition {
+  version: number
+  stages: PipelineStageDef[]
+  timeoutSec?: number
+  maxParallel?: number
+  /** YAML 里声明的非密钥变量，随版本快照固定（优先级低于平台变量表） */
+  variables?: Record<string, string>
+}
+
+export interface Pipeline {
+  id: string
+  name: string
+  description: string
+  enabled: boolean
+  latestVersion: number
+  createdAt: string
+  updatedAt: string
+  /** 定义来源：inline=平台内编辑，git=绑定代码仓库文件 */
+  sourceType?: 'inline' | 'git' | string
+  sourceServiceId?: string
+  sourceBranch?: string
+  sourcePath?: string
+  sourceCommit?: string
+}
+
+export interface PipelineVersion {
+  id: string
+  version: number
+  note: string
+  createdBy: string
+  createdAt: string
+  configHash: string
+}
+
+export interface PipelineVariable {
+  key: string
+  value?: string
+  secret: boolean
+  hasValue?: boolean
+  updatedAt?: string
+}
+
+/** 详情接口：头信息 + 最新配置 + 版本列表 + 掩码后的变量。 */
+export interface PipelineDetail extends Pipeline {
+  definition: PipelineDefinition
+  /** 最新版本保存的 YAML 原文（旧版本/纯可视化创建时由后端按定义渲染） */
+  yaml?: string
+  versions: PipelineVersion[]
+  variables: PipelineVariable[]
+  /** 仅绑定仓库（sourceType=git）时返回：推送触发地址与共享密钥 */
+  webhookPath?: string
+  webhookToken?: string
+}
+
+/** 推送触发结果（/api/v1/webhooks/git/{id} 的响应）。 */
+export interface PipelinePushResult {
+  executionId?: string
+  version?: number
+  synced?: boolean
+  ignored?: boolean
+  duplicate?: boolean
+}
+
+/** 从 Git 仓库导入流水线的入参。 */
+export interface PipelineImportInput {
+  name?: string
+  description?: string
+  enabled?: boolean
+  serviceId: string
+  branch?: string
+  path?: string
+  note?: string
+}
+
+export interface PipelineExecutionSummary {
+  id: string
+  pipelineId: string
+  pipelineName: string
+  versionId: string
+  version: number
+  status: PipelineStatus
+  trigger: string
+  actor: string
+  cancelRequested: boolean
+  error: string
+  createdAt: string
+  startedAt: string
+  finishedAt: string
+}
+
+export interface PipelineStageExecution {
+  id: string
+  executionId: string
+  stageKey: string
+  name: string
+  seq: number
+  status: PipelineStatus
+  startedAt: string
+  finishedAt: string
+}
+
+export interface PipelineStepExecution {
+  id: string
+  executionId: string
+  stageKey: string
+  stepKey: string
+  name: string
+  plugin: string
+  status: PipelineStatus
+  attempts: number
+  continueOnError: boolean
+  startedAt: string
+  finishedAt: string
+  error: string
+  output?: Record<string, unknown>
+}
+
+export interface PipelineApproval {
+  id: string
+  executionId: string
+  stepKey: string
+  status: 'pending' | 'approved' | 'rejected' | string
+  requestedAt: string
+  decidedAt: string
+  decidedBy: string
+  comment: string
+}
+
+/** 审批中心里的流水线审批：带流水线与执行上下文。 */
+export interface PipelineApprovalItem extends PipelineApproval {
+  pipelineId: string
+  pipelineName: string
+  executionStatus: PipelineStatus
+  stepName: string
+}
+
+export interface PipelineApprovalList {
+  items: PipelineApprovalItem[]
+  pendingCount: number
+}
+
+export interface PipelineArtifact {
+  id: string
+  executionId: string
+  stepKey: string
+  name: string
+  kind: string
+  ref: string
+  digest: string
+  size: number
+  createdAt: string
+}
+
+export interface PipelineExecutionDetail extends PipelineExecutionSummary {
+  variables?: Record<string, string>
+  snapshot: PipelineDefinition
+  stages: PipelineStageExecution[]
+  steps: PipelineStepExecution[]
+  approvals: PipelineApproval[]
+  artifacts: PipelineArtifact[]
+}
+
+/** 执行事件：type 取值见后端 events 包，前端按类型分支渲染。 */
+export interface PipelineEvent {
+  id: number
+  type: string
+  executionId: string
+  stepKey?: string
+  status?: string
+  message?: string
+  data?: Record<string, unknown>
+  createdAt: string
+}
+
+export interface PipelinePlugin {
+  name: string
+  version: string
+  description: string
+  category: string
 }

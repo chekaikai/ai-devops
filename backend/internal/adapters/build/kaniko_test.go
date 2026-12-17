@@ -1,6 +1,7 @@
 package build
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -29,19 +30,6 @@ func TestSanitizeName(t *testing.T) {
 		if len(got) > 52 {
 			t.Errorf("sanitizeName(%q) 结果过长: %d", in, len(got))
 		}
-	}
-}
-
-func TestEmbedCred(t *testing.T) {
-	got := embedCred("https://gitlab.example.com/group/app.git", "ci:tok123")
-	want := "https://ci:tok123@gitlab.example.com/group/app.git"
-	if got != want {
-		t.Errorf("embedCred = %q, want %q", got, want)
-	}
-
-	// 非 http 前缀原样返回。
-	if got := embedCred("git@gitlab.example.com:group/app.git", "x"); got != "git@gitlab.example.com:group/app.git" {
-		t.Errorf("embedCred ssh 形式被错误改写: %q", got)
 	}
 }
 
@@ -89,8 +77,49 @@ func TestBuildJob(t *testing.T) {
 	if !strings.Contains(cloneCmd, "--branch 'main'") {
 		t.Errorf("clone 命令缺少分支: %q", cloneCmd)
 	}
-	if !strings.Contains(cloneCmd, "ci:tok@") {
-		t.Errorf("clone 命令缺少凭据内嵌: %q", cloneCmd)
+	if strings.Contains(cloneCmd, "ci:tok") || strings.Contains(cloneCmd, "|| git clone") {
+		t.Errorf("clone 命令包含凭据或回退: %q", cloneCmd)
+	}
+
+	raw, err := json.Marshal(job)
+	if err != nil || strings.Contains(string(raw), spec.GitCred) {
+		t.Fatal("Git credential in Job")
+	}
+	cloneMounts := job.InitContainers[0]["volumeMounts"].([]map[string]any)
+	var mountedAuth bool
+	for _, m := range cloneMounts {
+		if m["name"] == "git-auth" && m["readOnly"] == true {
+			mountedAuth = true
+		}
+	}
+	if !mountedAuth {
+		t.Fatal("missing clone-only credential volume")
+	}
+	// 凭据文件不带执行位：只有 askpass 需要可执行。
+	for _, v := range job.Volumes {
+		if v["name"] != "git-auth" {
+			continue
+		}
+		secret, _ := v["secret"].(map[string]any)
+		items, _ := secret["items"].([]map[string]any)
+		if len(items) == 0 {
+			t.Fatal("git-auth 未按文件设置权限")
+		}
+		for _, it := range items {
+			mode, _ := it["mode"].(int)
+			key, _ := it["key"].(string)
+			if key == "askpass" && mode&0o111 == 0 {
+				t.Fatalf("askpass 缺少执行位: %v", it)
+			}
+			if key != "askpass" && mode&0o111 != 0 {
+				t.Fatalf("凭据文件 %s 带执行位: %v", key, it)
+			}
+		}
+	}
+	for _, m := range job.Containers[0]["volumeMounts"].([]map[string]any) {
+		if m["name"] == "git-auth" {
+			t.Fatal("Git credential visible to builder")
+		}
 	}
 
 	// 主容器 Kaniko 参数只带干净的 destination：凭据内嵌会让 Kaniko 直接报错。

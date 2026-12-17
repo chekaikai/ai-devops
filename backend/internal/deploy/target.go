@@ -326,7 +326,7 @@ func (t Target) Summary() string {
 // 只有「最后一个冒号位于最后一个斜杠之后」才算 tag 分隔符：
 // 否则 registry 的端口号（host:5000/app）会被误当成 tag。
 func SplitImageReference(ref string) (repo, tag string) {
-	ref = strings.TrimSpace(ref)
+	ref, _, _ = strings.Cut(strings.TrimSpace(ref), "@")
 	if ref == "" {
 		return "", ""
 	}

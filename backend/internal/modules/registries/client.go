@@ -379,7 +379,37 @@ func (c *Client) Tags(ctx context.Context, repo string) ([]TagItem, error) {
 }
 
 // HasTag 判断镜像 tag 是否真实存在，供「跳过构建」的发布流水线使用。
+var manifestDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 func (c *Client) HasTag(ctx context.Context, repo, tag string) (bool, error) {
+	if manifestDigest.MatchString(tag) {
+		if err := validateRepo(repo); err != nil {
+			return false, err
+		}
+		scope := "repository:" + repo + ":pull"
+		for attempt := 0; attempt < 2; attempt++ {
+			headers, err := c.authHeaders(ctx, scope)
+			if err != nil {
+				return false, err
+			}
+			if headers == nil {
+				headers = map[string]string{}
+			}
+			headers["Accept"] = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json"
+			resp, err := c.http.DoWithHeaders(ctx, http.MethodHead, "/v2/"+repo+"/manifests/"+tag, nil, "", headers)
+			if err != nil {
+				return false, err
+			}
+			if resp.Status == 401 && attempt == 0 {
+				c.invalidate(scope)
+				continue
+			}
+			if resp.Status == 404 {
+				return false, nil
+			}
+			return resp.Status == 200, resp.EnsureOK("核对镜像摘要")
+		}
+	}
 	tags, err := c.Tags(ctx, repo)
 	if err != nil {
 		return false, err

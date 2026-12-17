@@ -257,8 +257,8 @@ func (r *Repository) Update(ctx context.Context, id string, patch Patch) error {
 }
 
 // UpdateEncryptedPassword 专用于凭据加密迁移，只改密码列。
-func (r *Repository) UpdateEncryptedPassword(ctx context.Context, id, cipherText string) error {
-	if _, err := r.db.ExecContext(ctx, "UPDATE hosts SET ssh_password = ? WHERE id = ?", cipherText, id); err != nil {
+func (r *Repository) UpdateEncryptedPassword(ctx context.Context, id, original, cipherText string) error {
+	if _, err := r.db.ExecContext(ctx, "UPDATE hosts SET ssh_password = ? WHERE id = ? AND BINARY ssh_password = ?", cipherText, id, original); err != nil {
 		return fmt.Errorf("加密主机凭据失败: %w", err)
 	}
 	return nil

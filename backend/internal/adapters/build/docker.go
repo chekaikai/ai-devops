@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pcxx/ops-platform/internal/gitaccess"
 	"github.com/pcxx/ops-platform/internal/ports"
 )
 
@@ -43,6 +44,9 @@ func NewDockerBuilder(workDir string, timeout time.Duration) *DockerBuilder {
 
 // Run 执行一次 Docker 构建，阻塞到成功或失败，通过 sink 逐行回传日志。
 func (d *DockerBuilder) Run(ctx context.Context, spec ports.BuildSpec, sink func(string)) error {
+	emit := sink
+	sink = func(line string) { emit(gitaccess.Redact(line, spec.GitCred)) }
+
 	if strings.TrimSpace(spec.RepoURL) == "" {
 		return fmt.Errorf("平台内构建失败：服务未配置代码仓库地址（repo_url）")
 	}
@@ -54,6 +58,9 @@ func (d *DockerBuilder) Run(ctx context.Context, spec ports.BuildSpec, sink func
 	defer cancel()
 
 	sink("构建方式：本机 Docker（docker build，供虚拟机部署）")
+	if err := gitaccess.ValidateURL(spec.RepoURL); err != nil {
+		return err
+	}
 	sink(fmt.Sprintf("代码源：%s（分支 %s）", redactURL(spec.RepoURL), orDefault(spec.Branch, "master")))
 
 	// 1. clone 代码到临时目录。
@@ -62,7 +69,15 @@ func (d *DockerBuilder) Run(ctx context.Context, spec ports.BuildSpec, sink func
 		return err
 	}
 	defer func() { _ = os.RemoveAll(workspace) }()
-	sink(fmt.Sprintf("代码已拉取到 %s", workspace))
+	head, err := exec.CommandContext(ctx, "git", "-C", workspace, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return err
+	}
+	commit := strings.TrimSpace(string(head))
+	if spec.ExpectedCommit != "" && commit != spec.ExpectedCommit {
+		return fmt.Errorf("分支提交已变化，请重新提单")
+	}
+	sink("构建提交 " + commit)
 
 	// 2. docker build。
 	tag := spec.Destination
@@ -79,44 +94,49 @@ func (d *DockerBuilder) Run(ctx context.Context, spec ports.BuildSpec, sink func
 	}
 
 	// 4. docker push。
-	if err := d.push(buildCtx, spec, tag, sink); err != nil {
+	var digest string
+	pushLog := func(line string) {
+		if match := pushDigest.FindStringSubmatch(line); len(match) > 0 {
+			digest = match[1]
+		}
+		sink(line)
+	}
+	if err := d.push(buildCtx, spec, tag, pushLog); err != nil {
+		return err
+	}
+	if err := recordBuild(spec, commit, digest); err != nil {
 		return err
 	}
 	sink(fmt.Sprintf("镜像已推送到 %s", spec.Destination))
 	return nil
 }
 
-// clone 用 git 把代码拉到临时目录。凭据经 URL 内嵌，用完即焚。
+// clone 用 git 把代码拉到临时目录。凭据文件在工作区外单独清理。
 func (d *DockerBuilder) clone(ctx context.Context, spec ports.BuildSpec, sink func(string)) (string, error) {
+	if err := os.MkdirAll(d.WorkDir, 0700); err != nil {
+		return "", err
+	}
 	dir, err := os.MkdirTemp(d.WorkDir, "build-*")
 	if err != nil {
 		return "", fmt.Errorf("创建构建临时目录失败：%w", err)
 	}
-	url := spec.RepoURL
-	if strings.TrimSpace(spec.GitCred) != "" {
-		url = embedCred(url, spec.GitCred)
+	env, cleanup, err := gitaccess.Environment(spec.RepoURL, spec.GitCred)
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", err
 	}
+	defer cleanup()
 	branch := orDefault(spec.Branch, "master")
-	// 优先按分支 clone，失败回落到默认分支（兼容分支名拼写差异）。
-	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--branch", branch, url, dir)
-	out, runErr := cmd.CombinedOutput()
-	if runErr != nil {
-		// 回落到不指定分支的 clone。
-		cmd2 := exec.CommandContext(ctx, "git", "clone", "--depth", "1", url, dir)
-		out2, err2 := cmd2.CombinedOutput()
-		if err2 != nil {
-			_ = os.RemoveAll(dir)
-			return "", fmt.Errorf("拉取代码失败：%s", strings.TrimSpace(string(out2)))
-		}
-		out = out2
+	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--branch", branch, "--", spec.RepoURL, dir)
+	cmd.Env = env
+	if err := cmd.Run(); err != nil {
+		os.RemoveAll(dir)
+		return "", fmt.Errorf("拉取指定分支 %s 失败: %w", branch, err)
 	}
-	if strings.TrimSpace(string(out)) != "" {
-		// git clone 的 stderr 输出不是错误，正常透传最后几行即可。
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if strings.TrimSpace(line) != "" {
-				sink(line)
-			}
-		}
+	ref, err := exec.CommandContext(ctx, "git", "-C", dir, "symbolic-ref", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(ref)) != "refs/heads/"+branch {
+		os.RemoveAll(dir)
+		return "", fmt.Errorf("未检出指定分支 %s", branch)
 	}
 	return dir, nil
 }
@@ -129,7 +149,7 @@ func (d *DockerBuilder) build(ctx context.Context, workspace string, spec ports.
 	}
 	dockerfile := dockerfileArg(spec.DockerfilePath)
 	if dockerfile != "Dockerfile" {
-		args = append(args, "-f", dockerfile)
+		args = append(args, "-f", filepath.Join(workspace, dockerfile))
 	}
 	args = append(args, workspace)
 

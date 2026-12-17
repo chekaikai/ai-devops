@@ -48,6 +48,7 @@ func (h *Handler) Routes() chi.Router {
 	r := chi.NewRouter()
 
 	write := httpapi.RequireRole(identity.RoleAdmin, identity.RoleOperator)
+	admin := httpapi.RequireRole(identity.RoleAdmin)
 
 	r.Get("/", httpapi.Wrap(h.list))
 	r.Get("/groups", httpapi.Wrap(h.groups))
@@ -58,6 +59,8 @@ func (h *Handler) Routes() chi.Router {
 		sub.With(write).Patch("/", httpapi.Wrap(h.update))
 		sub.With(write).Delete("/", httpapi.Wrap(h.remove))
 		sub.Get("/probe", httpapi.Wrap(h.probe))
+		sub.Get("/host-key", httpapi.Wrap(h.hostKey))
+		sub.With(admin).Delete("/host-key", httpapi.Wrap(h.resetHostKey))
 		sub.With(write).Post("/terminal-ticket", httpapi.Wrap(h.terminalTicket))
 	})
 
@@ -197,6 +200,24 @@ func (h *Handler) probe(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpapi.WriteJSON(w, http.StatusOK, result)
+	return nil
+}
+
+func (h *Handler) hostKey(w http.ResponseWriter, r *http.Request) error {
+	known, err := h.svc.HostKey(r.Context(), chi.URLParam(r, "hostID"))
+	if err != nil {
+		return err
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"hostKey": known})
+	return nil
+}
+
+func (h *Handler) resetHostKey(w http.ResponseWriter, r *http.Request) error {
+	actor, _ := httpapi.UserFrom(r.Context())
+	if err := h.svc.ResetHostKey(r.Context(), chi.URLParam(r, "hostID"), actor); err != nil {
+		return err
+	}
+	httpapi.WriteNoContent(w)
 	return nil
 }
 

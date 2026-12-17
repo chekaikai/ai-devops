@@ -90,11 +90,13 @@ func (c Credentials) sshConfig() (*ssh.ClientConfig, error) {
 	return &ssh.ClientConfig{
 		User: c.User,
 		Auth: methods,
-		// 内网运维场景无法预置 known_hosts：主机重装、IP 复用都会导致校验失败，
-		// 反而逼着运维关闭校验。这里显式接受，属于已知取舍；
-		// 若后续接入 CMDB 主键下发，可替换为固定公钥校验。
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         c.Timeout,
+		// 主机指纹校验由 Dial 按 SSH_HOST_KEY_POLICY 装配（见 hostkey.go）。
+		// 这里先放一个拒绝一切的回调兜底：任何绕过 Dial 直接使用本配置的路径
+		// 都会失败，而不是悄悄退回「不校验」。
+		HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error {
+			return errors.New("SSH 主机指纹校验未装配")
+		},
+		Timeout: c.Timeout,
 	}, nil
 }
 
@@ -103,6 +105,9 @@ func (c Credentials) sshConfig() (*ssh.ClientConfig, error) {
 func Dial(ctx context.Context, ip string, creds Credentials) (*ssh.Client, error) {
 	cfg, err := creds.sshConfig()
 	if err != nil {
+		return nil, err
+	}
+	if err := applyHostKeyPolicy(ctx, creds.Address(ip), cfg); err != nil {
 		return nil, err
 	}
 
@@ -128,6 +133,10 @@ func Dial(ctx context.Context, ip string, creds Credentials) (*ssh.Client, error
 	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, creds.Address(ip), cfg)
 	if err != nil {
 		_ = netConn.Close()
+		if errors.Is(err, ErrHostKeyMismatch) {
+			// 指纹不一致不是「认证失败」，单独透出，便于上层展示可操作提示。
+			return nil, err
+		}
 		return nil, fmt.Errorf("SSH 认证失败（%s@%s）：%w", creds.User, ip, err)
 	}
 

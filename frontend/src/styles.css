@@ -2,81 +2,79 @@
    Element Plus 已经提供了组件级样式，这里再复制一遍只会让主题分裂。 */
 
 :root {
-  --brand: #2f6fed;
-  --brand-soft: #eef4ff;
-  --ink: #1b2a4b;
-  --ink-2: #5a6b87;
-  --ink-3: #9aa7bd;
-  --line: #e7ecf3;
-  --bg: #f2f5fa;
+  --brand: #3b82f6;
+  --brand-soft: rgba(59, 130, 246, 0.09);
+  --ink: #0f172a;
+  --ink-2: #475569;
+  --ink-3: #8492a6;
+  --line: rgba(15, 23, 42, 0.08);
+  --bg: #f6f7f9;
   --surface: #ffffff;
-  --ok: #16a34a;
-  --warn: #d97706;
-  --danger: #dc2626;
-  /* 企业级浅色风：适中圆角 + 轻投影 */
-  --radius: 14px;
-  --radius-sm: 10px;
-  --glass-blur: blur(14px) saturate(1.3);
-  --shadow-soft: 0 6px 20px rgba(29, 56, 112, 0.06), 0 2px 6px rgba(29, 56, 112, 0.04);
-  --shadow-lift: 0 12px 28px rgba(29, 56, 112, 0.12), 0 4px 10px rgba(29, 56, 112, 0.06);
+  --ok: #10b981;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  /* 现代极简架构风：克制圆角 + 1px 极细描边 + 轻层次投影 */
+  --radius: 12px;
+  --radius-sm: 9px;
+  --glass-blur: blur(16px) saturate(1.25);
+  --shadow-soft: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.04);
+  --shadow-lift: 0 4px 12px rgba(15, 23, 42, 0.07), 0 12px 28px rgba(15, 23, 42, 0.08);
 
   /* 二级表面：卡片内部的浅底、工具条、表头等 */
-  --surface-2: #f6f8fc;
-  --surface-3: #edf1f7;
-  --table-head-bg: rgba(246, 248, 252, 0.7);
-  --scroll-thumb: #cdd6e3;
-  --dot-idle: #b7c0cd;
+  --surface-2: #f8fafc;
+  --surface-3: #f1f5f9;
+  --table-head-bg: #f8fafc;
+  --scroll-thumb: #cbd5e1;
+  --dot-idle: #94a3b8;
 }
 
-/* ── 深色主题 ────────────────────────────────────────────────
-   只覆盖 token，页面里统一用变量取色；Element Plus 的深色变量
-   也对齐平台的「海军蓝」，避免默认 #141414 和卡片底色打架。 */
+/* ── 深色主题（Obsidian 黑曜石体系）─────────────────────────── */
 html.dark {
   color-scheme: dark;
 
-  --brand: #4b8bff;
-  --brand-soft: rgba(47, 111, 237, 0.18);
-  --ink: #e7edf7;
-  --ink-2: #c2cee0;
-  --ink-3: #8799b5;
-  --line: #1e2b43;
-  --bg: #0a1120;
-  --surface: #101a2b;
-  --surface-2: #16223a;
-  --surface-3: #1b2944;
-  --table-head-bg: rgba(22, 34, 58, 0.7);
-  --scroll-thumb: #33415a;
-  --dot-idle: #47586f;
+  --brand: #60a5fa;
+  --brand-soft: rgba(96, 165, 250, 0.14);
+  --ink: #f1f5f9;
+  --ink-2: #cbd5e1;
+  --ink-3: #7c8aa5;
+  --line: rgba(255, 255, 255, 0.08);
+  --bg: #090b10;
+  --surface: #11141c;
+  --surface-2: #161b26;
+  --surface-3: #1c2230;
+  --table-head-bg: rgba(22, 27, 38, 0.85);
+  --scroll-thumb: #2b3347;
+  --dot-idle: #475569;
   --ok: #34d399;
   --warn: #fbbf24;
   --danger: #f87171;
-  --shadow-soft: 0 8px 28px rgba(2, 8, 22, 0.42), 0 2px 8px rgba(2, 8, 22, 0.3);
-  --shadow-lift: 0 14px 36px rgba(2, 8, 22, 0.55), 0 4px 12px rgba(2, 8, 22, 0.4);
+  --shadow-soft: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 8px 28px rgba(0, 0, 0, 0.45);
+  --shadow-lift: 0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 14px 36px rgba(0, 0, 0, 0.6);
 
-  --el-color-primary: #4b8bff;
-  --el-bg-color: #101a2b;
-  --el-bg-color-page: #0a1120;
-  --el-bg-color-overlay: #16223a;
-  --el-text-color-primary: #e7edf7;
-  --el-text-color-regular: #c2cee0;
-  --el-text-color-secondary: #8799b5;
-  --el-text-color-placeholder: #6b7d97;
-  --el-border-color: #24334f;
-  --el-border-color-light: #1e2b43;
-  --el-border-color-lighter: #1a2539;
-  --el-border-color-extra-light: #172033;
-  --el-fill-color-blank: #101a2b;
-  --el-fill-color: #17233a;
-  --el-fill-color-light: #17233a;
-  --el-fill-color-lighter: #141e31;
-  --el-fill-color-extra-light: #121b2c;
-  --el-fill-color-dark: #1d2a44;
-  --el-mask-color: rgba(4, 9, 18, 0.72);
-  --el-box-shadow-light: 0 8px 24px rgba(0, 0, 0, 0.45);
-  --el-box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  --el-disabled-bg-color: #141e31;
-  --el-disabled-text-color: #5b6c86;
-  --el-disabled-border-color: #24334f;
+  --el-color-primary: #60a5fa;
+  --el-bg-color: #11141c;
+  --el-bg-color-page: #090b10;
+  --el-bg-color-overlay: #161b26;
+  --el-text-color-primary: #f1f5f9;
+  --el-text-color-regular: #cbd5e1;
+  --el-text-color-secondary: #7c8aa5;
+  --el-text-color-placeholder: #55627a;
+  --el-border-color: rgba(255, 255, 255, 0.1);
+  --el-border-color-light: rgba(255, 255, 255, 0.08);
+  --el-border-color-lighter: rgba(255, 255, 255, 0.06);
+  --el-border-color-extra-light: rgba(255, 255, 255, 0.04);
+  --el-fill-color-blank: #11141c;
+  --el-fill-color: #161b26;
+  --el-fill-color-light: #171d29;
+  --el-fill-color-lighter: #131822;
+  --el-fill-color-extra-light: #10141d;
+  --el-fill-color-dark: #1d2433;
+  --el-mask-color: rgba(4, 6, 12, 0.76);
+  --el-box-shadow-light: 0 8px 28px rgba(0, 0, 0, 0.55);
+  --el-box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  --el-disabled-bg-color: #131822;
+  --el-disabled-text-color: #525f77;
+  --el-disabled-border-color: rgba(255, 255, 255, 0.08);
 }
 
 * {
@@ -91,11 +89,13 @@ body,
 }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   background: var(--bg);
   color: var(--ink);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 .mono {
@@ -221,8 +221,9 @@ body {
 
 .stat-value {
   font-size: 26px;
-  font-weight: 680;
-  letter-spacing: -0.02em;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.025em;
   margin-top: 8px;
   line-height: 1.15;
 }
@@ -376,11 +377,11 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 16px 20px;
-  margin-bottom: 14px;
+  padding: 18px 22px;
+  margin-bottom: 16px;
   background:
-    radial-gradient(560px 190px at 92% 0%, rgba(34, 184, 207, 0.14), transparent 66%),
-    linear-gradient(120deg, var(--surface) 0%, var(--surface-2) 58%, rgba(47, 111, 237, 0.12) 100%);
+    radial-gradient(480px 160px at 96% -20%, color-mix(in srgb, var(--brand) 12%, transparent), transparent 70%),
+    var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow-soft);
@@ -394,17 +395,17 @@ body {
 }
 
 .hero-icon {
-  width: 44px;
-  height: 44px;
+  width: 42px;
+  height: 42px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 13px;
-  background: linear-gradient(135deg, #2f6fed, #22b8cf);
+  border-radius: 11px;
+  background: linear-gradient(135deg, var(--brand), color-mix(in srgb, var(--brand) 70%, #6366f1));
   color: #fff;
-  font-size: 22px;
-  box-shadow: 0 6px 16px rgba(47, 111, 237, 0.24);
+  font-size: 20px;
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--brand) 28%, transparent);
 }
 
 .hero-title {
@@ -1020,4 +1021,48 @@ html.dark body {
 .el-overlay {
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
+}
+
+/* ── 现代组件精修（按钮 / 输入框 / 表格 / 弹窗 / 标签）──────── */
+.el-button {
+  border-radius: 8px;
+  font-weight: 500;
+  transition: transform 0.14s ease, box-shadow 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.el-button--primary:not(.is-link):not(.is-text):not(.is-plain) {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12), 0 4px 12px color-mix(in srgb, var(--brand) 26%, transparent);
+}
+
+.el-button--primary:not(.is-link):not(.is-text):not(.is-plain):hover {
+  transform: translateY(-0.5px);
+}
+
+.el-input__wrapper,
+.el-select__wrapper,
+.el-textarea__inner {
+  border-radius: 8px;
+}
+
+.el-dialog {
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+}
+
+.el-table {
+  --el-table-border-color: var(--line);
+  --el-table-header-bg-color: var(--table-head-bg);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-table th.el-table__cell {
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+.el-tag {
+  border-radius: 6px;
+  font-weight: 500;
 }

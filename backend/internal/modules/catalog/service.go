@@ -13,6 +13,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/apperr"
 	"github.com/pcxx/ops-platform/internal/clock"
 	"github.com/pcxx/ops-platform/internal/cryptox"
+	"github.com/pcxx/ops-platform/internal/gitaccess"
 	"github.com/pcxx/ops-platform/internal/identity"
 )
 
@@ -49,10 +50,14 @@ type ServiceView struct {
 	ArtifactType   string `json:"artifactType"`
 	HealthCheckURL string `json:"healthCheckUrl"`
 	// 平台内构建配置（不依赖外部 Jenkins）。
-	DefaultBranch  string       `json:"defaultBranch"`
-	DockerfilePath string       `json:"dockerfilePath"`
-	BuildArgs      string       `json:"buildArgs"`
-	HasGitCred     bool         `json:"hasGitCred"` // 是否已配置 git 访问凭据（凭据本身不回传）
+	DefaultBranch  string `json:"defaultBranch"`
+	DockerfilePath string `json:"dockerfilePath"`
+	BuildArgs      string `json:"buildArgs"`
+	HasGitCred     bool   `json:"hasGitCred"` // 是否已配置 git 访问凭据（凭据本身不回传）
+	// 构建工具链的服务级覆盖，空串表示沿用「构建工具链」页面里的默认值。
+	BuildImage     string       `json:"buildImage"`
+	BuildCommands  string       `json:"buildCommands"`
+	BuildBaseImage string       `json:"buildBaseImage"`
 	Targets        []TargetView `json:"targets"`
 	// K8sTarget 只在服务有过成功的 K8s 发布时才有值；纯虚拟机服务为 null。
 	K8sTarget *K8sTargetView `json:"k8sTarget,omitempty"`
@@ -64,10 +69,18 @@ type ServiceView struct {
 type Service struct {
 	repo   *Repository
 	cipher *cryptox.Cipher
+	// languageValidator 由组装根注入（releases.ValidLanguage）：
+	// 可用语言来自「构建工具链」页面维护的配置，不再写死在 catalog 里。
+	languageValidator func(string) bool
 }
 
 func NewService(repo *Repository, cipher *cryptox.Cipher) *Service {
 	return &Service{repo: repo, cipher: cipher}
+}
+
+// SetLanguageValidator 注入语言校验函数。未注入时退回内置清单，保证单测不依赖外部模块。
+func (s *Service) SetLanguageValidator(fn func(string) bool) {
+	s.languageValidator = fn
 }
 
 // List 返回全部服务及其环境目标。
@@ -363,6 +376,47 @@ func (s *Service) MustFind(ctx context.Context, id string) (ServiceRow, error) {
 	return *row, nil
 }
 
+// Find 按 ID、key 或名称解析服务。流水线步骤的参数允许直接写服务名，
+// 这样 YAML / 可视化编辑器里不必出现一长串 UUID；写入 ID 的旧数据仍然兼容。
+func (s *Service) Find(ctx context.Context, idOrName string) (ServiceRow, error) {
+	key := strings.TrimSpace(idOrName)
+	if key == "" {
+		return ServiceRow{}, apperr.Validation("需要 serviceId（服务名或 ID）", nil)
+	}
+	row, err := s.findOptional(ctx, key)
+	if err != nil {
+		return ServiceRow{}, err
+	}
+	if row == nil {
+		return ServiceRow{}, apperr.NotFound("服务 " + key)
+	}
+	return *row, nil
+}
+
+// findOptional 按 ID、key、名称依次查找，找不到返回 (nil, nil)。
+func (s *Service) findOptional(ctx context.Context, idOrName string) (*ServiceRow, error) {
+	key := strings.TrimSpace(idOrName)
+	if key == "" {
+		return nil, nil
+	}
+	if row, err := s.repo.FindByID(ctx, key); err != nil || row != nil {
+		return row, err
+	}
+	if row, err := s.repo.FindByKey(ctx, key); err != nil || row != nil {
+		return row, err
+	}
+	rows, err := s.repo.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if strings.EqualFold(strings.TrimSpace(rows[i].Name), key) {
+			return &rows[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // FindTarget 返回环境目标，不存在时返回业务错误（提示里带上环境名，便于定位）。
 func (s *Service) FindTarget(ctx context.Context, serviceID, env string) (TargetRow, error) {
 	row, err := s.repo.FindTarget(ctx, serviceID, env)
@@ -422,6 +476,9 @@ func toView(row ServiceRow) ServiceView {
 		DockerfilePath: row.DockerfilePath,
 		BuildArgs:      row.BuildArgs,
 		HasGitCred:     row.GitCredential != "",
+		BuildImage:     row.BuildImage,
+		BuildCommands:  row.BuildCommands,
+		BuildBaseImage: row.BuildBaseImage,
 	}
 }
 
@@ -435,10 +492,15 @@ type BuildConfigInput struct {
 	BuildArgs      *string `json:"buildArgs"`
 	// GitCredential 为 nil 表示不修改；传入 "*" 表示清空。
 	GitCredential *string `json:"gitCredential"`
-	// Language 是服务使用的语言（java / node / python / go / other）。
+	// Language 是服务使用的语言（取值来自「构建工具链」页面）。
 	// 它决定发布时用哪套通用 Jenkinsfile：编译容器、编译命令、产物位置都随语言变。
 	// 落库复用 services.runtime 列——同一个概念不新增第二列。
 	Language *string `json:"language"`
+	// 以下是构建工具链的服务级覆盖：nil 表示不修改，空串表示清空（回到工具链默认值）。
+	// 同一个语言在不同项目里版本可能不一样（Java 8 / Java 17），所以粒度到服务。
+	BuildImage     *string `json:"buildImage"`
+	BuildCommands  *string `json:"buildCommands"`
+	BuildBaseImage *string `json:"buildBaseImage"`
 }
 
 // UpdateBuildConfig 更新服务的平台内构建配置并返回最新视图。
@@ -502,13 +564,28 @@ func (s *Service) UpdateBuildConfig(ctx context.Context, id string, in BuildConf
 		if raw == "" {
 			raw = "java"
 		}
-		if !validLanguage(raw) {
-			return ServiceView{}, apperr.Validation("语言只能是 java / node / python / go / other", nil)
+		if !s.validLanguage(raw) {
+			return ServiceView{}, apperr.Validation("语言只能是「构建工具链」页面里已启用的语言", nil)
 		}
 		language = raw
 	}
 
-	if err := s.repo.UpdateBuildConfig(ctx, id, repoURL, defaultBranch, dockerfilePath, buildArgs, encrypted, language); err != nil {
+	// 工具链覆盖项：nil 不改；空串清空，回到「构建工具链」页面的默认值。
+	buildImage := existing.BuildImage
+	if in.BuildImage != nil {
+		buildImage = strings.TrimSpace(*in.BuildImage)
+	}
+	buildCommands := existing.BuildCommands
+	if in.BuildCommands != nil {
+		buildCommands = strings.TrimSpace(*in.BuildCommands)
+	}
+	buildBaseImage := existing.BuildBaseImage
+	if in.BuildBaseImage != nil {
+		buildBaseImage = strings.TrimSpace(*in.BuildBaseImage)
+	}
+
+	if err := s.repo.UpdateBuildConfig(ctx, id, repoURL, defaultBranch, dockerfilePath, buildArgs, encrypted, language,
+		buildImage, buildCommands, buildBaseImage); err != nil {
 		return ServiceView{}, err
 	}
 	return s.Detail(ctx, id)
@@ -516,10 +593,12 @@ func (s *Service) UpdateBuildConfig(ctx context.Context, id string, in BuildConf
 
 // validLanguage 校验语言取值。
 //
-// 清单与 releases/toolchain.go 的 toolchainFor 保持一致：那边负责把别名归一化
-// 成四种工具链，这边只拦明显写错的值，免得用户把 "jvaa" 存进去后
-// 渲染时静默落到「其他」而看不出原因。
-func validLanguage(raw string) bool {
+// 可用语言由「构建工具链」页面维护，组装根会把 releases.ValidLanguage 注入进来；
+// 未注入时（单测等场景）退回内置清单，避免因为缺少外部模块而拒绝所有取值。
+func (s *Service) validLanguage(raw string) bool {
+	if s.languageValidator != nil {
+		return s.languageValidator(raw)
+	}
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "java", "maven", "spring", "springboot", "jdk",
 		"node", "nodejs", "npm", "vue", "react", "frontend", "web",
@@ -533,6 +612,9 @@ func validLanguage(raw string) bool {
 // validateRepoURL 只做最低限度的格式校验：空串表示「不自动构建」，
 // 非空时必须是 http(s) / ssh / git 协议地址，避免把任意文本当仓库地址传给 Kaniko。
 func validateRepoURL(raw string) error {
+	if err := gitaccess.ValidateURL(raw); err != nil {
+		return apperr.Validation(err.Error(), nil)
+	}
 	if raw == "" {
 		return nil
 	}

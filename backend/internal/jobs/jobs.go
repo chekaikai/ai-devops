@@ -32,6 +32,8 @@ import (
 const (
 	KindRelease      = "release"
 	KindConfigDeploy = "config_deploy"
+	// KindPipeline 是 DAG 流水线执行的调度任务，refID 为 executionID。
+	KindPipeline = "pipeline"
 )
 
 // 任务状态。注意与业务状态分离：
@@ -59,20 +61,31 @@ type Job struct {
 
 // Repository 是任务表的读写入口。
 type Repository struct {
-	db *store.DB
+	db     *store.DB
+	worker string
 }
 
-func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
+func NewRepository(db *store.DB) *Repository { return &Repository{db: db, worker: uuid.NewString()} }
 
 // Enqueue 投递一个任务。同一业务对象已有进行中的任务时直接复用，
 // 避免「点两次审批通过」产生两个执行器抢同一张发布单。
 func (r *Repository) Enqueue(ctx context.Context, kind, refID string) (string, error) {
+	var id string
+	err := r.db.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = r.EnqueueTx(ctx, tx, kind, refID)
+		return err
+	})
+	return id, err
+}
+
+func (r *Repository) EnqueueTx(ctx context.Context, tx *sql.Tx, kind, refID string) (string, error) {
 	const findActive = `SELECT id FROM jobs
 		WHERE kind = ? AND ref_id = ? AND status IN ('queued','running')
 		ORDER BY created_at DESC LIMIT 1`
 
 	var existing string
-	err := r.db.QueryRowContext(ctx, findActive, kind, refID).Scan(&existing)
+	err := tx.QueryRowContext(ctx, findActive, kind, refID).Scan(&existing)
 	switch {
 	case err == nil:
 		return existing, nil
@@ -84,7 +97,7 @@ func (r *Repository) Enqueue(ctx context.Context, kind, refID string) (string, e
 	ts := clock.Now()
 	const insert = `INSERT INTO jobs (id, kind, ref_id, status, attempts, cancel_requested, error, created_at, updated_at)
 	                VALUES (?, ?, ?, 'queued', 0, 0, '', ?, ?)`
-	if _, err := r.db.ExecContext(ctx, insert, id, kind, refID, ts, ts); err != nil {
+	if _, err := tx.ExecContext(ctx, insert, id, kind, refID, ts, ts); err != nil {
 		return "", fmt.Errorf("投递任务失败: %w", err)
 	}
 	return id, nil
@@ -94,11 +107,15 @@ func (r *Repository) Enqueue(ctx context.Context, kind, refID string) (string, e
 //
 // MySQL 没有 UPDATE ... RETURNING，改用「事务 + FOR UPDATE SKIP LOCKED」：
 // 两个副本同时领取时，各自锁住不同的行，不会重复执行同一个任务。
+//
+// 领取条件带 attempts < max_attempts：毒任务（每次领取都在开始前崩掉）不能
+// 无限重排刷库，超限的任务由 FailExhausted 收敛为 failed 交人工核对。
 func (r *Repository) Claim(ctx context.Context) (*Job, error) {
 	var claimed *Job
 	err := r.db.Tx(ctx, func(tx *sql.Tx) error {
 		const q = `SELECT id, kind, ref_id, status, attempts, cancel_requested, error, created_at, updated_at
-			FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED`
+			FROM jobs WHERE status = 'queued' AND attempts < max_attempts
+			ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED`
 
 		job := &Job{}
 		err := tx.QueryRowContext(ctx, q).Scan(
@@ -114,8 +131,8 @@ func (r *Repository) Claim(ctx context.Context) (*Job, error) {
 
 		now := clock.Now()
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?`,
-			now, job.ID); err != nil {
+			`UPDATE jobs SET status = 'running', handler_started=0, worker_id=?, lease_until=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND, attempts = attempts + 1, updated_at = ? WHERE id = ?`,
+			r.worker, now, job.ID); err != nil {
 			return fmt.Errorf("领取任务失败: %w", err)
 		}
 
@@ -147,7 +164,7 @@ func (r *Repository) MarkCancelled(ctx context.Context, id string) error {
 }
 
 func (r *Repository) setStatus(ctx context.Context, id, status, reason string) error {
-	const q = `UPDATE jobs SET status = ?, error = ?, updated_at = ? WHERE id = ?`
+	const q = `UPDATE jobs SET status = ?, error = ?, updated_at = ?, lease_until=NULL, worker_id=NULL WHERE id = ?`
 	if _, err := r.db.ExecContext(ctx, q, status, reason, clock.Now(), id); err != nil {
 		return fmt.Errorf("更新任务状态失败: %w", err)
 	}
@@ -209,7 +226,7 @@ type Handler interface {
 // Recoverer 由业务模块实现：进程重启后把「卡在执行中」的业务状态收敛成可重试的失败态。
 // 与 Handler 分开是因为恢复逻辑不应重新执行任务。
 type Recoverer interface {
-	RecoverInterrupted(ctx context.Context, interrupted []Job) error
+	RecoverInterrupted(ctx context.Context, job Job) (string, error)
 }
 
 // Dispatcher 负责轮询任务表并把任务分发给 handler。
@@ -284,41 +301,97 @@ func (d *Dispatcher) Stop() {
 	}
 }
 
-// Recover 在启动时调用一次：把上次进程遗留的 running 任务标记为失败，
-// 并通知业务模块收敛自己的状态。
+// Recover takes ownership only after expiry. Interrupted external work needs reconciliation before retry.
 func (d *Dispatcher) Recover(ctx context.Context) error {
-	interrupted, err := d.repo.ListByStatus(ctx, StatusRunning)
-	if err != nil {
-		return err
-	}
-	if len(interrupted) == 0 {
-		return nil
-	}
-
-	// 先按类型归组，交给业务模块改业务表，再把任务本身标记失败。
-	grouped := make(map[string][]Job)
-	for _, job := range interrupted {
-		grouped[job.Kind] = append(grouped[job.Kind], job)
+	// 先收敛超过最大尝试次数的排队任务：它们再也领不出来，
+	// 留在 queued 只会让队列看起来「有活却不动」。
+	if n, err := d.repo.FailExhausted(ctx); err != nil {
+		d.log.Error("收敛超限任务失败", "error", err)
+	} else if n > 0 {
+		d.log.Warn("任务超过最大尝试次数，已标记失败待人工核对", "count", n)
 	}
 
-	for kind, list := range grouped {
-		if rec, ok := d.recover[kind]; ok {
-			if err := rec.RecoverInterrupted(ctx, list); err != nil {
-				d.log.Error("恢复中断任务失败", "kind", kind, "count", len(list), "error", err)
+	for {
+		var job Job
+		var started bool
+		err := d.repo.db.Tx(ctx, func(tx *sql.Tx) error {
+			err := tx.QueryRowContext(ctx, `SELECT id,kind,ref_id,attempts,handler_started FROM jobs WHERE status='running' AND (lease_until IS NULL OR lease_until<=UTC_TIMESTAMP(6)) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&job.ID, &job.Kind, &job.RefID, &job.Attempts, &started)
+			if err != nil {
+				return err
 			}
+			if !started {
+				// 领取后还没开始执行（handler_started=0）：直接重新排队是安全的，
+				// 外部系统一定没被调用过。
+				_, err = tx.ExecContext(ctx, "UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL WHERE id=?", job.ID)
+				return err
+			}
+			job.Attempts++
+			_, err = tx.ExecContext(ctx, "UPDATE jobs SET worker_id=?,attempts=?,lease_until=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE id=?", d.repo.worker, job.Attempts, job.ID)
+			return err
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !started {
+			continue
+		}
+
+		// 到这里已经重新拿到执行权（worker_id + attempts 都换了），
+		// 后续写入用 owned ctx 再过一次执行权校验。
+		owned := d.repo.owned(ctx, job)
+		status := StatusFailed
+		reason := "执行租约过期，请核对外部执行结果后重试"
+		rec := d.recover[job.Kind]
+		if rec == nil {
+			if err := d.repo.setStatus(owned, job.ID, status, reason); err != nil {
+				return err
+			}
+			continue
+		}
+		resolved, recErr := rec.RecoverInterrupted(owned, job)
+		if recErr != nil {
+			// 单条恢复失败不能打断整轮：否则这一条过期任务会每 10 秒
+			// 把后面所有待恢复的任务一起堵死。收敛成失败并能被人工核对。
+			d.log.Error("恢复中断任务失败", "jobId", job.ID, "kind", job.Kind, "error", recErr)
+			if err := d.repo.setStatus(owned, job.ID, StatusFailed, "恢复中断任务失败："+recErr.Error()); err != nil {
+				return err
+			}
+			continue
+		}
+		if resolved != StatusFailed {
+			reason = ""
+		}
+		if err := d.repo.setStatus(owned, job.ID, resolved, reason); err != nil {
+			return err
 		}
 	}
-
-	for _, job := range interrupted {
-		if err := d.repo.MarkFailed(ctx, job.ID, "执行进程重启，任务中断（可重试）"); err != nil {
-			d.log.Error("标记中断任务失败", "jobId", job.ID, "error", err)
-		}
-	}
-
-	d.log.Warn("已收敛上次进程遗留的执行中任务", "count", len(interrupted))
-	return nil
 }
 
+// FailExhausted 把已经用完尝试次数的排队任务收敛为失败。
+// 这些任务通常是「每次领取后、真正开始执行前就崩溃」，继续重排没有意义。
+func (r *Repository) FailExhausted(ctx context.Context) (int64, error) {
+	const q = `UPDATE jobs SET status='failed', error=?, worker_id=NULL, lease_until=NULL, updated_at=?
+		WHERE status='queued' AND attempts >= max_attempts`
+	res, err := r.db.ExecContext(ctx, q, "超过最大尝试次数，请核对外部执行结果后人工处理", clock.Now())
+	if err != nil {
+		return 0, fmt.Errorf("收敛超限任务失败: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+func (r *Repository) owned(ctx context.Context, job Job) context.Context {
+	return store.WithWriteGuard(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM jobs WHERE id=? AND status='running' AND worker_id=? AND attempts=? AND lease_until>UTC_TIMESTAMP(6) FOR UPDATE`, job.ID, r.worker, job.Attempts).Scan(&one)
+		if err != nil {
+			return fmt.Errorf("任务执行权校验失败: %w", err)
+		}
+		return nil
+	})
+}
 func (d *Dispatcher) loop() {
 	defer d.wg.Done()
 
@@ -329,11 +402,17 @@ func (d *Dispatcher) loop() {
 	interval := d.poll
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
+	recovery := time.NewTicker(10 * time.Second)
+	defer recovery.Stop()
 
 	for {
 		select {
 		case <-d.stop:
 			return
+		case <-recovery.C:
+			if err := d.Recover(context.Background()); err != nil {
+				d.log.Error("恢复过期任务失败", "error", err)
+			}
 		case <-timer.C:
 			claimed, capacityFull := d.drain()
 			switch {
@@ -381,7 +460,7 @@ func (d *Dispatcher) drain() (claimed int, capacityFull bool) {
 }
 
 func (d *Dispatcher) launch(job Job) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(d.repo.owned(context.Background(), job))
 
 	d.mu.Lock()
 	d.running[job.ID] = cancel
@@ -399,43 +478,53 @@ func (d *Dispatcher) launch(job Job) {
 
 		// 已排队就被取消：不必启动执行器。
 		if job.CancelRequested {
-			if err := d.repo.MarkCancelled(context.Background(), job.ID); err != nil {
+			if err := d.repo.MarkCancelled(context.WithoutCancel(ctx), job.ID); err != nil {
 				d.log.Error("标记取消失败", "jobId", job.ID, "error", err)
 			}
 			return
 		}
 
-		go d.watchCancel(ctx, job.ID, cancel)
+		go d.watchCancel(ctx, job, cancel)
 
 		handler, ok := d.handlers[job.Kind]
 		if !ok {
-			_ = d.repo.MarkFailed(context.Background(), job.ID, "没有注册该类型的任务执行器: "+job.Kind)
+			_ = d.repo.MarkFailed(context.WithoutCancel(ctx), job.ID, "没有注册该类型的任务执行器: "+job.Kind)
 			d.log.Error("任务类型未注册", "kind", job.Kind, "jobId", job.ID)
 			return
 		}
 
+		if _, err := d.repo.db.ExecContext(ctx, "UPDATE jobs SET handler_started=1 WHERE id=?", job.ID); err != nil {
+			d.log.Error("确认任务执行权失败", "jobId", job.ID, "error", err)
+			return
+		}
 		d.log.Info("任务开始执行", "jobId", job.ID, "kind", job.Kind, "refId", job.RefID)
 		err := handler.Handle(ctx, job)
 
 		// 取消优先于结果判定：被取消的任务即使内部返回 nil 也不该算成功。
 		if ctx.Err() != nil {
-			_ = d.repo.MarkCancelled(context.Background(), job.ID)
+			if err := d.repo.MarkCancelled(context.WithoutCancel(ctx), job.ID); err != nil {
+				d.log.Warn("取消结果未提交", "jobId", job.ID, "error", err)
+				return
+			}
 			d.log.Info("任务已取消", "jobId", job.ID, "kind", job.Kind)
 			return
 		}
 		if err != nil {
-			_ = d.repo.MarkFailed(context.Background(), job.ID, err.Error())
+			_ = d.repo.MarkFailed(context.WithoutCancel(ctx), job.ID, err.Error())
 			d.log.Error("任务执行失败", "jobId", job.ID, "kind", job.Kind, "error", err)
 			return
 		}
-		_ = d.repo.MarkSucceeded(context.Background(), job.ID)
+		if err := d.repo.MarkSucceeded(context.WithoutCancel(ctx), job.ID); err != nil {
+			d.log.Error("成功结果未提交", "jobId", job.ID, "error", err)
+			return
+		}
 		d.log.Info("任务执行成功", "jobId", job.ID, "kind", job.Kind, "refId", job.RefID)
 	}()
 }
 
 // watchCancel 轮询取消标记。用轮询而不是内存通知，
 // 是为了让「另一个副本收到取消请求」也能生效。
-func (d *Dispatcher) watchCancel(ctx context.Context, jobID string, cancel context.CancelFunc) {
+func (d *Dispatcher) watchCancel(ctx context.Context, job Job, cancel context.CancelFunc) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
@@ -444,8 +533,19 @@ func (d *Dispatcher) watchCancel(ctx context.Context, jobID string, cancel conte
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if d.repo.IsCancelRequested(context.Background(), jobID) {
-				d.log.Info("收到取消请求", "jobId", jobID)
+			renewCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			_, err := d.repo.db.ExecContext(renewCtx, "UPDATE jobs SET lease_until=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE id=?", job.ID)
+			stop()
+			if err != nil {
+				// 续租走的是带执行权守卫的 ctx：失败意味着这条任务已经被别的
+				// Worker 接管（worker_id / attempts 变了），必须立刻停手，
+				// 否则会和接管者同时写同一张发布单。
+				d.log.Warn("任务续租失败，已失去执行权，停止执行", "jobId", job.ID, "error", err)
+				cancel()
+				return
+			}
+			if d.repo.IsCancelRequested(ctx, job.ID) {
+				d.log.Info("收到取消请求", "jobId", job.ID)
 				cancel()
 				return
 			}

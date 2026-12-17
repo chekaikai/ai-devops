@@ -26,12 +26,13 @@ import (
 
 // SSHView 是 SSH 配置的安全视图：只暴露「有没有密码」，绝不回传密码本身。
 type SSHView struct {
-	User             string `json:"user"`
-	HasPassword      bool   `json:"hasPassword"`
-	Port             int    `json:"port"`
-	CredentialSource string `json:"credentialSource"`
-	UserSet          bool   `json:"userSet"`
-	PortSet          bool   `json:"portSet"`
+	CredentialInvalid bool   `json:"credentialInvalid,omitempty"`
+	User              string `json:"user"`
+	HasPassword       bool   `json:"hasPassword"`
+	Port              int    `json:"port"`
+	CredentialSource  string `json:"credentialSource"`
+	UserSet           bool   `json:"userSet"`
+	PortSet           bool   `json:"portSet"`
 }
 
 // View 是列表/详情返回的主机结构。
@@ -450,6 +451,62 @@ func (s *Service) Remove(ctx context.Context, id string, actor identity.User) er
 
 func (s *Service) Groups(ctx context.Context) ([]string, error) { return s.repo.ListGroups(ctx) }
 
+// HostKey 查询主机当前已信任的 SSH 指纹；未登记或未开启 TOFU 时返回 nil。
+func (s *Service) HostKey(ctx context.Context, id string) (*connectivity.KnownHost, error) {
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, apperr.NotFound("主机")
+	}
+	store := connectivity.HostKeys()
+	if store == nil {
+		return nil, nil
+	}
+	port := row.SSHPort
+	if port <= 0 {
+		port = s.cfg.Port
+	}
+	addr := net.JoinHostPort(row.IP, strconv.Itoa(port))
+	known, ok, err := store.Lookup(ctx, addr)
+	if err != nil {
+		return nil, fmt.Errorf("查询主机指纹失败: %w", err)
+	}
+	if !ok {
+		return nil, nil
+	}
+	return &known, nil
+}
+
+// ResetHostKey 清除主机的已信任 SSH 指纹，下一次连接重新走 TOFU 登记。
+// 主机重装或 IP 复用后由管理员调用，操作会写入审计日志。
+func (s *Service) ResetHostKey(ctx context.Context, id string, actor identity.User) error {
+	row, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return apperr.NotFound("主机")
+	}
+	store := connectivity.HostKeys()
+	if store == nil {
+		return nil
+	}
+	port := row.SSHPort
+	if port <= 0 {
+		port = s.cfg.Port
+	}
+	addr := net.JoinHostPort(row.IP, strconv.Itoa(port))
+	if err := store.Forget(ctx, addr); err != nil {
+		return fmt.Errorf("重置主机指纹失败: %w", err)
+	}
+	s.record(ctx, actor, "host.reset_host_key", id,
+		fmt.Sprintf("重置主机 %s (%s) 的 SSH 指纹记录", row.Name, addr))
+	s.log.Info("已重置主机 SSH 指纹", "hostId", id, "address", addr, "actor", actor.ID)
+	return nil
+}
+
 // Probe 探测连通性：SSH 端口 + exporter 端口，SSH 可达时再回读 hostname。
 func (s *Service) Probe(ctx context.Context, id string) (ProbeResult, error) {
 	row, err := s.repo.FindByID(ctx, id)
@@ -587,12 +644,41 @@ func (s *Service) SSHCredentials(ctx context.Context, id string) (connectivity.C
 
 // DeployHost 给发布流水线提供一台纳管主机的连接参数。
 // 与 SSHCredentials 共用同一套解密逻辑，避免「终端能连、发布连不上」的凭据漂移。
-func (s *Service) DeployHost(ctx context.Context, id string) (string, string, connectivity.Credentials, error) {
-	creds, target, err := s.SSHCredentials(ctx, id)
+// 支持按 ID、主机名或 IP 解析，方便流水线 YAML / 表单用可读名称引用主机。
+func (s *Service) DeployHost(ctx context.Context, idOrName string) (string, string, connectivity.Credentials, error) {
+	row, err := s.findByRef(ctx, idOrName)
 	if err != nil {
 		return "", "", connectivity.Credentials{}, err
 	}
-	return target.Name, target.IP, creds, nil
+	creds, err := s.credentials(*row)
+	if err != nil {
+		return "", "", connectivity.Credentials{}, err
+	}
+	return row.Name, row.IP, creds, nil
+}
+
+// findByRef 按 ID → 名称 → IP 依次解析主机。
+func (s *Service) findByRef(ctx context.Context, ref string) (*Row, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, apperr.NotFound("主机")
+	}
+	if row, err := s.repo.FindByID(ctx, ref); err != nil {
+		return nil, err
+	} else if row != nil {
+		return row, nil
+	}
+	if row, err := s.repo.FindByName(ctx, ref); err != nil {
+		return nil, err
+	} else if row != nil {
+		return row, nil
+	}
+	if row, err := s.repo.FindByIP(ctx, ref); err != nil {
+		return nil, err
+	} else if row != nil {
+		return row, nil
+	}
+	return nil, apperr.NotFound("主机 " + ref)
 }
 
 // HostsByGroup 返回某个主机组内全部可连接主机（含解密凭据），供配置下发 SSH 直连使用。
@@ -618,7 +704,7 @@ func (s *Service) HostsByGroup(ctx context.Context, group string) ([]connectivit
 //
 // 幂等：已经带 enc:v1: 前缀的行会被跳过，可以每次启动都跑。
 // 不做这件事的话，「升级到 Go 版」之后旧数据仍然是明文躺在库里。
-func (s *Service) EncryptLegacyCredentials(ctx context.Context) (int, error) {
+func (s *Service) EncryptLegacyCredentials(ctx context.Context, old ...*cryptox.Cipher) (int, error) {
 	rows, err := s.repo.AllForCredentialMigration(ctx)
 	if err != nil {
 		return 0, err
@@ -626,14 +712,27 @@ func (s *Service) EncryptLegacyCredentials(ctx context.Context) (int, error) {
 
 	migrated := 0
 	for _, row := range rows {
-		if cryptox.IsEncrypted(row.SSHPassword) {
-			continue
+		plain := row.SSHPassword
+		if cryptox.IsEncrypted(plain) {
+			if _, err := s.cipher.Decrypt(plain); err == nil {
+				continue
+			}
+			if len(old) == 0 || old[0] == nil {
+				s.log.Warn("SSH 凭据无法解密，请在主机管理更新或配置历史密钥", "host", row.Name)
+				continue
+			}
+			prev, e := old[0].Decrypt(plain)
+			if e != nil || prev == "" || cryptox.IsEncrypted(prev) {
+				s.log.Warn("原密钥无法解密，未改动 SSH 凭据", "host", row.Name)
+				continue
+			}
+			plain = prev
 		}
-		encrypted, err := s.cipher.Encrypt(row.SSHPassword)
+		encrypted, err := s.cipher.Encrypt(plain)
 		if err != nil {
 			return migrated, fmt.Errorf("加密主机 %s 的凭据失败: %w", row.Name, err)
 		}
-		if err := s.repo.UpdateEncryptedPassword(ctx, row.ID, encrypted); err != nil {
+		if err := s.repo.UpdateEncryptedPassword(ctx, row.ID, row.SSHPassword, encrypted); err != nil {
 			return migrated, err
 		}
 		migrated++
@@ -717,6 +816,7 @@ func (s *Service) toRef(row Row) ports.HostRef {
 }
 
 func (s *Service) toView(row Row, metric *ports.HostMetrics) View {
+	_, credentialErr := s.cipher.Decrypt(row.SSHPassword)
 	status := row.Status
 	// 最近一次探测失败 → 展示为 offline：数据库里的 status 是纳管时写死的静态值，
 	// 不会因为机器实际下线而自动变化，必须用探测结果覆盖，否则界面的绿点永远不红。
@@ -763,9 +863,9 @@ func (s *Service) toView(row Row, metric *ports.HostMetrics) View {
 			User:             sshUser,
 			HasPassword:      row.SSHPassword != "" || s.cfg.Password != "",
 			Port:             sshPort,
-			CredentialSource: credentialSource(row),
-			UserSet:          row.SSHUser != "",
-			PortSet:          row.SSHPort > 0,
+			CredentialSource: credentialSource(row), CredentialInvalid: credentialErr != nil,
+			UserSet: row.SSHUser != "",
+			PortSet: row.SSHPort > 0,
 		},
 		LastSeen: lastSeen,
 		Metrics:  metric,

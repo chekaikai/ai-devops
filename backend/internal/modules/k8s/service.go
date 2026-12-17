@@ -596,7 +596,7 @@ func (s *Service) ConsumeExecTicket(token string) (ExecTicket, bool) {
 // ClientFor 供发布流水线复用集群连接：凭据解密、停用校验都在这里统一完成，
 // 返回集群名是为了让发布日志能显示「连的是哪个集群」而不是一串 ID。
 func (s *Service) ClientFor(ctx context.Context, id string) (*Client, string, error) {
-	row, err := s.repo.FindByID(ctx, id)
+	row, err := s.findCluster(ctx, id)
 	if err != nil {
 		return nil, "", err
 	}
@@ -611,6 +611,28 @@ func (s *Service) ClientFor(ctx context.Context, id string) (*Client, string, er
 		return nil, "", err
 	}
 	return client, row.Name, nil
+}
+
+// findCluster 按 ID 或集群名称解析集群。流水线步骤（构建/部署）的参数允许
+// 直接写集群名，不必让用户去复制 UUID；写入 ID 的历史数据仍然优先按 ID 匹配。
+func (s *Service) findCluster(ctx context.Context, idOrName string) (*ClusterRow, error) {
+	key := strings.TrimSpace(idOrName)
+	if key == "" {
+		return nil, nil
+	}
+	if row, err := s.repo.FindByID(ctx, key); err != nil || row != nil {
+		return row, err
+	}
+	rows, err := s.repo.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if strings.EqualFold(strings.TrimSpace(rows[i].Name), key) {
+			return &rows[i], nil
+		}
+	}
+	return nil, nil
 }
 
 // Options 返回创建发布单时可选的命名空间与工作负载。

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
-import type { OverviewResponse, Release, Service, Approval, Finding } from '@/lib/types'
+import { deploymentRows, hostEnvironmentRows } from '@/lib/environmentDistribution'
+import type { HostOverview, K8sCluster, K8sResourceList, OverviewResponse, Release, Service, Approval, Finding } from '@/lib/types'
 import { useAuthStore } from '@/stores/auth'
 import ReleaseStatusTag from '@/components/ReleaseStatusTag.vue'
 
@@ -23,7 +24,7 @@ const { data: releaseData } = useQuery({
   queryFn: () => request<{ items: Release[] }>('/api/releases?limit=200'),
   refetchInterval: 60_000,
 })
-const { data: serviceData } = useQuery({
+const { data: serviceData, isPending: servicesPending, isError: servicesError } = useQuery({
   queryKey: ['dashboard-services'],
   queryFn: () => request<{ items: Service[] }>('/api/services'),
   refetchInterval: 60_000,
@@ -106,18 +107,48 @@ const barX = (index: number) => 6 + index * (300 / 14) + 2
 const barH = (value: number) => (value / trendMax.value) * 70
 const envPct = (count: number) => Math.round((count / envMax.value) * 100)
 
-const envCounts = computed(() => {
-  const counts: Record<string, number> = {}
+const envSource = ref<'hosts' | 'k8s' | 'targets'>('hosts')
+const live = computed(() => envSource.value === 'k8s')
+const showHosts = computed(() => envSource.value === 'hosts')
+const { data: hostData, isPending: hostsPending, isError: hostsError } = useQuery({
+  queryKey: ['hosts'],
+  queryFn: () => request<HostOverview>('/api/hosts'),
+  enabled: showHosts,
+  refetchInterval: 30_000,
+})
+const { data: runtime, isError: runtimeError, isPending: runtimePending } = useQuery({
+  queryKey: ['dashboard-deployments'],
+  enabled: live,
+  refetchInterval: 30_000,
+  retry: false,
+  queryFn: async () => {
+    const { items } = await request<{ items: K8sCluster[] }>('/api/k8s')
+    const clusters = items.filter(c => c.enabled)
+    const results = await Promise.allSettled(clusters.map(async c => {
+      const { list } = await request<{ list: K8sResourceList }>(`/api/k8s/${c.id}/resources/deployments`)
+      return deploymentRows(list.items).map(row => ({
+        ...row, name: clusters.length > 1 ? `${c.name} / ${row.name}` : row.name,
+      }))
+    }))
+    return {
+      rows: results.flatMap(r => r.status === 'fulfilled' ? r.value : []),
+      failed: clusters.filter((_, i) => results[i].status === 'rejected').map(c => c.name),
+      enabled: clusters.length,
+    }
+  },
+})
+const envRows = computed<{ name: string; total: number; ready?: number }[]>(() => {
+  if (showHosts.value) return hostEnvironmentRows(hostData.value?.items ?? [])
+  if (live.value) return runtimeError.value ? [] : runtime.value?.rows ?? []
+  const counts = new Map<string, number>()
   for (const svc of serviceData.value?.items ?? []) {
-    for (const target of svc.targets ?? []) {
-      const env = target.env
-      if (env in counts) counts[env]++
-      else counts[env] = (counts[env] ?? 0) + 1
+    for (const env of new Set(svc.targets?.map(target => target.env))) {
+      counts.set(env, (counts.get(env) ?? 0) + 1)
     }
   }
-  return counts
+  return [...counts].map(([name, total]) => ({ name, total }))
 })
-const envMax = computed(() => Math.max(1, ...Object.values(envCounts.value)))
+const envMax = computed(() => Math.max(1, ...envRows.value.map(row => row.total)))
 
 const pendingApprovals = computed(() => (approvalData.value?.items ?? []).slice(0, 4))
 const topFindings = computed(() => (findingData.value?.items ?? []).slice(0, 4))
@@ -259,15 +290,32 @@ const userName = computed(() => auth.user?.name || auth.user?.email || '')
       <div class="panel">
         <div class="panel-title">
           <span>{{ t('dashboard.envTitle') }}</span>
-          <span class="tiny muted">{{ t('dashboard.envSub') }}</span>
+          <el-radio-group v-model="envSource" size="small" :aria-label="t('dashboard.envTitle')">
+            <el-radio-button value="hosts">{{ t('hosts.title') }}</el-radio-button>
+            <el-radio-button value="k8s">K8s</el-radio-button>
+            <el-radio-button value="targets">{{ t('dashboard.envSub') }}</el-radio-button>
+          </el-radio-group>
         </div>
         <div class="panel-pad">
-          <div v-for="(count, env) in envCounts" :key="env" class="env-row">
-            <span class="env-name">{{ env }}</span>
-            <div class="env-bar"><i :style="{ width: envPct(count) + '%' }"></i></div>
-            <b>{{ count }}</b>
-          </div>
-          <div class="env-tip">{{ t('dashboard.envTip') }}</div>
+          <div v-if="showHosts ? hostsPending : live ? runtimePending : servicesPending" class="muted">{{ t('common.loading') }}</div>
+          <div v-else-if="showHosts ? hostsError : live ? runtimeError : servicesError" role="alert">{{ t('common.requestFailed') }}</div>
+          <template v-else>
+            <div v-if="live && runtime?.failed.length" role="alert">
+              {{ t('dashboard.envFailure', { names: runtime.failed.join(', ') }) }}
+            </div>
+            <div v-if="live && !runtime?.enabled" class="muted">{{ t('dashboard.envDisabled') }}</div>
+            <div v-else-if="!envRows.length && !(live && runtime?.failed.length)" class="muted">{{ t('common.empty') }}</div>
+            <div v-for="row in envRows" :key="row.name" class="env-row">
+              <span class="env-name" :title="row.name">{{ row.name }}</span>
+              <div class="env-bar">
+                <div :style="{ width: envPct(row.total) + '%' }">
+                  <i :style="{ width: row.ready !== undefined ? (row.ready / row.total * 100) + '%' : '100%' }"></i>
+                </div>
+              </div>
+              <b>{{ row.ready !== undefined ? row.ready + ' / ' : '' }}{{ row.total }}</b>
+            </div>
+            <div class="env-tip">{{ t(showHosts ? 'dashboard.envHosts' : live ? 'dashboard.envRuntime' : 'dashboard.envTip') }}</div>
+          </template>
         </div>
       </div>
     </div>
@@ -276,7 +324,7 @@ const userName = computed(() => auth.user?.name || auth.user?.email || '')
       <div class="panel">
         <div class="panel-title">
           <span>{{ t('dashboard.recentReleases') }}</span>
-          <el-link type="primary" :underline="false" class="tiny" @click="router.push('/releases')">{{ t('dashboard.allRecords') }}</el-link>
+          <el-link type="primary" :underline="false" class="tiny" @click="router.push('/release-history')">{{ t('dashboard.allRecords') }}</el-link>
         </div>
         <el-table :data="data?.recentReleases ?? []" size="default" @row-click="openRelease" class="clickable">
           <el-table-column :label="t('dashboard.colService')" min-width="150">
@@ -424,9 +472,10 @@ const userName = computed(() => auth.user?.name || auth.user?.email || '')
 .trend-legend i, .list-row .sev { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; }
 .trend-legend i.ok { background: var(--ok); }
 .trend-legend i.bad { background: var(--danger); }
-.env-row { display: grid; grid-template-columns: 42px 1fr 32px; align-items: center; gap: 10px; margin: 12px 0; font-size: 12px; }
-.env-name { color: var(--ink-2); font-weight: 600; }
+.env-row { display: grid; grid-template-columns: minmax(0, 30%) 1fr auto; align-items: center; gap: 10px; margin: 12px 0; font-size: 12px; }
+.env-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-weight: 600; }
 .env-bar { height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.env-bar > div { height: 100%; background: #609bff45; border-radius: 4px; }
 .env-bar i { display: block; height: 100%; border-radius: 4px; background: var(--brand); }
 .env-row b { text-align: right; font-variant-numeric: tabular-nums; }
 .env-tip { margin-top: 14px; font-size: 11px; color: var(--ink-3); }

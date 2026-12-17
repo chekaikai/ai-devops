@@ -2,8 +2,10 @@ package releases
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -49,22 +51,30 @@ func NewEventStore(db *store.DB) *EventStore {
 }
 
 // Publish 先落库再广播。
-// 落库失败不影响广播：宁可丢一次回放，也不要卡住正在跑的发布。
+// 事务提交后通知本地订阅者补读。
 func (s *EventStore) Publish(ctx context.Context, releaseID string, ev Event) {
 	ev.ReleaseID = releaseID
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO release_events (release_id, payload, created_at) VALUES (?, ?, ?)`,
-		releaseID, string(payload), clock.Now())
-	if err == nil {
-		if id, idErr := res.LastInsertId(); idErr == nil {
-			ev.ID = id
+	// Serialize ID allocation per release so a reader cannot advance past an uncommitted event.
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		var one int
+		if err := tx.QueryRowContext(ctx, "SELECT 1 FROM releases WHERE id=? FOR UPDATE", releaseID).Scan(&one); err != nil {
+			return err
 		}
+		res, err := tx.ExecContext(ctx, "INSERT INTO release_events (release_id,payload,created_at) VALUES (?,?,?)", releaseID, string(payload), clock.Now())
+		if err != nil {
+			return err
+		}
+		ev.ID, err = res.LastInsertId()
+		return err
+	})
+	if err != nil {
+		slog.Error("保存发布事件失败", "release", releaseID, "error", err)
+		return
 	}
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for ch := range s.subs[releaseID] {
@@ -99,7 +109,7 @@ func (s *EventStore) Since(ctx context.Context, releaseID string, after int64, l
 		}
 		var ev Event
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			continue // 历史脏数据不该阻断整条流的回放
+			ev = Event{Type: "release.log", ReleaseID: releaseID, Line: "历史事件内容无法解析"}
 		}
 		ev.ID = seq
 		out = append(out, ev)
@@ -109,7 +119,7 @@ func (s *EventStore) Since(ctx context.Context, releaseID string, after int64, l
 
 // Subscribe 订阅某个发布单的实时事件，返回取消函数。
 func (s *EventStore) Subscribe(releaseID string) (<-chan Event, func()) {
-	ch := make(chan Event, 128)
+	ch := make(chan Event, 1)
 
 	s.mu.Lock()
 	if s.subs[releaseID] == nil {
@@ -153,44 +163,37 @@ func (s *EventStore) Stream(ctx context.Context, w http.ResponseWriter, releaseI
 
 	sent := lastID
 
-	history, err := s.Since(ctx, releaseID, lastID, 500)
-	if err == nil {
-		for _, ev := range history {
-			if err := writeEvent(w, ev); err != nil {
-				return nil
-			}
-			sent = ev.ID
-		}
-		flusher.Flush()
-	}
-
+	poll := time.NewTicker(time.Second)
+	defer poll.Stop()
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
-
 	for {
+		for {
+			page, err := s.Since(ctx, releaseID, sent, 500)
+			if err != nil {
+				return err
+			}
+			for _, ev := range page {
+				if err := writeEvent(w, ev); err != nil {
+					return err
+				}
+				sent = ev.ID
+			}
+			if len(page) > 0 {
+				flusher.Flush()
+			}
+			if len(page) < 500 {
+				break
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-
+		case <-ch:
+		case <-poll.C:
 		case <-heartbeat.C:
-			// 心跳注释行，防止中间代理把空闲连接判成超时。
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
-				return nil
-			}
-			flusher.Flush()
-
-		case ev, ok := <-ch:
-			if !ok {
-				return nil
-			}
-			if ev.ID != 0 && ev.ID <= sent {
-				continue // 已经被回放覆盖
-			}
-			if err := writeEvent(w, ev); err != nil {
-				return nil
-			}
-			if ev.ID != 0 {
-				sent = ev.ID
+				return err
 			}
 			flusher.Flush()
 		}

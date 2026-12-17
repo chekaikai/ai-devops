@@ -2,9 +2,7 @@ package releases
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 
 	"github.com/pcxx/ops-platform/internal/apperr"
@@ -23,6 +22,7 @@ import (
 	"github.com/pcxx/ops-platform/internal/modules/audit"
 	"github.com/pcxx/ops-platform/internal/modules/auth"
 	"github.com/pcxx/ops-platform/internal/modules/catalog"
+	"github.com/pcxx/ops-platform/internal/outbox"
 	"github.com/pcxx/ops-platform/internal/store"
 )
 
@@ -87,12 +87,15 @@ type View struct {
 
 // CreateInput 是创建发布单的入参（已通过 handler 校验）。
 type CreateInput struct {
-	ServiceID string
-	Env       string
-	Version   string
-	Branch    string
-	Target    deploy.Target
-	DryRun    bool
+	sourceCommit    string
+	rollbackFrom    string
+	rollbackVersion string
+	ServiceID       string
+	Env             string
+	Version         string
+	Branch          string
+	Target          deploy.Target
+	DryRun          bool
 	// SkipBuild 表示制品已存在，流水线第 2 步改为复用镜像而非触发 Jenkins。
 	SkipBuild    bool
 	RegistryID   string
@@ -155,9 +158,45 @@ type Service struct {
 	db        *store.DB
 	log       *slog.Logger
 	commits   CommitResolver
+	// outbox 启用后，发布状态事件与业务写入同事务落库，由后台投递器异步投递。
+	// 为空时保持原行为：事务提交后直接写事件流。
+	outbox *outbox.Repository
 	// platformBuild 表示 PLATFORM_BUILD=kaniko：开启后未绑定 Jenkins 的服务
 	// 由平台自己的 Kaniko 构建 Pod 完成构建。
 	platformBuild bool
+}
+
+// AttachOutbox 启用事务性发件箱。
+//
+// 用可选注入而不是加构造参数：新建发布、审批、重试的事务边界不变，
+// 未启用时行为与历史完全一致（提交后直接广播），便于分批灰度。
+func (s *Service) AttachOutbox(repo *outbox.Repository) { s.outbox = repo }
+
+// emitTx 把一条状态事件写进调用方事务。
+//
+// 返回 needPublish=true 表示没有启用 outbox，调用方必须在事务提交后直接广播，
+// 否则前端收不到这次状态变化。
+func (s *Service) emitTx(ctx context.Context, tx *sql.Tx, releaseID string, ev Event) (bool, error) {
+	ev.ReleaseID = releaseID
+	if s.outbox == nil {
+		return true, nil
+	}
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return false, fmt.Errorf("序列化发布事件失败: %w", err)
+	}
+	if err := s.outbox.EnqueueTx(ctx, tx, outbox.AggregateRelease, releaseID, ev.Type, payload); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// publishAfterCommit 是未启用 outbox 时的回退路径。
+func (s *Service) publishAfterCommit(ctx context.Context, releaseID string, ev Event, needed bool) {
+	if !needed {
+		return
+	}
+	s.events.Publish(ctx, releaseID, ev)
 }
 
 // BuildEngine 返回本次发布实际由谁执行构建：jenkins / platform。
@@ -340,7 +379,7 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 	if autoApprove {
 		status, approvalStatus = StatusApproved, approvals.StatusApproved
 	}
-	commit := "sha-" + randomHex(4)
+	commit := in.sourceCommit
 
 	// 会签链：清洗后落库。空链退化为单级审批。
 	chain := normalizeChain(in.ApprovalChain)
@@ -351,13 +390,13 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 	// 灰度序列：清洗后落库。空表示不灰度。
 	weights := normalizeWeights(in.GrayWeights)
 
-	// 绑定了 GitLab 的服务取真实提交；未绑定或上游暂时不可达时回落到占位值，
+	// 绑定了 GitLab 的服务取真实提交；无法解析时留空，由平台构建记录实际提交，
 	// 不能因为代码仓库抖动就让整个发布流程提不了单。
-	if s.commits != nil {
+	if !in.SkipBuild && s.commits != nil {
 		if sha, _, err := s.commits(ctx, in.ServiceID, in.Branch); err == nil && sha != "" {
 			commit = sha
 		} else if err != nil {
-			s.log.Warn("读取 GitLab 最新提交失败，使用占位 sha", "serviceId", in.ServiceID, "reason", err)
+			s.log.Warn("读取 GitLab 最新提交失败，将在构建时记录提交", "serviceId", in.ServiceID, "reason", err)
 		}
 	}
 
@@ -379,61 +418,52 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 		})
 	}
 
+	releaseRow := Row{
+		RollbackFrom: in.rollbackFrom, RollbackToVersion: in.rollbackVersion,
+		ID:              releaseID,
+		ServiceID:       service.ID,
+		Env:             in.Env,
+		Version:         in.Version,
+		Branch:          in.Branch,
+		CommitSHA:       commit,
+		Status:          status,
+		RequestedBy:     actor.ID,
+		RequestedByName: actor.Name,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		TargetType:      target.Type,
+		Target:          target,
+		DryRun:          in.DryRun,
+		SkipBuild:       in.SkipBuild,
+		RegistryID:      in.RegistryID,
+		RedeployFrom:    in.RedeployFrom,
+		Image:           image,
+		Pipeline:        in.Pipeline,
+		Language:        in.Language,
+		ApprovalChain:   encodeChain(chain),
+		GrayWeights:     encodeWeights(weights),
+	}
+	approvalRow := approvals.Row{
+		ID:              approvalID,
+		ReleaseID:       releaseID,
+		Status:          approvalStatus,
+		RequestedBy:     actor.ID,
+		RequestedByName: actor.Name,
+		CreatedAt:       now,
+		Seq:             1,
+		Total:           chainTotal,
+		LevelName:       levelName(chain, 0),
+	}
+	approvedEvent := Event{Type: "release.updated", Status: StatusApproved}
+	var needPublish bool
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := s.repo.Insert(ctx, tx, Row{
-			ID:              releaseID,
-			ServiceID:       service.ID,
-			Env:             in.Env,
-			Version:         in.Version,
-			Branch:          in.Branch,
-			CommitSHA:       commit,
-			Status:          status,
-			RequestedBy:     actor.ID,
-			RequestedByName: actor.Name,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-			TargetType:      target.Type,
-			Target:          target,
-			DryRun:          in.DryRun,
-			SkipBuild:       in.SkipBuild,
-			RegistryID:      in.RegistryID,
-			RedeployFrom:    in.RedeployFrom,
-			Image:           image,
-			Pipeline:        in.Pipeline,
-			Language:        in.Language,
-			ApprovalChain:   encodeChain(chain),
-			GrayWeights:     encodeWeights(weights),
-		}); err != nil {
-			return err
-		}
-		if err := s.approvals.Insert(ctx, tx, approvals.Row{
-			ID:              approvalID,
-			ReleaseID:       releaseID,
-			Status:          approvalStatus,
-			RequestedBy:     actor.ID,
-			RequestedByName: actor.Name,
-			CreatedAt:       now,
-			Seq:             1,
-			Total:           chainTotal,
-			LevelName:       levelName(chain, 0),
-		}); err != nil {
-			return err
-		}
-		if autoApprove {
-			if err := s.approvals.Decide(ctx, tx, approvalID, approvals.StatusApproved,
-				actor.ID, actor.Name, "一键重新发布：复用已发布配置，自动放行"); err != nil {
-				return err
-			}
-			if err := s.repo.UpdateInTx(ctx, tx, releaseID, Patch{
-				ApprovedBy: &actor.ID, ApprovedByName: &actor.Name, ApprovedAt: &now,
-			}); err != nil {
-				return err
-			}
-		}
-		return s.repo.InsertSteps(ctx, tx, steps)
+		var txErr error
+		needPublish, txErr = s.insertReleaseTx(ctx, tx, releaseRow, approvalRow, steps, autoApprove,
+			"一键重新发布：复用已发布配置，自动放行")
+		return txErr
 	})
 	if err != nil {
-		return View{}, err
+		return View{}, releaseConflict(err)
 	}
 
 	mode := "预演"
@@ -459,17 +489,56 @@ func (s *Service) create(ctx context.Context, in CreateInput, actor identity.Use
 			image, mode, build, approveNote)
 	}
 	if autoApprove {
-		// 与审批通过走同一条路径：即使进程此刻崩溃，任务也在表里，重启后会重新领取。
-		if _, err := s.jobs.Enqueue(ctx, jobs.KindRelease, releaseID); err != nil {
-			return View{}, err
-		}
-		s.events.Publish(ctx, releaseID, Event{Type: "release.updated", ReleaseID: releaseID, Status: StatusApproved})
+		s.publishAfterCommit(ctx, releaseID, approvedEvent, needPublish)
 	}
 	s.log.Info("发布单已创建", "releaseId", releaseID, "service", service.Key,
 		"env", in.Env, "version", in.Version, "requestedBy", actor.ID, "autoApprove", autoApprove)
 	s.recordAudit(ctx, actor, action, releaseID, detail)
 
 	return s.Detail(ctx, releaseID)
+}
+
+// insertReleaseTx 把一条发布单的初始状态完整写进调用方事务。
+//
+// 抽出来是为了让「正常提单」与「回滚提单」共用同一段写入逻辑。回滚必须在
+// 锁定来源单的同一个事务里建单：否则「读到 success → 期间来源单转为失败 →
+// 仍建出回滚单」这种漂移在生产上无法复现，也无法解释。
+//
+// autoApprove=true 时同时投递任务、写审批决策和状态事件，三件事与建单同生共死。
+func (s *Service) insertReleaseTx(ctx context.Context, tx *sql.Tx, row Row, approval approvals.Row,
+	steps []StepRow, autoApprove bool, approveNote string) (bool, error) {
+	if err := s.repo.Insert(ctx, tx, row); err != nil {
+		return false, err
+	}
+	if err := s.approvals.Insert(ctx, tx, approval); err != nil {
+		return false, err
+	}
+	needPublish := false
+	if autoApprove {
+		if _, err := s.jobs.EnqueueTx(ctx, tx, jobs.KindRelease, row.ID); err != nil {
+			return false, err
+		}
+		if err := s.approvals.Decide(ctx, tx, approval.ID, approvals.StatusApproved,
+			row.RequestedBy, row.RequestedByName, approveNote); err != nil {
+			return false, err
+		}
+		if err := s.repo.UpdateInTx(ctx, tx, row.ID, Patch{
+			ApprovedBy:     &row.RequestedBy,
+			ApprovedByName: &row.RequestedByName,
+			ApprovedAt:     &row.CreatedAt,
+		}); err != nil {
+			return false, err
+		}
+		var err error
+		needPublish, err = s.emitTx(ctx, tx, row.ID, Event{Type: "release.updated", Status: StatusApproved})
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := s.repo.InsertSteps(ctx, tx, steps); err != nil {
+		return false, err
+	}
+	return needPublish, nil
 }
 
 // Latest 返回某服务在某环境最近一条可复用的终态发布单，供「立即发布」确认框展示配置。
@@ -521,6 +590,17 @@ func (s *Service) PipelineScript(ctx context.Context, in ScriptInput) (string, s
 		// 构建参数要进 Jenkinsfile 的 --build-arg：内网环境下 Dockerfile 的基础镜像
 		// 往往靠 BASE_IMAGE 指向 Harbor，漏了它构建就会去外网拉镜像直到超时。
 		in.BuildArgs = parseBuildArgs(service.BuildArgs)
+		// 构建工具链的服务级覆盖：调用方（构建配置弹窗正在编辑）给的优先，
+		// 没给就用服务目录里存的；都为空表示沿用「构建工具链」页面里的默认值。
+		if strings.TrimSpace(in.BuildImage) == "" {
+			in.BuildImage = service.BuildImage
+		}
+		if strings.TrimSpace(in.BuildCommands) == "" {
+			in.BuildCommands = service.BuildCommands
+		}
+		if strings.TrimSpace(in.BuildBaseImage) == "" {
+			in.BuildBaseImage = service.BuildBaseImage
+		}
 		// 制品类型以调用方为准；没传就用服务目录里设定的默认（image / jar / war）。
 		if strings.TrimSpace(in.ArtifactType) == "" {
 			in.ArtifactType = service.ArtifactType
@@ -636,6 +716,9 @@ func (s *Service) redeployFrom(ctx context.Context, tmpl Row, in RedeployInput, 
 			image = target.Image(strings.TrimSpace(tmpl.ServiceKey), version)
 		}
 	}
+	if !skipBuild {
+		image, _, _ = strings.Cut(image, "@")
+	}
 	if repo, _ := deploy.SplitImageReference(image); repo != "" {
 		target.ImageRepo = repo
 	}
@@ -684,22 +767,41 @@ func (s *Service) Approve(ctx context.Context, approvalID string, actor identity
 	now := clock.Now()
 	// 是否是最后一级会签：Seq 已到达 Total（1-based 序号）。
 	finalLevel := approval.Seq >= approval.Total
+	// needPublish 只在未启用 outbox 时为 true（事务提交后直接广播）。
+	var needPublish bool
 
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := s.lockDecision(ctx, tx, approval); err != nil {
+			return err
+		}
 		if finalLevel {
+			if _, err := s.jobs.EnqueueTx(ctx, tx, jobs.KindRelease, release.ID); err != nil {
+				return err
+			}
 			if err := s.approvals.Decide(ctx, tx, approvalID, approvals.StatusApproved, actor.ID, actor.Name, comment); err != nil {
 				return err
 			}
 			status := StatusApproved
-			return s.repo.UpdateInTx(ctx, tx, release.ID, Patch{
+			if err := s.repo.UpdateInTx(ctx, tx, release.ID, Patch{
 				Status:         &status,
 				ApprovedBy:     &actor.ID,
 				ApprovedByName: &actor.Name,
 				ApprovedAt:     &now,
-			})
+			}); err != nil {
+				return err
+			}
+			// 最终审批：状态、审批决策、任务投递、待发事件必须同生共死。
+			var emitErr error
+			needPublish, emitErr = s.emitTx(ctx, tx, release.ID, Event{Type: "release.updated", Status: StatusApproved})
+			return emitErr
 		}
 		// 中间级：记录本级决策，推进会签链到下一级，发布单保持待审批。
-		return s.approvals.Advance(ctx, tx, approvalID, actor.ID, actor.Name, comment)
+		if err := s.approvals.Advance(ctx, tx, approvalID, actor.ID, actor.Name, comment); err != nil {
+			return err
+		}
+		var emitErr error
+		needPublish, emitErr = s.emitTx(ctx, tx, release.ID, Event{Type: "release.updated", Status: StatusPendingApproval})
+		return emitErr
 	})
 	if err != nil {
 		return View{}, err
@@ -712,11 +814,7 @@ func (s *Service) Approve(ctx context.Context, approvalID string, actor identity
 		}
 		s.recordAudit(ctx, actor, "release.approve", release.ID, approveDetail)
 
-		// 投递任务：即使进程此刻崩溃，任务仍在表里，重启后会被重新领取。
-		if _, err := s.jobs.Enqueue(ctx, jobs.KindRelease, release.ID); err != nil {
-			return View{}, err
-		}
-		s.events.Publish(ctx, release.ID, Event{Type: "release.updated", ReleaseID: release.ID, Status: StatusApproved})
+		s.publishAfterCommit(ctx, release.ID, Event{Type: "release.updated", Status: StatusApproved}, needPublish)
 		s.log.Info("发布单审批通过", "releaseId", release.ID, "approver", actor.ID)
 	} else {
 		nextSeq := approval.Seq + 1
@@ -724,7 +822,7 @@ func (s *Service) Approve(ctx context.Context, approvalID string, actor identity
 		s.recordAudit(ctx, actor, "release.approve.level",
 			release.ID, fmt.Sprintf("会签第 %d/%d 级通过%s，流转到第 %d 级（%s）",
 				approval.Seq, approval.Total, commentSuffix(comment), nextSeq, nextName))
-		s.events.Publish(ctx, release.ID, Event{Type: "release.updated", ReleaseID: release.ID, Status: StatusPendingApproval})
+		s.publishAfterCommit(ctx, release.ID, Event{Type: "release.updated", Status: StatusPendingApproval}, needPublish)
 		s.log.Info("会签推进", "releaseId", release.ID, "level", approval.Seq, "total", approval.Total, "approver", actor.ID)
 	}
 
@@ -742,16 +840,26 @@ func (s *Service) Reject(ctx context.Context, approvalID string, actor identity.
 	}
 
 	now := clock.Now()
+	rejectedEvent := Event{Type: "release.finished", Status: StatusRejected}
+	var needPublish bool
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := s.lockDecision(ctx, tx, approval); err != nil {
+			return err
+		}
 		if err := s.approvals.Decide(ctx, tx, approvalID, approvals.StatusRejected, actor.ID, actor.Name, comment); err != nil {
 			return err
 		}
 		status := StatusRejected
-		return s.repo.UpdateInTx(ctx, tx, release.ID, Patch{
+		if err := s.repo.UpdateInTx(ctx, tx, release.ID, Patch{
 			Status:       &status,
 			RejectReason: &comment,
 			FinishedAt:   &now,
-		})
+		}); err != nil {
+			return err
+		}
+		var emitErr error
+		needPublish, emitErr = s.emitTx(ctx, tx, release.ID, rejectedEvent)
+		return emitErr
 	})
 	if err != nil {
 		return View{}, err
@@ -762,7 +870,7 @@ func (s *Service) Reject(ctx context.Context, approvalID string, actor identity.
 		rejectDetail += "（管理员自审，已豁免职责分离）"
 	}
 	s.recordAudit(ctx, actor, "release.reject", release.ID, rejectDetail)
-	s.events.Publish(ctx, release.ID, Event{Type: "release.finished", ReleaseID: release.ID, Status: StatusRejected})
+	s.publishAfterCommit(ctx, release.ID, rejectedEvent, needPublish)
 	s.log.Info("发布单被驳回", "releaseId", release.ID, "approver", actor.ID)
 
 	return s.Detail(ctx, release.ID)
@@ -781,21 +889,39 @@ func (s *Service) Retry(ctx context.Context, releaseID string, actor identity.Us
 		return View{}, apperr.StateInvalid("只有 failed / cancelled 状态可重试，当前为 " + release.Status)
 	}
 
-	status := StatusApproved
-	empty := ""
-	if err := s.repo.Update(ctx, releaseID, Patch{
-		Status:        &status,
-		FailureReason: &empty,
-		FinishedAt:    &empty,
-	}); err != nil {
-		return View{}, err
+	retryEvent := Event{Type: "release.updated", Status: StatusApproved}
+	var needPublish bool
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "UPDATE releases SET status=?, failure_reason=NULL, finished_at=NULL, updated_at=? WHERE id=? AND status IN ('failed','cancelled')", StatusApproved, clock.Now(), releaseID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return apperr.Conflict("发布状态已变化")
+		}
+		var busy int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE kind=? AND ref_id=? AND status IN ('running','queued')", jobs.KindRelease, releaseID).Scan(&busy); err != nil {
+			return err
+		}
+		if busy != 0 {
+			return apperr.Conflict("上一次任务正在收尾")
+		}
+		if _, err := s.jobs.EnqueueTx(ctx, tx, jobs.KindRelease, releaseID); err != nil {
+			return err
+		}
+		var emitErr error
+		needPublish, emitErr = s.emitTx(ctx, tx, releaseID, retryEvent)
+		return emitErr
+	})
+	if err != nil {
+		return View{}, releaseConflict(err)
 	}
-
 	s.recordAudit(ctx, actor, "release.retry", releaseID, "重试发布 "+release.Version)
-	if _, err := s.jobs.Enqueue(ctx, jobs.KindRelease, releaseID); err != nil {
-		return View{}, err
-	}
-	s.events.Publish(ctx, releaseID, Event{Type: "release.updated", ReleaseID: releaseID, Status: StatusApproved})
+	s.publishAfterCommit(ctx, releaseID, retryEvent, needPublish)
 	s.log.Info("发布单重试", "releaseId", releaseID, "operator", actor.ID)
 
 	return s.Detail(ctx, releaseID)
@@ -816,87 +942,149 @@ type RollbackInput struct {
 // 操作，走审批会让故障现场拖得更久；这里沿用「一键发布」的自动放行语义，
 // 但完整落库、留审计，保证可追溯）。
 func (s *Service) Rollback(ctx context.Context, sourceID string, in RollbackInput, actor identity.User) (View, error) {
-	src, err := s.repo.FindByID(ctx, sourceID)
+	var (
+		viewID      string
+		needPublish bool
+		fromVersion string
+		toVersion   string
+		serviceKey  string
+		envName     string
+	)
+
+	// 整个回滚决策在同一个事务里完成：锁来源单 → 校验状态 → 查历史制品 → 建回滚单。
+	// 原实现是「先读来源单、再调 create 另开事务」，两个事务之间来源单可能被改
+	// （例如被取消、被另一次发布覆盖），却仍然建出一张基于旧快照的回滚单。
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+		src, err := scanRow(tx.QueryRowContext(ctx, selectRelease+" WHERE r.id=? FOR UPDATE", sourceID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.NotFound("发布单")
+		}
+		if err != nil {
+			return err
+		}
+		// 只有成功的发布单才有「可回滚」的目标；失败/取消/驳回的没有稳定的线上版本。
+		if src.Status != StatusSuccess {
+			return apperr.StateInvalid("只有成功状态的发布单可回滚，当前为 " + src.Status)
+		}
+		// 预演单只是流程演练，目标环境里并没有这次版本，不能作为回滚基线。
+		if src.DryRun {
+			return apperr.StateInvalid("预演单没有真实发布，不能作为回滚基线")
+		}
+		if isRollback(src.RollbackFrom) {
+			return apperr.StateInvalid("不能对回滚单再次回滚，请选择一条原始发布单")
+		}
+
+		// 回滚目标版本：显式指定 > 来源单的版本。
+		targetVersion := strings.TrimSpace(in.ToVersion)
+		if targetVersion == "" {
+			targetVersion = src.Version
+		}
+		if !versionPattern.MatchString(targetVersion) {
+			return apperr.Validation("回滚目标版本号需形如 v1.4.2 或 1.4.2", nil)
+		}
+
+		// 目标镜像：用回滚目标版本重新推导（复用来源单的目标坐标与镜像仓库）。
+		target := src.Target
+		target.HostIDs = append([]string{}, src.Target.HostIDs...)
+		// 回滚只调整镜像 tag，不回放首次创建时的 YAML。
+		target.Manifest = ""
+		if err := target.Validate(); err != nil {
+			return apperr.Validation(err.Error(), nil)
+		}
+		image := releaseImage(src)
+		commit := src.CommitSHA
+		if targetVersion != src.Version {
+			// 只认「原始成功发布单」：回滚单的镜像未必对应它自己记录的版本号，
+			// 拿回滚单当历史基线会把更早的制品又套回来。
+			history, err := scanRow(tx.QueryRowContext(ctx, selectRelease+
+				" WHERE r.service_id=? AND r.env=? AND r.version=? AND r.status='success' AND r.dry_run=0 AND r.rollback_from='' ORDER BY r.finished_at DESC,r.id DESC LIMIT 1",
+				src.ServiceID, src.Env, targetVersion))
+			switch {
+			case err == nil:
+				image = releaseImage(history)
+				commit = history.CommitSHA
+			case errors.Is(err, sql.ErrNoRows):
+				image = target.Image(src.ServiceKey, targetVersion)
+				commit = ""
+			default:
+				return err
+			}
+		}
+
+		now := clock.Now()
+		viewID = uuid.NewString()
+		defs := PipelineFor(target.Type, true)
+		steps := make([]StepRow, 0, len(defs))
+		for _, def := range defs {
+			steps = append(steps, StepRow{
+				ID:        uuid.NewString(),
+				ReleaseID: viewID,
+				Seq:       def.Seq,
+				Name:      def.Name,
+			})
+		}
+
+		var txErr error
+		needPublish, txErr = s.insertReleaseTx(ctx, tx, Row{
+			RollbackFrom: src.ID, RollbackToVersion: targetVersion,
+			ID:              viewID,
+			ServiceID:       src.ServiceID,
+			Env:             src.Env,
+			Version:         targetVersion,
+			Branch:          src.Branch,
+			CommitSHA:       commit,
+			Status:          StatusApproved,
+			RequestedBy:     actor.ID,
+			RequestedByName: actor.Name,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			TargetType:      target.Type,
+			Target:          target,
+			DryRun:          false,
+			SkipBuild:       true,
+			RegistryID:      src.RegistryID,
+			RedeployFrom:    src.ID,
+			Image:           image,
+			Pipeline:        src.Pipeline,
+			// 回滚沿用来源单的语言：回滚的是同一份代码的同一条流水线。
+			Language:    src.Language,
+			GrayWeights: encodeWeights(normalizeWeights(in.GrayWeights)),
+		}, approvals.Row{
+			ID:              uuid.NewString(),
+			ReleaseID:       viewID,
+			Status:          approvals.StatusApproved,
+			RequestedBy:     actor.ID,
+			RequestedByName: actor.Name,
+			CreatedAt:       now,
+			Seq:             1,
+			Total:           1,
+			LevelName:       levelName(nil, 0),
+		}, steps, true, "回滚：复用历史制品，自动放行")
+		if txErr != nil {
+			return txErr
+		}
+
+		fromVersion, toVersion, serviceKey, envName = src.Version, targetVersion, src.ServiceKey, src.Env
+		return nil
+	})
 	if err != nil {
-		return View{}, err
-	}
-	if src == nil {
-		return View{}, apperr.NotFound("发布单")
-	}
-	// 只有成功的发布单才有「可回滚」的目标；失败/取消/驳回的没有稳定的线上版本。
-	if src.Status != StatusSuccess {
-		return View{}, apperr.StateInvalid("只有成功状态的发布单可回滚，当前为 " + src.Status)
-	}
-	// 预演单只是流程演练，目标环境里并没有这次版本，不能作为回滚基线。
-	if src.DryRun {
-		return View{}, apperr.StateInvalid("预演单没有真实发布，不能作为回滚基线")
-	}
-	if isRollback(src.RollbackFrom) {
-		return View{}, apperr.StateInvalid("不能对回滚单再次回滚，请选择一条原始发布单")
+		return View{}, releaseConflict(err)
 	}
 
-	// 回滚目标版本：显式指定 > 来源单的版本 > 来源单的 redeploy 版本。
-	toVersion := strings.TrimSpace(in.ToVersion)
-	if toVersion == "" {
-		toVersion = src.Version
-	}
-	if !versionPattern.MatchString(toVersion) {
-		return View{}, apperr.Validation("回滚目标版本号需形如 v1.4.2 或 1.4.2", nil)
-	}
+	s.publishAfterCommit(ctx, viewID, Event{Type: "release.updated", Status: StatusApproved}, needPublish)
+	s.recordAudit(ctx, actor, "release.rollback", viewID,
+		fmt.Sprintf("回滚：%s %s 从 %s 回滚到 %s", serviceKey, envName, fromVersion, toVersion))
+	s.log.Info("已发起回滚", "rollbackId", viewID, "from", sourceID, "toVersion", toVersion)
 
-	// 目标镜像：用回滚目标版本重新推导（复用来源单的目标坐标与镜像仓库）。
-	target := src.Target
-	target.HostIDs = append([]string{}, src.Target.HostIDs...)
-	// 回滚只调整镜像 tag，不回放首次创建时的 YAML。
-	target.Manifest = ""
-	image := target.Image(src.ServiceKey, toVersion)
-
-	weights := normalizeWeights(in.GrayWeights)
-
-	// 回滚直接走 create（autoApprove=true），复用既有目标与镜像仓库配置。
-	view, err := s.create(ctx, CreateInput{
-		ServiceID:    src.ServiceID,
-		Env:          src.Env,
-		Version:      toVersion,
-		Branch:       src.Branch,
-		Target:       target,
-		DryRun:       false,
-		SkipBuild:    true,
-		RegistryID:   src.RegistryID,
-		RedeployFrom: src.ID,
-		Image:        image,
-		Pipeline:     src.Pipeline,
-		// 回滚沿用来源单的语言：回滚的是同一份代码的同一条流水线。
-		Language:    src.Language,
-		GrayWeights: weights,
-	}, actor, true)
-	if err != nil {
-		return View{}, err
-	}
-
-	// 标记回滚单：来源 + 目标版本。
-	if err := s.repo.Update(ctx, view.ID, Patch{}); err != nil {
-		return View{}, err
-	}
-	// 用原生 SQL 一次性写回滚标记，避免给 Patch 加太多一次性字段。
-	if err := s.markRollback(ctx, view.ID, src.ID, toVersion); err != nil {
-		return View{}, err
-	}
-	s.recordAudit(ctx, actor, "release.rollback", view.ID,
-		fmt.Sprintf("回滚：%s %s 从 %s 回滚到 %s", src.ServiceKey, src.Env, src.Version, toVersion))
-	s.log.Info("已发起回滚", "rollbackId", view.ID, "from", src.ID, "toVersion", toVersion)
-
-	return s.Detail(ctx, view.ID)
+	return s.Detail(ctx, viewID)
 }
 
-// markRollback 写回滚标记。放 repository 里更合适，但为避免 Patch 膨胀，
-// 这里用 service 持有的 db 直接执行一条定点更新。
-func (s *Service) markRollback(ctx context.Context, id, fromID, toVersion string) error {
-	const q = `UPDATE releases SET rollback_from = ?, rollback_to_version = ? WHERE id = ?`
-	if _, err := s.db.ExecContext(ctx, q, fromID, toVersion, id); err != nil {
-		return fmt.Errorf("写入回滚标记失败: %w", err)
+func releaseConflict(err error) error {
+	var dbErr *mysql.MySQLError
+	if errors.As(err, &dbErr) && dbErr.Number == 1062 && strings.Contains(dbErr.Message, "uk_release_active") {
+		return apperr.Conflict("该服务在此环境已有活动发布")
 	}
-	return nil
+	return err
 }
 
 func isRollback(rollbackFrom string) bool {
@@ -926,6 +1114,9 @@ func (s *Service) Cancel(ctx context.Context, releaseID string, actor identity.U
 		now := clock.Now()
 		err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 			if approval != nil {
+				if err := s.lockDecision(ctx, tx, approval); err != nil {
+					return err
+				}
 				if err := s.approvals.Decide(ctx, tx, approval.ID, approvals.StatusRejected,
 					actor.ID, actor.Name, "提交人撤回"); err != nil {
 					return err
@@ -945,7 +1136,7 @@ func (s *Service) Cancel(ctx context.Context, releaseID string, actor identity.U
 		s.recordAudit(ctx, actor, "release.cancel", releaseID, "提交人撤回发布单")
 		s.events.Publish(ctx, releaseID, Event{Type: "release.finished", ReleaseID: releaseID, Status: StatusCancelled})
 
-	case StatusDeploying, StatusApproved:
+	case StatusDeploying, StatusApproved, StatusRollingBack:
 		affected, err := s.jobs.RequestCancel(ctx, jobs.KindRelease, releaseID)
 		if err != nil {
 			return View{}, err
@@ -986,6 +1177,19 @@ func (s *Service) Cancel(ctx context.Context, releaseID string, actor identity.U
 	}
 
 	return s.Detail(ctx, releaseID)
+}
+
+func (s *Service) lockDecision(ctx context.Context, tx *sql.Tx, expected *approvals.Row) error {
+	var status, releaseStatus string
+	var seq int
+	err := tx.QueryRowContext(ctx, "SELECT a.status,a.seq,r.status FROM approvals a JOIN releases r ON r.id=a.release_id WHERE a.id=? FOR UPDATE", expected.ID).Scan(&status, &seq, &releaseStatus)
+	if err != nil {
+		return err
+	}
+	if status != approvals.StatusPending || releaseStatus != StatusPendingApproval || seq != expected.Seq {
+		return apperr.Conflict("审批状态已变化，请刷新")
+	}
+	return nil
 }
 
 // loadDecision 做审批前的公共校验：审批单与发布单都必须处于可决策状态。
@@ -1132,16 +1336,6 @@ func commentSuffix(comment string) string {
 	}
 	return "：" + comment
 }
-
-func randomHex(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())[:n*2]
-	}
-	return hex.EncodeToString(buf)
-}
-
-// ── 会签链 / 灰度序列的 JSON 序列化 ─────────────────────────
 
 func encodeChain(chain []string) string {
 	if len(chain) == 0 {

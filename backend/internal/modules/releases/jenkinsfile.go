@@ -53,6 +53,16 @@ type ScriptInput struct {
 	// 自动版本模式下前端拿不到最终 tag，只传仓库地址；渲染时再拼 :<version>。
 	// 少了它，脚本只能落到硬编码的占位仓库，用户复制过去就跑错仓库。
 	ImageRepo string
+	// 构建工具链的服务级覆盖，留空表示沿用「构建工具链」页面里的默认值。
+	// 版本差异来自项目本身（同一个 Java，A 服务用 8、B 服务用 17），所以粒度到服务。
+	BuildImage     string
+	BuildCommands  string
+	BuildBaseImage string
+}
+
+// toolchain 取本次渲染要用的工具链，并叠加服务的构建覆盖。
+func (in ScriptInput) toolchain() Toolchain {
+	return toolchainFor(in.Runtime).WithOverrides(in.BuildImage, SplitCommands(in.BuildCommands), in.BuildBaseImage)
 }
 
 // Script 渲染一条声明式流水线（Jenkins 的 pipeline {} 语法）。
@@ -97,7 +107,7 @@ func k8sPipeline(in ScriptInput) string {
 		return fmt.Sprintf("Stage %d", seq)
 	}
 
-	tc := toolchainFor(in.Runtime)
+	tc := in.toolchain()
 	serviceKey := firstNonEmpty(strings.TrimSpace(in.ServiceKey), "service")
 	serviceName := firstNonEmpty(strings.TrimSpace(in.ServiceName), serviceKey)
 	env := firstNonEmpty(strings.TrimSpace(in.Env), "prd")
@@ -195,7 +205,7 @@ func k8sPipeline(in ScriptInput) string {
 	// 编译容器按语言装配：Java 用 maven 镜像，Node 用 node 镜像……只有该语言
 	// 真正需要的那个容器会出现在模板里，不堆一屋子用不上的容器白占资源。
 	writef("    - name: %s\n", tc.Container)
-	writef("      image: ${ciRegistry()}/%s\n", tc.Image)
+	writef("      image: %s\n", ciImage(tc.Image, "${ciRegistry()}"))
 	write("      command:\n")
 	write("        - cat\n")
 	write("      tty: true\n")
@@ -330,17 +340,10 @@ func k8sPipeline(in ScriptInput) string {
 		writef("        container('%s') {\n", tc.Container)
 		write("          sh '''\n")
 		write("            set -e\n")
-		if tc.Language == "java" {
-			write("            # 仓库自带 CI settings 就用它（内网/国内镜像源），没有走镜像默认 settings。\n")
-			write("            if [ -f .mvn/ci-settings.xml ]; then\n")
-			write("              mvn -B -ntp -s .mvn/ci-settings.xml clean package -DskipTests\n")
-			write("            else\n")
-			write("              mvn -B -ntp clean package -DskipTests\n")
-			write("            fi\n")
-		} else {
-			for _, cmd := range tc.CompileCmds {
-				writef("            %s\n", cmd)
-			}
+		// 编译命令全部来自「构建工具链」配置：Java 的 ci-settings 条件分支、
+		// Node 的 lockfile / build:prod 兜底也在那条配置里，代码不再区分语言。
+		for _, cmd := range tc.CompileCmds {
+			writef("            %s\n", cmd)
 		}
 		write("            # 产物不在预期位置时，Dockerfile 的 COPY 会失败，先在这里把话说清楚。\n")
 		writef("            %s\n", tc.ArtifactCheck)
@@ -579,7 +582,7 @@ func vmPipeline(in ScriptInput) string {
 		writef("    stage('%s') {\n", stageName(2))
 		write("      steps {\n")
 		// 编译命令按语言给：虚拟机目标没有 Pod agent，编译就在 agent 主机上跑。
-		writef("        sh %s\n", groovyString(strings.Join(toolchainFor(in.Runtime).CompileCmds, " && ")))
+		writef("        sh %s\n", groovyString(strings.Join(in.toolchain().CompileCmds, " && ")))
 		if artifactType == deploy.ArtifactImage {
 			write("        sh 'docker build -t \"$IMAGE\" .'\n")
 			write("        sh 'docker push \"$IMAGE\"'\n")
@@ -666,7 +669,7 @@ func platformScript(in ScriptInput, targetType string) string {
 		return fmt.Sprintf("Stage %d", seq)
 	}
 
-	tc := toolchainFor(in.Runtime)
+	tc := in.toolchain()
 	serviceKey := firstNonEmpty(strings.TrimSpace(in.ServiceKey), "service")
 	version := firstNonEmpty(strings.TrimSpace(in.Version), "v0.0.0")
 	env := firstNonEmpty(strings.TrimSpace(in.Env), "prd")
@@ -841,11 +844,10 @@ func looksLikeRegistry(segment string) bool {
 //
 // 默认补一个 BASE_IMAGE 指向内网 Harbor 的运行基础镜像：这套环境的构建机没有外网，
 // Dockerfile 的 `FROM ${BASE_IMAGE:-...}` 一旦没被覆盖就会去拉公网镜像直到超时
-// （实测 5 分钟毫无进展）。基础镜像按语言给：Java→ci-jre、Node→ci-nginx、
-// Python→ci-python、Go→ci-alpine，与 toolchains 里的声明保持一致。
+// （实测 5 分钟毫无进展）。基础镜像随语言的工具链配置走，Java→ci-jre、Node→ci-nginx……
 // 服务自己配了同名参数就尊重服务的配置。
 // Dockerfile 若压根不用 ARG BASE_IMAGE，多传一个只会在日志里留一条 warning。
-func buildArgsFor(tc toolchain, harborHost string, configured map[string]string) map[string]string {
+func buildArgsFor(tc Toolchain, harborHost string, configured map[string]string) map[string]string {
 	out := make(map[string]string, len(configured)+1)
 	for k, v := range configured {
 		out[k] = v
@@ -854,9 +856,22 @@ func buildArgsFor(tc toolchain, harborHost string, configured map[string]string)
 		return out
 	}
 	if tc.BaseImage != "" {
-		out["BASE_IMAGE"] = harborHost + "/demo/" + tc.BaseImage
+		out["BASE_IMAGE"] = ciImage(tc.BaseImage, harborHost+"/demo")
 	}
 	return out
+}
+
+// ciImage 把工具链里配的镜像拼成脚本可用的引用。
+//
+// 规则：含 "/" 视为完整地址（可以指向别的仓库），否则按 Harbor 的项目前缀补齐。
+// 这样「ci-maven:3.9-temurin-17」这类短名和「192.168.2.102/demo/ci-maven:17」这类
+// 完整地址都能直接填，不需要为新旧两种写法各维护一套配置。
+func ciImage(image, registry string) string {
+	image = strings.TrimSpace(image)
+	if image == "" || strings.Contains(image, "/") {
+		return image
+	}
+	return strings.TrimSuffix(registry, "/") + "/" + image
 }
 
 // buildImage 决定本次要推送的完整镜像地址。

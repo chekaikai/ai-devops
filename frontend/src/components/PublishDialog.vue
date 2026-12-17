@@ -124,7 +124,7 @@ const form = reactive({
  * 支持的语言：值与后端 toolchains 的 Language 一致。
  * 选中哪个，本次发布就用哪种语言的通用流水线模板（编译容器 / 命令 / 产物位置）。
  */
-const LANGUAGES = [
+const DEFAULT_LANGUAGES = [
   { value: 'java', label: 'Java' },
   { value: 'node', label: 'Node.js' },
   { value: 'python', label: 'Python' },
@@ -132,9 +132,22 @@ const LANGUAGES = [
   { value: 'other', label: 'Other' },
 ]
 
-/** 把服务目录里存的 runtime 归一化成下拉值（历史数据可能有 spring / vue / golang 等别名）。 */
+const { data: toolchainOptionsData } = useQuery({
+  queryKey: ['build-toolchain-options'],
+  queryFn: () => request<{ items: { value: string; label: string }[] }>('/api/build-toolchains/options'),
+  staleTime: 60_000,
+  retry: false,
+})
+
+const LANGUAGES = computed(() => {
+  const items = toolchainOptionsData.value?.items ?? []
+  return items.length > 0 ? items : DEFAULT_LANGUAGES
+})
+
+/** 把服务目录里存的 runtime 归一化成下拉值（保留工具链里已有的自定义版本如 java8）。 */
 function normalizeLanguage(raw: string): string {
   const s = (raw || '').trim().toLowerCase()
+  if (s && LANGUAGES.value.some((item) => item.value.toLowerCase() === s)) return s
   if (['', 'java', 'maven', 'spring', 'springboot', 'jdk'].includes(s)) return 'java'
   if (['node', 'nodejs', 'npm', 'vue', 'react', 'frontend', 'web'].includes(s)) return 'node'
   if (['python', 'py', 'django', 'flask', 'fastapi'].includes(s)) return 'python'

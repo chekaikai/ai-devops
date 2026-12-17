@@ -12,7 +12,7 @@ MIRROR="docker.m.daocloud.io/library"
 cd "$SRC"
 
 echo "===== 0. 登录 nexus ====="
-docker login "$REG" -u admin -p admin123
+printf '%s' "${REGISTRY_PASSWORD:?需要设置 REGISTRY_PASSWORD}" | docker login "$REG" --username "${REGISTRY_USER:?需要设置 REGISTRY_USER}" --password-stdin
 
 echo "===== 1. 构建后端镜像 ====="
 docker build --network host \

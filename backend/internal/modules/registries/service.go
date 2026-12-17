@@ -465,6 +465,15 @@ func (s *Service) VerifyImage(ctx context.Context, registryID, image string) (Im
 // 端口冒号（host:5000/xxx）后面还有斜杠，因此只在最后一段里找冒号。
 func splitImage(image string) (string, string) {
 	image = strings.TrimSpace(image)
+	if ref, digest, ok := strings.Cut(image, "@"); ok {
+		if !manifestDigest.MatchString(digest) {
+			return "", ""
+		}
+		if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+			ref = ref[:i]
+		}
+		return ref, digest
+	}
 	lastSlash := strings.LastIndex(image, "/")
 	colon := strings.LastIndex(image, ":")
 	if colon <= lastSlash || colon == len(image)-1 {
@@ -505,14 +514,23 @@ func (s *Service) client(row Row) (*Client, error) {
 }
 
 func (s *Service) mustFind(ctx context.Context, id string) (Row, error) {
-	row, err := s.repo.FindByID(ctx, id)
+	key := strings.TrimSpace(id)
+	if row, err := s.repo.FindByID(ctx, key); err != nil {
+		return Row{}, err
+	} else if row != nil {
+		return *row, nil
+	}
+	// 流水线的 registryId 参数允许直接写仓库名称，这里按名称兜底查找。
+	rows, err := s.repo.List(ctx)
 	if err != nil {
 		return Row{}, err
 	}
-	if row == nil {
-		return Row{}, apperr.NotFound("镜像仓库")
+	for _, row := range rows {
+		if strings.EqualFold(strings.TrimSpace(row.Name), key) {
+			return row, nil
+		}
 	}
-	return *row, nil
+	return Row{}, apperr.NotFound("镜像仓库")
 }
 
 // PushCredential 返回某仓库的推送凭据（明文），供平台内构建引擎推镜像用。

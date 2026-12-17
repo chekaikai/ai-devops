@@ -37,6 +37,11 @@ type ServiceRow struct {
 	DockerfilePath string // 仓库内 Dockerfile 相对路径，空串 = 根目录 Dockerfile
 	BuildArgs      string // JSON 数组，形如 ["K=V","A=B"]
 	GitCredential  string // git 访问凭据密文，空串 = 公开仓库或走 GitLab 集成
+	// 构建工具链的服务级覆盖：留空表示沿用「构建工具链」页面里的默认值。
+	// 版本差异来自项目本身（同一个 Java，A 服务用 8、B 服务用 17），所以粒度到服务。
+	BuildImage     string // 编译容器镜像，空 = 用工具链默认
+	BuildCommands  string // 编译命令，多行；空 = 用工具链默认
+	BuildBaseImage string // Dockerfile 的 BASE_IMAGE 覆盖，空 = 用工具链默认
 	CreatedAt      string
 }
 
@@ -59,7 +64,7 @@ func NewRepository(db *store.DB) *Repository { return &Repository{db: db} }
 // List 返回全部服务。
 func (r *Repository) List(ctx context.Context) ([]ServiceRow, error) {
 	const q = `SELECT id, service_key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url,
-		default_branch, dockerfile_path, build_args, git_credential, created_at
+		default_branch, dockerfile_path, build_args, git_credential, build_image, build_commands, build_base_image, created_at
 		FROM services ORDER BY service_key`
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
@@ -72,7 +77,8 @@ func (r *Repository) List(ctx context.Context) ([]ServiceRow, error) {
 		var s ServiceRow
 		if err := rows.Scan(&s.ID, &s.Key, &s.Name, &s.Owner, &s.RepoURL,
 			&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL,
-			&s.DefaultBranch, &s.DockerfilePath, &s.BuildArgs, &s.GitCredential, &s.CreatedAt); err != nil {
+			&s.DefaultBranch, &s.DockerfilePath, &s.BuildArgs, &s.GitCredential,
+			&s.BuildImage, &s.BuildCommands, &s.BuildBaseImage, &s.CreatedAt); err != nil {
 			return nil, fmt.Errorf("扫描服务失败: %w", err)
 		}
 		out = append(out, s)
@@ -83,12 +89,13 @@ func (r *Repository) List(ctx context.Context) ([]ServiceRow, error) {
 // FindByKey 按服务标识查询，不存在时返回 (nil, nil)。
 func (r *Repository) FindByKey(ctx context.Context, key string) (*ServiceRow, error) {
 	const q = `SELECT id, service_key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url,
-		default_branch, dockerfile_path, build_args, git_credential, created_at
+		default_branch, dockerfile_path, build_args, git_credential, build_image, build_commands, build_base_image, created_at
 		FROM services WHERE service_key = ?`
 	var s ServiceRow
 	err := r.db.QueryRowContext(ctx, q, key).Scan(&s.ID, &s.Key, &s.Name, &s.Owner, &s.RepoURL,
 		&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL,
-		&s.DefaultBranch, &s.DockerfilePath, &s.BuildArgs, &s.GitCredential, &s.CreatedAt)
+		&s.DefaultBranch, &s.DockerfilePath, &s.BuildArgs, &s.GitCredential,
+		&s.BuildImage, &s.BuildCommands, &s.BuildBaseImage, &s.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -105,12 +112,13 @@ func (r *Repository) FindByKey(ctx context.Context, key string) (*ServiceRow, er
 func (r *Repository) Insert(ctx context.Context, row ServiceRow) error {
 	return r.db.Tx(ctx, func(tx *sql.Tx) error {
 		const q = `INSERT INTO services (id, service_key, name, owner, repo_url, jenkins_job, runtime,
-			deploy_mode, artifact_type, health_check_url, default_branch, dockerfile_path, build_args, git_credential, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			deploy_mode, artifact_type, health_check_url, default_branch, dockerfile_path, build_args, git_credential,
+			build_image, build_commands, build_base_image, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		if _, err := tx.ExecContext(ctx, q,
 			row.ID, row.Key, row.Name, row.Owner, row.RepoURL, row.JenkinsJob, row.Runtime,
 			row.DeployMode, row.ArtifactType, row.HealthCheckURL, row.DefaultBranch, row.DockerfilePath,
-			row.BuildArgs, row.GitCredential, row.CreatedAt); err != nil {
+			row.BuildArgs, row.GitCredential, row.BuildImage, row.BuildCommands, row.BuildBaseImage, row.CreatedAt); err != nil {
 			return fmt.Errorf("新增服务失败: %w", err)
 		}
 		for _, env := range []string{"prd", "dev", "qas"} {
@@ -147,12 +155,13 @@ func (r *Repository) ReplaceTargets(ctx context.Context, serviceID string, targe
 // FindByID 返回单个服务，不存在时返回 (nil, nil)。
 func (r *Repository) FindByID(ctx context.Context, id string) (*ServiceRow, error) {
 	const q = `SELECT id, service_key, name, owner, repo_url, jenkins_job, runtime, deploy_mode, artifact_type, health_check_url,
-		default_branch, dockerfile_path, build_args, git_credential, created_at
+		default_branch, dockerfile_path, build_args, git_credential, build_image, build_commands, build_base_image, created_at
 		FROM services WHERE id = ?`
 	var s ServiceRow
 	err := r.db.QueryRowContext(ctx, q, id).Scan(&s.ID, &s.Key, &s.Name, &s.Owner, &s.RepoURL,
 		&s.JenkinsJob, &s.Runtime, &s.DeployMode, &s.ArtifactType, &s.HealthCheckURL,
-		&s.DefaultBranch, &s.DockerfilePath, &s.BuildArgs, &s.GitCredential, &s.CreatedAt)
+		&s.DefaultBranch, &s.DockerfilePath, &s.BuildArgs, &s.GitCredential,
+		&s.BuildImage, &s.BuildCommands, &s.BuildBaseImage, &s.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -318,9 +327,11 @@ func (r *Repository) SetDeployMode(ctx context.Context, id, mode string) error {
 //
 // 同 UpdateMeta：值没变时 MySQL 返回 0 行受影响，不代表服务不存在，
 // 发布弹窗「新建服务 + 立刻提交」正好会走这条路径，不能误报「服务不存在」。
-func (r *Repository) UpdateBuildConfig(ctx context.Context, id, repoURL, defaultBranch, dockerfilePath, buildArgs, gitCredential, runtime string) error {
-	const q = `UPDATE services SET repo_url = ?, default_branch = ?, dockerfile_path = ?, build_args = ?, git_credential = ?, runtime = ? WHERE id = ?`
-	_, err := r.db.ExecContext(ctx, q, repoURL, defaultBranch, dockerfilePath, buildArgs, gitCredential, runtime, id)
+func (r *Repository) UpdateBuildConfig(ctx context.Context, id, repoURL, defaultBranch, dockerfilePath, buildArgs, gitCredential, runtime, buildImage, buildCommands, buildBaseImage string) error {
+	const q = `UPDATE services SET repo_url = ?, default_branch = ?, dockerfile_path = ?, build_args = ?, git_credential = ?, runtime = ?,
+		build_image = ?, build_commands = ?, build_base_image = ? WHERE id = ?`
+	_, err := r.db.ExecContext(ctx, q, repoURL, defaultBranch, dockerfilePath, buildArgs, gitCredential, runtime,
+		buildImage, buildCommands, buildBaseImage, id)
 	return err
 }
 

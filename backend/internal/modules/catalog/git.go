@@ -3,13 +3,13 @@ package catalog
 import (
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/pcxx/ops-platform/internal/apperr"
+	"github.com/pcxx/ops-platform/internal/gitaccess"
 )
 
 // branchListTimeout 限制远端探测时间：仓库不可达时下拉框不能一直转圈。
@@ -24,7 +24,8 @@ func (s *Service) ListBranches(ctx context.Context, serviceID, repoURL string) (
 	repoURL = strings.TrimSpace(repoURL)
 	credential := ""
 	if id := strings.TrimSpace(serviceID); id != "" {
-		row, err := s.repo.FindByID(ctx, id)
+		// 服务既可能传 ID，也可能传名称 / key（流水线参数里允许直接写名字）。
+		row, err := s.findOptional(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -32,7 +33,7 @@ func (s *Service) ListBranches(ctx context.Context, serviceID, repoURL string) (
 			if repoURL == "" {
 				repoURL = row.RepoURL
 			}
-			if row.GitCredential != "" && s.cipher != nil {
+			if repoURL == row.RepoURL && row.GitCredential != "" && s.cipher != nil {
 				credential, _ = s.cipher.Decrypt(row.GitCredential)
 			}
 		}
@@ -44,18 +45,17 @@ func (s *Service) ListBranches(ctx context.Context, serviceID, repoURL string) (
 		return nil, err
 	}
 
-	// 凭据经 URL 内嵌，与构建时 git clone 的处理保持一致。
-	fetchURL := repoURL
-	if credential != "" {
-		fetchURL = embedGitCredential(fetchURL, credential)
+	env, cleanup, err := gitaccess.Environment(repoURL, credential)
+	if err != nil {
+		return nil, err
 	}
-
+	defer cleanup()
 	runCtx, cancel := context.WithTimeout(ctx, branchListTimeout)
 	defer cancel()
 	// --heads 只列分支不列 tag；参数直接传给 exec，不经过 shell，地址里的字符不会被解释。
-	cmd := exec.CommandContext(runCtx, "git", "ls-remote", "--heads", fetchURL)
+	cmd := exec.CommandContext(runCtx, "git", "ls-remote", "--heads", "--", repoURL)
 	// 禁止 git 交互式索要账号密码，否则接口会一直挂到超时。
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -92,17 +92,6 @@ func (s *Service) ListBranches(ctx context.Context, serviceID, repoURL string) (
 	return branches, nil
 }
 
-// embedGitCredential 把凭据插入 http(s) 地址的 userinfo 段。
-// 与 adapters/build 里的做法一致：https://host/repo → https://cred@host/repo。
-func embedGitCredential(rawURL, cred string) string {
-	for _, scheme := range []string{"https://", "http://"} {
-		if strings.HasPrefix(rawURL, scheme) {
-			return scheme + cred + "@" + strings.TrimPrefix(rawURL, scheme)
-		}
-	}
-	return rawURL
-}
-
 // gitAuthHints 是要凭据时的典型输出：Gitee 私有仓库返回 401 Unauthorized，
 // GitHub/GitLab 私有仓库在未授权时通常直接返回 404，SSH 地址则是 Permission denied。
 var gitAuthHints = []string{
@@ -134,7 +123,7 @@ func redactGitOutput(out, credential string) string {
 		return ""
 	}
 	if credential != "" {
-		trimmed = strings.ReplaceAll(trimmed, credential, "***")
+		trimmed = gitaccess.Redact(trimmed, credential)
 	}
 	lines := strings.Split(trimmed, "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])

@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/pcxx/ops-platform/internal/gitaccess"
 	"github.com/pcxx/ops-platform/internal/modules/k8s"
 	"github.com/pcxx/ops-platform/internal/ports"
 )
@@ -282,6 +283,9 @@ func normalizeMirrors(in []string) []string {
 
 // Run 执行一次构建，阻塞直到成功或失败，通过 sink 逐行回传日志。
 func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string)) error {
+	emit := sink
+	sink = func(line string) { emit(gitaccess.Redact(line, spec.GitCred)) }
+
 	if strings.TrimSpace(spec.RepoURL) == "" {
 		return fmt.Errorf("平台内构建失败：服务未配置代码仓库地址（repo_url）")
 	}
@@ -308,8 +312,28 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	}
 
 	sink(fmt.Sprintf("构建目标集群：%s（%s）", clusterName, spec.ClusterID))
-	sink(fmt.Sprintf("代码源：%s（分支 %s）", redactURL(spec.RepoURL), orDefault(spec.Branch, "master")))
 
+	if err := gitaccess.ValidateURL(spec.RepoURL); err != nil {
+		return err
+	}
+	sink(fmt.Sprintf("代码源：%s（分支 %s）", spec.RepoURL, orDefault(spec.Branch, "master")))
+	// 2. 创建 Job。
+	job, err := k.buildJob(jobName, buildNS, spec)
+	if err != nil {
+		return err
+	}
+	uid, err := client.CreateJob(ctx, job)
+	if err != nil {
+		return err
+	}
+	defer client.DeleteJob(context.Background(), buildNS, jobName)
+	if spec.GitCred != "" {
+		name := jobName + "-git"
+		if err := client.CreateSecret(ctx, buildNS, name, jobName, uid, gitaccess.Files(spec.GitCred)); err != nil {
+			return err
+		}
+		defer client.DeleteSecret(context.Background(), buildNS, name)
+	}
 	// 1. 推送凭据：Kaniko 只认 /kaniko/.docker/config.json，先把配置写成 Secret。
 	//    构建结束（含失败）都会删掉，凭据不会在集群里留痕。
 	if hasRegistryCredential(spec) {
@@ -318,26 +342,17 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 			return fmt.Errorf("生成推送凭据失败：%w", cfgErr)
 		}
 		secretName := regCredSecretName(jobName)
-		if err := client.CreateSecret(ctx, buildNS, secretName, map[string]string{"config.json": cfg}); err != nil {
+		if err := client.CreateSecret(ctx, buildNS, secretName, jobName, uid, map[string]string{"config.json": cfg}); err != nil {
 			return fmt.Errorf("创建推送凭据 Secret 失败：%w", err)
 		}
 		defer func() { _ = client.DeleteSecret(context.Background(), buildNS, secretName) }()
 	}
 
-	// 2. 创建 Job。
-	job, err := k.buildJob(jobName, buildNS, spec)
-	if err != nil {
-		return err
-	}
-	if err := client.CreateJob(ctx, job); err != nil {
-		return err
-	}
 	sink(fmt.Sprintf("构建 Job %s/%s 已创建，等待调度", buildNS, jobName))
 
 	// 2. 等待 Pod 出现。
 	pod, err := k.waitPod(ctx, client, buildNS, jobName)
 	if err != nil {
-		_ = client.DeleteJob(context.Background(), buildNS, jobName)
 		return err
 	}
 
@@ -355,7 +370,6 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	} else if streamCtx.Err() != nil && ctx.Err() == nil {
 		// Kaniko 卡在拉镜像/解压时不会自己退出。超时后必须主动删掉 Job，
 		// 否则后面的状态轮询会一直等下去，发布单永远停在「发布中」。
-		_ = client.DeleteJob(context.Background(), buildNS, jobName)
 		return fmt.Errorf("构建超时（%s），已终止构建 Job；请检查基础镜像拉取或构建日志", k.timeout)
 	}
 
@@ -364,12 +378,8 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	defer statusCancel()
 	status, err := k.waitJobStatus(statusCtx, client, buildNS, jobName)
 	if err != nil {
-		_ = client.DeleteJob(context.Background(), buildNS, jobName)
 		return fmt.Errorf("读取构建 Job 状态失败：%w", err)
 	}
-
-	// 清理：构建结束即删除 Job（连带 Pod）。
-	_ = client.DeleteJob(context.Background(), buildNS, jobName)
 
 	if status.Failed > 0 || (status.Complete && status.Succeeded == 0) {
 		// Kaniko 容器没跑起来时（git clone 或编译阶段失败），构建日志是空的，
@@ -391,6 +401,14 @@ func (k *Kaniko) Run(ctx context.Context, spec ports.BuildSpec, sink func(string
 	if status.Succeeded == 0 {
 		return fmt.Errorf("构建未完成（可能超时或被中断）")
 	}
+	commit, digest, err := client.BuildResult(ctx, buildNS, pod)
+	if err != nil {
+		return err
+	}
+	if err := recordBuild(spec, commit, digest); err != nil {
+		return err
+	}
+	sink("构建提交 " + commit)
 	sink(fmt.Sprintf("构建成功，镜像已推送到 %s", spec.Destination))
 	return nil
 }
@@ -428,6 +446,21 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 		"volumeMounts":    []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
 	}}
 
+	if spec.GitCred != "" {
+		// 按文件设权限：askpass 需要可执行位，凭据文件只需要可读。
+		// 不用整卷 defaultMode：那会让密码文件也带执行位；也不能收紧到 0400，
+		// 因为构建镜像可能以非 root 运行（卷文件属主是 root）。
+		volumes = append(volumes, map[string]any{"name": "git-auth", "secret": map[string]any{
+			"secretName": name + "-git",
+			"items": []map[string]any{
+				{"key": "askpass", "path": "askpass", "mode": 0555},
+				{"key": "user", "path": "user", "mode": 0444},
+				{"key": "password", "path": "password", "mode": 0444},
+			},
+		}})
+		initContainers[0]["volumeMounts"] = append(initContainers[0]["volumeMounts"].([]map[string]any), map[string]any{"name": "git-auth", "mountPath": "/run/git-auth", "readOnly": true})
+		initContainers[0]["env"] = append(proxyEnv(), map[string]any{"name": "LC_ALL", "value": "C"}, map[string]any{"name": "GIT_AUTH_DIR", "value": "/run/git-auth"}, map[string]any{"name": "GIT_ASKPASS", "value": "/run/git-auth/askpass"}, map[string]any{"name": "GIT_TERMINAL_PROMPT", "value": "0"})
+	}
 	// initContainer：编译（mvn / npm 之类）。
 	// 编译是流水线步骤，不该塞进 Dockerfile：镜像只管运行，代码怎么编由这里决定。
 	// 它在 clone 之后、kaniko 之前顺序执行，产物直接落在共享 workspace 里，
@@ -488,7 +521,7 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 	// 推送凭据不能内嵌进 --destination：Kaniko 会把它当成非法 registry 地址直接失败，
 	// 只能通过挂载 /kaniko/.docker/config.json 提供（见 Run 里创建的 Secret）。
 	kanikoArgs := []string{
-		"--context=dir:///workspace",
+		"--context=dir:///workspace", "--digest-file=/dev/termination-log",
 		"--destination=" + spec.Destination,
 		"--dockerfile=" + dockerfileArg(spec.DockerfilePath),
 		"--cache=true",
@@ -536,21 +569,22 @@ func (k *Kaniko) buildJob(name, namespace string, spec ports.BuildSpec) (k8s.Job
 		Volumes:        volumes,
 		RestartPolicy:  "Never",
 		// 同一次构建失败重试也只会得到同样结果，快速失败并把日志留给用户。
-		BackoffLimit: &noRetry,
+		BackoffLimit:          &noRetry,
+		ActiveDeadlineSeconds: int64(k.timeout.Seconds()) + 60,
 	}, nil
 }
 
-// cloneCommand 生成 git clone 命令，凭据经 URL 内嵌（构建 Pod 用完即焚）。
+// Record HEAD from the isolated checkout in the init container termination message.
 func (k *Kaniko) cloneCommand(spec ports.BuildSpec) string {
-	url := spec.RepoURL
-	if strings.TrimSpace(spec.GitCred) != "" {
-		url = embedCred(url, spec.GitCred)
-	}
 	branch := orDefault(spec.Branch, "master")
-	return fmt.Sprintf(
-		"set -e; git clone --depth 1 --branch %s %s /workspace || git clone --depth 1 %s /workspace",
-		shellQuote(branch), shellQuote(url), shellQuote(url),
-	)
+	// clone 镜像可能以非 root 用户运行（如 ci-jnlp 的 jenkins），而 emptyDir
+	// 挂载出来的 /workspace 属主是 root；不显式信任该目录，git 会以
+	// "detected dubious ownership in repository at '/workspace'" 直接失败。
+	cmd := "set -eu; git -c safe.directory=/workspace clone --depth 1 --branch " + shellQuote(branch) + " -- " + shellQuote(spec.RepoURL) + " /workspace; cd /workspace; test \"$(git -c safe.directory=/workspace symbolic-ref HEAD)\" = " + shellQuote("refs/heads/"+branch) + "; sha=$(git -c safe.directory=/workspace rev-parse HEAD); "
+	if spec.ExpectedCommit != "" {
+		cmd += "test \"$sha\" = " + shellQuote(spec.ExpectedCommit) + "; "
+	}
+	return cmd + "printf %s \"$sha\" > /dev/termination-log"
 }
 
 // streamLogs 等待 initContainer（git clone）结束、kaniko 容器真正启动后再读日志。
@@ -664,17 +698,6 @@ func (k *Kaniko) waitPod(ctx context.Context, client *k8s.Client, namespace, job
 }
 
 // ── 工具函数 ──────────────────────────────────────────────
-
-// embedCred 把凭据嵌入 git URL：https://user:token@host/path。
-func embedCred(rawURL, cred string) string {
-	if strings.HasPrefix(rawURL, "https://") {
-		return "https://" + cred + "@" + strings.TrimPrefix(rawURL, "https://")
-	}
-	if strings.HasPrefix(rawURL, "http://") {
-		return "http://" + cred + "@" + strings.TrimPrefix(rawURL, "http://")
-	}
-	return rawURL
-}
 
 // hasRegistryCredential 判断这次构建需不需要挂 docker config。
 func hasRegistryCredential(spec ports.BuildSpec) bool {

@@ -399,21 +399,19 @@ func (r *DeployRunner) Handle(ctx context.Context, job jobs.Job) error {
 	return nil
 }
 
-// RecoverInterrupted 把上次进程遗留的 queued/running 下发记录标记为失败。
-func (r *DeployRunner) RecoverInterrupted(ctx context.Context, _ []jobs.Job) error {
-	rows, err := r.repo.ListRunningDeployments(ctx)
-	if err != nil {
-		return err
+// RecoverInterrupted reconciles only the configuration run whose execution lease expired.
+func (r *DeployRunner) RecoverInterrupted(ctx context.Context, job jobs.Job) (string, error) {
+	row, err := r.repo.FindDeployment(ctx, job.RefID)
+	if err != nil || row == nil {
+		return jobs.StatusFailed, err
+	}
+	if row.Status == "success" {
+		return jobs.StatusSucceeded, nil
+	}
+	if row.Status != "running" && row.Status != "queued" {
+		return jobs.StatusFailed, nil
 	}
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	for _, row := range rows {
-		output := strings.TrimSpace(row.Output + "\n执行进程重启，任务中断（可重试）")
-		if err := r.repo.UpdateDeployment(ctx, row.ID, "failed", row.AnsibleTask, output, now); err != nil {
-			return err
-		}
-	}
-	if len(rows) > 0 {
-		r.log.Warn("已收敛中断的配置下发", "count", len(rows))
-	}
-	return nil
+	err = r.repo.UpdateDeployment(ctx, row.ID, "failed", row.AnsibleTask, row.Output+"\n执行租约过期，请核对外部结果后重试", now)
+	return jobs.StatusFailed, err
 }

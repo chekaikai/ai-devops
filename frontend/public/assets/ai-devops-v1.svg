@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>AI-DevOps</title>
+  <defs>
+    <linearGradient id="blue" x1="6" y1="62" x2="55" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3736D6"/>
+      <stop offset=".56" stop-color="#2166F4"/>
+      <stop offset="1" stop-color="#09B8ED"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#blue)"/>
+  <path d="M7 51 26 13Q27.5 10 31 10H33Q36.5 10 38 13L57 51H44L32 25 20 51Z" fill="white"/>
+  <path d="M32 36Q33.5 44.5 41 46 33.5 47.5 32 56 30.5 47.5 23 46 30.5 44.5 32 36" fill="#76FFF1"/>
+</svg>

@@ -21,6 +21,7 @@
  * 绑定了 Jenkins 的服务不受影响（渐进替换）。
  */
 import { computed, reactive, ref, watch } from 'vue'
+import { useQuery } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { request } from '@/lib/api'
@@ -52,6 +53,28 @@ const form = reactive({
   dockerfilePath: '',
   buildArgs: '',
   gitCredential: '',
+  // 构建工具链的服务级覆盖：留空表示沿用「构建工具链」页面里的默认值。
+  // 版本跟项目走（同一个 Java，老系统用 8、新系统用 17），所以覆盖粒度到服务。
+  buildImage: '',
+  buildCommands: '',
+  buildBaseImage: '',
+})
+
+const { data: toolchainListData } = useQuery({
+  queryKey: ['build-toolchains'],
+  queryFn: () => request<{ items: { id: string; language: string; label: string; image: string; enabled: boolean }[] }>('/api/build-toolchains'),
+  staleTime: 60_000,
+  retry: false,
+})
+const buildImageOptions = computed(() => {
+  const seen = new Set<string>()
+  const out: { label: string; image: string }[] = []
+  for (const tc of toolchainListData.value?.items ?? []) {
+    if (!tc.enabled || !tc.image || seen.has(tc.image)) continue
+    seen.add(tc.image)
+    out.push({ label: tc.label || tc.language, image: tc.image })
+  }
+  return out
 })
 
 // ── 流水线预览 ─────────────────────────────────────────────
@@ -97,6 +120,10 @@ async function loadScript() {
     // 每次发布实际用哪种语言，由发布弹窗里的选择决定。
     // 分支/Dockerfile 用表单里的即时值：用户改了配置就能立刻看到脚本变化。
     if (form.defaultBranch.trim()) qs.set('branch', form.defaultBranch.trim())
+    // 工具链覆盖也带上：改完还没保存就能看到脚本里的镜像与命令变化。
+    if (form.buildImage.trim()) qs.set('buildImage', form.buildImage.trim())
+    if (form.buildCommands.trim()) qs.set('buildCommands', form.buildCommands.trim())
+    if (form.buildBaseImage.trim()) qs.set('buildBaseImage', form.buildBaseImage.trim())
     const target = svc.k8sTarget
     if (target) {
       qs.set('targetType', 'k8s')
@@ -163,6 +190,9 @@ watch(
     form.dockerfilePath = svc.dockerfilePath ?? ''
     form.buildArgs = svc.buildArgs ?? ''
     form.gitCredential = ''
+    form.buildImage = svc.buildImage ?? ''
+    form.buildCommands = svc.buildCommands ?? ''
+    form.buildBaseImage = svc.buildBaseImage ?? ''
     scriptOpen.value = false
     script.value = ''
     loadScript()
@@ -178,6 +208,11 @@ async function save() {
       defaultBranch: form.defaultBranch.trim() || 'master',
       dockerfilePath: form.dockerfilePath.trim(),
       buildArgs: form.buildArgs.trim(),
+      // 这三项总是提交：空串表示「清空覆盖、回到工具链默认」，
+      // 否则用户删掉输入框里的内容后无法恢复默认值。
+      buildImage: form.buildImage.trim(),
+      buildCommands: form.buildCommands.trim(),
+      buildBaseImage: form.buildBaseImage.trim(),
     }
     // 凭据留空 = 不修改；输入了才提交。
     if (form.gitCredential.trim()) body.gitCredential = form.gitCredential.trim()
@@ -273,6 +308,45 @@ async function clearCredential() {
             :placeholder="t('serviceBuild.buildArgsPlaceholder')"
           />
           <div class="tiny muted">{{ t('serviceBuild.buildArgsHint') }}</div>
+        </el-form-item>
+
+        <el-form-item :label="t('serviceBuild.buildImage')">
+          <el-select
+            v-model="form.buildImage"
+            filterable
+            allow-create
+            default-first-option
+            clearable
+            style="width: 100%"
+            :placeholder="t('serviceBuild.buildImagePlaceholder')"
+          >
+            <el-option
+              v-for="opt in buildImageOptions"
+              :key="opt.image"
+              :label="`${opt.label} — ${opt.image}`"
+              :value="opt.image"
+            />
+          </el-select>
+          <div class="tiny muted">{{ t('serviceBuild.buildImageHint') }}</div>
+        </el-form-item>
+
+        <el-form-item :label="t('serviceBuild.buildCommands')">
+          <el-input
+            v-model="form.buildCommands"
+            type="textarea"
+            :rows="4"
+            :placeholder="t('serviceBuild.buildCommandsPlaceholder')"
+          />
+          <div class="tiny muted">{{ t('serviceBuild.buildCommandsHint') }}</div>
+        </el-form-item>
+
+        <el-form-item :label="t('serviceBuild.buildBaseImage')">
+          <el-input
+            v-model="form.buildBaseImage"
+            :placeholder="t('serviceBuild.buildBaseImagePlaceholder')"
+            clearable
+          />
+          <div class="tiny muted">{{ t('serviceBuild.buildBaseImageHint') }}</div>
         </el-form-item>
 
         <el-form-item :label="service.hasGitCred ? t('serviceBuild.gitCredConfigured') : t('serviceBuild.gitCredNotConfigured')">

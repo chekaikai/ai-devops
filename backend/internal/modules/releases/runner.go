@@ -189,6 +189,19 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 		Timeout:     3 * time.Minute,
 		GrayWeights: decodeWeights(row.GrayWeights),
 	}
+	if buildSpec != nil {
+		if !strings.HasPrefix(row.CommitSHA, "sha-") {
+			buildSpec.ExpectedCommit = row.CommitSHA
+		}
+		buildSpec.RecordBuild = func(commit, digest string) error {
+			image := buildSpec.Destination + "@" + digest
+			if _, err := r.repo.db.ExecContext(dbctx, "UPDATE releases SET commit_sha=?,image=? WHERE id=?", commit, image, releaseID); err != nil {
+				return err
+			}
+			deployReq.Image = image
+			return nil
+		}
+	}
 	defs := PipelineFor(target.Type, row.SkipBuild)
 	mode := "预演"
 	if !row.DryRun {
@@ -196,12 +209,8 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 	}
 	r.log.Info("发布启动", "releaseId", releaseID, "target", target.Summary(), "mode", mode, "image", deployReq.Image)
 
-	for i := range steps {
-		if ctx.Err() != nil || r.alreadyCancelled(dbctx, releaseID) {
-			r.cancelRemaining(dbctx, releaseID, steps[i:])
-			return ctx.Err()
-		}
-		if err := r.runStep(ctx, dbctx, *row, steps[i], stepEnv{
+	err = r.runStandard(ctx, *row, steps, func() stepEnv {
+		return stepEnv{
 			jenkins:        jenkins,
 			boundJenkins:   bound,
 			serviceKey:     service.Key,
@@ -217,17 +226,16 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 			skipBuild:      row.SkipBuild,
 			registryID:     row.RegistryID,
 			buildSpec:      buildSpec,
-		}); err != nil {
-			// 取消导致的失败不能记成 failed，否则会把 Cancel 已经落好的 cancelled 覆盖掉。
-			if ctx.Err() != nil || r.alreadyCancelled(dbctx, releaseID) {
-				r.cancelRemaining(dbctx, releaseID, steps[i:])
-				return err
-			}
-			r.fail(dbctx, releaseID, steps, err)
+		}
+	})
+	if err != nil {
+		if ctx.Err() != nil || r.alreadyCancelled(dbctx, releaseID) {
+			r.cancelRemaining(dbctx, releaseID, nil)
 			return err
 		}
+		r.fail(dbctx, releaseID, nil, err)
+		return err
 	}
-
 	if r.alreadyCancelled(dbctx, releaseID) {
 		// 构建/部署刚好在取消后完成：保持 cancelled，不改回 success。
 		return nil
@@ -251,49 +259,46 @@ func (r *Runner) Handle(ctx context.Context, job jobs.Job) error {
 
 // RecoverInterrupted 在进程重启后把「执行中被中断」的发布单收敛成可重试的失败态。
 // 这是上一版最痛的问题：不做这一步，单子会永远停在 deploying。
-func (r *Runner) RecoverInterrupted(ctx context.Context, interrupted []jobs.Job) error {
-	const reason = "执行进程重启，任务中断（可重试）"
-
-	for _, job := range interrupted {
-		row, err := r.repo.FindByID(ctx, job.RefID)
+func (r *Runner) RecoverInterrupted(ctx context.Context, job jobs.Job) (string, error) {
+	const reason = "执行租约过期，请核对外部构建与部署结果后重试"
+	status := jobs.StatusFailed
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	changed := false
+	err := r.repo.db.Tx(ctx, func(tx *sql.Tx) error {
+		var current string
+		err := tx.QueryRowContext(ctx, "SELECT status FROM releases WHERE id=? FOR UPDATE", job.RefID).Scan(&current)
+		if err == sql.ErrNoRows {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if row == nil || isTerminal(row.Status) {
-			continue
+		switch current {
+		case StatusSuccess:
+			status = jobs.StatusSucceeded
+			return nil
+		case StatusCancelled:
+			status = jobs.StatusCancelled
+			return nil
+		case StatusRejected, StatusFailed:
+			return nil
 		}
-
-		now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-		failed := StatusFailed
-		if err := r.repo.Update(ctx, row.ID, Patch{
-			Status:        &failed,
-			FailureReason: ptr(reason),
-			FinishedAt:    &now,
-		}); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE releases SET status='failed',failure_reason=?,finished_at=?,updated_at=? WHERE id=?", reason, now, now, job.RefID); err != nil {
 			return err
 		}
-
-		steps, err := r.repo.ListSteps(ctx, row.ID)
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE release_steps SET status='failed',detail=CONCAT(detail,CHAR(10),?),finished_at=? WHERE release_id=? AND status='running'", reason, now, job.RefID); err != nil {
 			return err
 		}
-		for _, step := range steps {
-			switch step.Status {
-			case StepRunning:
-				detail := strings.TrimSpace(step.Detail + "\nERROR: " + reason)
-				_ = r.repo.UpdateStep(ctx, step.ID, StepPatch{Status: ptr(StepFailed), Detail: &detail, FinishedAt: &now})
-			case StepPending:
-				_ = r.repo.UpdateStep(ctx, step.ID, StepPatch{Status: ptr(StepSkipped)})
-			}
-		}
-
-		r.events.Publish(ctx, row.ID, Event{Type: "release.finished", ReleaseID: row.ID, Status: StatusFailed})
-		r.log.Warn("已收敛中断的发布单", "releaseId", row.ID, "version", row.Version)
+		_, err = tx.ExecContext(ctx, "UPDATE release_steps SET status='skipped' WHERE release_id=? AND status='pending'", job.RefID)
+		changed = err == nil
+		return err
+	})
+	if err == nil && changed {
+		r.events.Publish(ctx, job.RefID, Event{Type: "release.finished", Status: StatusFailed})
 	}
-	return nil
+	return status, err
 }
 
-// stepEnv 是执行每一步所需要的上下文，避免每步都去查库。
 type stepEnv struct {
 	jenkins        ports.Jenkins
 	boundJenkins   bool
@@ -409,7 +414,7 @@ func (r *Runner) stepArtifact(ctx context.Context, env stepEnv, write func(strin
 	if err := sleepCtx(ctx, 300*time.Millisecond); err != nil {
 		return err
 	}
-	write("sha256 比对通过，制品完整")
+	write("版本和部署参数检查完成")
 	return sleepCtx(ctx, 200*time.Millisecond)
 }
 

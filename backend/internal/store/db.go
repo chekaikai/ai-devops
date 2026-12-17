@@ -112,6 +112,27 @@ func RedactDSN(dsn string) string {
 	return fmt.Sprintf("%s@%s/%s", cfg.User, cfg.Addr, cfg.DBName)
 }
 
+// WithWriteGuard checks ownership under the same transaction lock as each business write.
+type guardKey struct{}
+type writeGuard func(context.Context, *sql.Tx) error
+
+func WithWriteGuard(ctx context.Context, guard func(context.Context, *sql.Tx) error) context.Context {
+	return context.WithValue(ctx, guardKey{}, writeGuard(guard))
+}
+
+func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if ctx.Value(guardKey{}) == nil {
+		return d.DB.ExecContext(ctx, query, args...)
+	}
+	var result sql.Result
+	err := d.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		result, err = tx.ExecContext(ctx, query, args...)
+		return err
+	})
+	return result, err
+}
+
 // Tx 在一个事务里执行 fn，出错自动回滚。
 // 业务层不需要知道 SQL 细节，只声明「这一段要么全成、要么全不成」。
 func (d *DB) Tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -120,8 +141,13 @@ func (d *DB) Tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
 
+	defer tx.Rollback()
+	if guard, ok := ctx.Value(guardKey{}).(writeGuard); ok {
+		if err := guard(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if err := tx.Commit(); err != nil {

@@ -1,165 +1,216 @@
 package releases
 
-import "strings"
+import (
+	"sort"
+	"strings"
+	"sync"
+)
 
-// toolchain 描述「某一种语言在这次发布里怎么编」。
+// Toolchain 描述「某一种语言怎么编」。
 //
-// 为什么按语言分模板：Java 用 Maven、Node 用 npm、Go 用 go build、Python 用 pip，
-// 四者的编译容器、编译命令、产物位置、运行镜像基础镜像全都不一样。硬塞进同一个
-// Pod agent 模板里，最后只能写成一堆 if/else；不如让服务显式声明语言，
-// 每种语言输出一份通用、可复制、贴进 Jenkins 就能跑的 Jenkinsfile。
-//
-// 语言存在 services.runtime 列（复用，不新增列）：它原本就是「服务用什么跑」，
-// 现在同时决定「用什么编」。服务构建配置弹窗里叫「语言」。
-type toolchain struct {
-	// Language 归一化后的标识，用于校验与展示判断。
+// 这张表由「构建工具链」页面维护、存在数据库里，不再写死在代码里：
+// 同一个环境里 Java 8 和 Java 17、Node 16 和 Node 20 往往同时存在，
+// 版本只能由管理员按项目调整，不能靠改代码重新发版。
+type Toolchain struct {
+	ID string
+	// Language 是唯一标识，同时写进 services.runtime，用于服务选语言。
 	Language string
 	// Label 给人看的名字，进脚本注释与界面下拉。
 	Label string
 	// Container 是该语言在 Pod agent 里的编译容器名。
 	Container string
-	// Image 是编译容器镜像，相对 ciRegistry()（即 <harbor>/demo），不含仓库地址。
+	// Image 是编译容器镜像。存完整引用（可含仓库地址），空表示这套语言不做编译。
 	Image string
 	// CompileCmds 是在编译容器里按顺序执行的命令。
 	CompileCmds []string
 	// ArtifactCheck 是编译后检查产物的命令，写进脚本方便失败时定位。
 	ArtifactCheck string
-	// BaseImage 是 Dockerfile 的 BASE_IMAGE 兜底，同样相对 ciRegistry()。
-	// 内网构建机没有外网，不兜这个底就会去拉公网基础镜像直到超时。
+	// BaseImage 是 Dockerfile 的 BASE_IMAGE 兜底，随语言版本一起调整。
 	BaseImage string
+	// CacheImage 是 Kaniko 缓存层镜像，留空则不启用缓存。
+	CacheImage string
 	// BuildNote 是这种语言的分工说明，进脚本头部注释。
 	BuildNote string
+	// Sort 决定界面与脚本里的顺序。
+	Sort int
+	// Enabled 为 false 时不参与新服务的语言选择，但存量服务仍可解析。
+	Enabled bool
 }
 
-// toolchains 是支持的语言清单，顺序即界面下拉顺序。
+var (
+	toolchainMu     sync.RWMutex
+	toolchainByLang = map[string]Toolchain{}
+	toolchainSorted []Toolchain
+)
+
+// SetToolchains 用数据库里的配置整体替换内存注册表。
 //
-// 镜像全部放在 Harbor 的 demo 项目下、以 ci- 开头，构成一套自洽的工具链：
-// 同一台内网 Harbor、同一套命名，换语言只换容器与命令，不换构建机制。
-var toolchains = []toolchain{
-	{
-		Language:      "java",
-		Label:         "Java (Maven)",
-		Container:     "maven",
-		Image:         "ci-maven:3.9-temurin-17",
-		BaseImage:     "ci-jre:17",
-		CompileCmds:   []string{"mvn -B -ntp clean package -DskipTests"},
-		BuildNote:     "Maven 编译打包，产物 jar 留在 workspace；运行镜像基于 ci-jre。",
-		ArtifactCheck: "ls -lh */target/*.jar 2>/dev/null || ls -lh target/*.jar 2>/dev/null || true",
-	},
-	{
-		Language:  "node",
-		Label:     "Node (npm)",
-		Container: "node",
-		Image:     "ci-node:20",
-		BaseImage: "ci-nginx:1.27",
-		// 两条兜底都是为了把失败说清楚，而不是把 npm 的原始报错甩给用户：
-		// 1) 根目录没有 package.json —— 多半是语言选错了（Maven/Go 仓库当成了前端），
-		//    npm 这时只会回一句 EUSAGE，看不出真正原因；
-		// 2) 没有 lockfile —— 不少仓库不提交 package-lock.json，硬跑 npm ci 直接退出，
-		//    有 lockfile 才用 npm ci（可复现），否则退回 npm install。
-		CompileCmds: []string{
-			`if [ ! -f package.json ]; then echo "!! 仓库根目录没有 package.json：语言可能选错（Maven/Go 仓库请选对应语言），或前端在子目录"; exit 1; fi`,
-			`if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then npm ci --no-audit --no-fund; else echo "!! 未提交 package-lock.json，改用 npm install（依赖版本不可复现）"; npm install --no-audit --no-fund; fi`,
-			// 构建脚本不一定叫 build：RuoYi 系列的前端只有 build:prod / build:stage，
-			// 直接写死 npm run build 会以 "Missing script: build" 收场。
-			// 这里先试标准名，失败再退到 build:prod（不丢弃第一段错误，方便对照）。
-			`if npm run build; then :; else echo "!! package.json 里没有 build 脚本，改用 build:prod"; npm run build:prod; fi`,
-		},
-		BuildNote:     "npm 安装依赖并构建，产物 dist 留在 workspace；运行镜像基于 ci-nginx（静态文件服务）。",
-		ArtifactCheck: "ls -lh dist 2>/dev/null || true",
-	},
-	{
-		Language:      "python",
-		Label:         "Python (pip)",
-		Container:     "python",
-		Image:         "ci-python:3.12",
-		BaseImage:     "ci-python:3.12",
-		CompileCmds:   []string{"pip install --no-cache-dir -r requirements.txt"},
-		BuildNote:     "pip 安装依赖并做字节码预编译；运行镜像基于同一套 ci-python，保证依赖版本一致。",
-		ArtifactCheck: "python -m compileall -q . > /dev/null && echo 'bytecode ok'",
-	},
-	{
-		Language:      "go",
-		Label:         "Go (go build)",
-		Container:     "go",
-		Image:         "ci-golang:1.23",
-		BaseImage:     "ci-alpine:3.20",
-		CompileCmds:   []string{"go build -trimpath -o bin/app ./..."},
-		BuildNote:     "go build 输出静态二进制到 bin/app；运行镜像基于 ci-alpine，只装二进制。",
-		ArtifactCheck: "ls -lh bin 2>/dev/null || true",
-	},
-	{
-		Language:      "other",
-		Label:         "其他 (Makefile)",
-		Container:     "build",
-		Image:         "ci-build-tools:1",
-		BaseImage:     "ci-alpine:3.20",
-		CompileCmds:   []string{"make build"},
-		BuildNote:     "通用构建镜像，按仓库 Makefile 执行 make build；Dockerfile 自行决定产物形态。",
-		ArtifactCheck: "ls -lh 2>/dev/null | head -20",
-	},
-}
-
-// NormalizeLanguage 把用户填的各种写法收敛成 toolchain.Language。
-// 空值按 java 处理：存量服务都是 Java，保持旧行为不变。
-func NormalizeLanguage(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "java", "maven", "spring", "springboot", "jdk", "":
-		return "java"
-	case "node", "nodejs", "npm", "vue", "react", "frontend", "web":
-		return "node"
-	case "python", "py", "django", "flask", "fastapi":
-		return "python"
-	case "go", "golang":
-		return "go"
-	default:
-		return "other"
+// 启动时调用一次，之后每次在界面上增删改都重新调用：
+// 读多写少，用整表替换避免逐条增量维护导致状态不一致。
+func SetToolchains(list []Toolchain) {
+	byLang := make(map[string]Toolchain, len(list))
+	sorted := make([]Toolchain, 0, len(list))
+	for _, tc := range list {
+		key := strings.ToLower(strings.TrimSpace(tc.Language))
+		if key == "" || strings.TrimSpace(tc.Image) == "" {
+			continue
+		}
+		tc.Language = key
+		if strings.TrimSpace(tc.Container) == "" {
+			tc.Container = key
+		}
+		byLang[key] = tc
+		if tc.Enabled {
+			sorted = append(sorted, tc)
+		}
 	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Sort != sorted[j].Sort {
+			return sorted[i].Sort < sorted[j].Sort
+		}
+		return sorted[i].Language < sorted[j].Language
+	})
+
+	toolchainMu.Lock()
+	toolchainByLang = byLang
+	toolchainSorted = sorted
+	toolchainMu.Unlock()
 }
 
-// ValidLanguage 判断语言是否在支持清单里（含各种别名写法）。
+// Toolchains 返回启用中的工具链，顺序即界面下拉顺序。
+func Toolchains() []Toolchain {
+	toolchainMu.RLock()
+	defer toolchainMu.RUnlock()
+	out := make([]Toolchain, len(toolchainSorted))
+	copy(out, toolchainSorted)
+	return out
+}
+
+// ToolchainFor 按语言取工具链，语言可以是别名（maven → java）。
+func ToolchainFor(language string) (Toolchain, bool) {
+	key := NormalizeLanguage(language)
+	toolchainMu.RLock()
+	defer toolchainMu.RUnlock()
+	tc, ok := toolchainByLang[key]
+	return tc, ok
+}
+
+// languageAliases 把用户的各种写法收敛到注册表里的语言标识。
+// 注册表里的自定义语言优先于别名，管理员可以新增 java8 这类独立条目。
+var languageAliases = map[string]string{
+	"maven": "java", "spring": "java", "springboot": "java", "jdk": "java",
+	"nodejs": "node", "npm": "node", "vue": "node", "react": "node", "frontend": "node", "web": "node",
+	"py": "python", "django": "python", "flask": "python", "fastapi": "python",
+	"golang": "go",
+	"make":   "other", "makefile": "other",
+}
+
+// NormalizeLanguage 把用户填的各种写法收敛成注册表里的语言标识。
+// 空值优先取 java：存量服务都是 Java，保持旧行为不变。
+func NormalizeLanguage(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return defaultLanguage()
+	}
+
+	toolchainMu.RLock()
+	_, exact := toolchainByLang[s]
+	toolchainMu.RUnlock()
+	if exact {
+		return s
+	}
+
+	if canonical, ok := languageAliases[s]; ok {
+		return canonical
+	}
+	return "other"
+}
+
+// ValidLanguage 判断语言是否可用：要么是已注册的语言，要么是能落到已注册语言的别名。
 func ValidLanguage(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
 		return true // 空 = 取默认值
 	}
-	switch s {
-	case "java", "maven", "spring", "springboot", "jdk",
-		"node", "nodejs", "npm", "vue", "react", "frontend", "web",
-		"python", "py", "django", "flask", "fastapi",
-		"go", "golang", "other", "make", "makefile":
+	if _, ok := ToolchainFor(s); ok {
 		return true
 	}
-	return false
+	canonical, ok := languageAliases[s]
+	if !ok {
+		return false
+	}
+	_, ok = ToolchainFor(canonical)
+	return ok
 }
 
-// toolchainFor 按语言取工具链。未知语言落到 other，不静默当 Java：
-// 把 Python 项目按 Maven 编，报错信息会指向完全无关的地方。
-func toolchainFor(language string) toolchain {
-	key := NormalizeLanguage(language)
-	for _, tc := range toolchains {
-		if tc.Language == key {
-			return tc
+// defaultLanguage 返回注册表里排在第一位的语言，空配置时兜底为 other。
+func defaultLanguage() string {
+	toolchainMu.RLock()
+	defer toolchainMu.RUnlock()
+	if len(toolchainSorted) > 0 {
+		return toolchainSorted[0].Language
+	}
+	return "other"
+}
+
+// toolchainFor 按语言取工具链；取不到时返回零值，调用方据此跳过编译。
+func toolchainFor(language string) Toolchain {
+	if tc, ok := ToolchainFor(language); ok {
+		return tc
+	}
+	return Toolchain{Language: NormalizeLanguage(language)}
+}
+
+// WithOverrides 应用服务级的构建覆盖。
+//
+// 粒度到服务是因为版本差异来自项目本身：同一个 Java 语言，A 服务用 8、B 服务用 17，
+// 只改全局默认解决不了。留空的字段继续用工具链默认值。
+func (t Toolchain) WithOverrides(image string, commands []string, baseImage string) Toolchain {
+	if v := strings.TrimSpace(image); v != "" {
+		t.Image = v
+	}
+	if len(commands) > 0 {
+		t.CompileCmds = commands
+	}
+	if v := strings.TrimSpace(baseImage); v != "" {
+		t.BaseImage = v
+	}
+	return t
+}
+
+// SplitCommands 把界面上的「每行一条命令」拆成命令列表，空行忽略。
+//
+// 命令落库时按行存：平台内构建会把它们用 && 串起来交给 sh -c，
+// 所以每行必须是能独立执行的单行命令（条件分支请写成 xxx; then ...; fi 的单行形式）。
+func SplitCommands(raw string) []string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	out := make([]string, 0, 4)
+	for _, line := range strings.Split(raw, "\n") {
+		if v := strings.TrimSpace(line); v != "" {
+			out = append(out, v)
 		}
 	}
-	return toolchains[len(toolchains)-1]
+	return out
 }
 
 // CompileCommands 返回平台内构建（Kaniko Job 的 compile initContainer）要执行的命令。
 //
-// 为什么要导出：Jenkinsfile 预览和平台内构建必须说同一件事。以前两处各写一份
+// 为什么统一从这里出：Jenkinsfile 预览和平台内构建必须说同一件事。以前两处各写一份
 // 命令，改了 npm 的兜底逻辑却只改了一边，用户看到的脚本和实际跑的就对不上了。
-//
-// Java 的 ci-settings 判断写进 shell：有没有 .mvn/ci-settings.xml 要 clone 之后才知道，
-// 生成命令时还看不见仓库内容。
 func CompileCommands(language string) []string {
 	tc := toolchainFor(language)
-	if tc.Language == "java" {
-		return []string{
-			`if [ -f .mvn/ci-settings.xml ]; then ` +
-				`mvn -B -ntp -s .mvn/ci-settings.xml clean package -DskipTests; ` +
-				`else mvn -B -ntp clean package -DskipTests; fi`,
-		}
-	}
-	return tc.CompileCmds
+	out := make([]string, len(tc.CompileCmds))
+	copy(out, tc.CompileCmds)
+	return out
+}
+
+// BaseImageFor 返回该语言的 BASE_IMAGE 兜底值。
+func BaseImageFor(language string) string {
+	return toolchainFor(language).BaseImage
+}
+
+// CacheImageFor 返回该语言的 Kaniko 缓存层镜像。
+func CacheImageFor(language string) string {
+	return toolchainFor(language).CacheImage
 }

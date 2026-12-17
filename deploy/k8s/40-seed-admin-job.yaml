@@ -35,4 +35,7 @@ spec:
             - name: BOOTSTRAP_ADMIN_NAME
               value: "平台管理员"
             - name: BOOTSTRAP_ADMIN_PASSWORD
-              value: "Admin@12345"
+              valueFrom:
+                secretKeyRef:
+                  name: ops-bootstrap-admin
+                  key: password

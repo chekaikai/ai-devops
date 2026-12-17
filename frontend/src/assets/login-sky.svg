@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="460" viewBox="0 0 680 460">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#c6eaff"/>
+      <stop offset=".16" stop-color="#77c6ff" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#3384ff" stop-opacity="0"/>
+    </radialGradient>
+    <g id="star">
+      <circle r="10" fill="url(#halo)"/>
+      <path d="M-5 0Q0 .4 0-6Q0 .4 5 0Q0-.4 0 6Q0-.4-5 0" fill="#e6f8ff"/>
+    </g>
+  </defs>
+  <g fill="none" stroke="#acd6ff" stroke-linecap="round">
+    <path opacity=".45" stroke-width="1.5" d="M27 116h0M168 33h0M241 85h0M382 15h0M561 122h0M635 64h0M128 214h0M318 152h0M467 242h0M610 299h0M214 370h0M45 405h0M316 430h0M522 346h0M408 389h0M74 291h0M668 443h0"/>
+    <path opacity=".35" d="M88 58h0M171 157h0M486 59h0M408 177h0M578 201h0M274 202h0M357 311h0M158 277h0M291 336h0M493 429h0M558 389h0M236 412h0M98 391h0M30 231h0M631 162h0M445 278h0M307 51h0M534 16h0M155 387h0M397 103h0M80 134h0"/>
+    <path opacity=".78" stroke-width="2.2" d="M64 177h0M357 74h0M265 271h0M598 413h0M663 218h0M135 344h0M490 155h0"/>
+  </g>
+  <use href="#star" x="194" y="113"/>
+  <use href="#star" transform="translate(545 267) scale(.72)"/>
+</svg>

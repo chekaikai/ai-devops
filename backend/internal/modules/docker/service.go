@@ -514,6 +514,30 @@ func (s *Service) PruneImages(ctx context.Context, id string, actor identity.Use
 	return strings.TrimSpace(out), nil
 }
 
+// DeployHost 给流水线部署提供 Docker 主机的 SSH 连接参数（密码只在内存中）。
+// 支持按 ID、环境名称或 IP 解析。
+func (s *Service) DeployHost(ctx context.Context, ref string) (name, ip string, creds connectivity.Credentials, err error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", "", connectivity.Credentials{}, apperr.NotFound("Docker 环境")
+	}
+	if row, findErr := s.repo.FindByID(ctx, ref); findErr == nil {
+		c, cerr := s.credentials(row)
+		return row.Name, row.IP, c, cerr
+	}
+	rows, listErr := s.repo.List(ctx)
+	if listErr != nil {
+		return "", "", connectivity.Credentials{}, listErr
+	}
+	for _, row := range rows {
+		if row.Name == ref || row.IP == ref {
+			c, cerr := s.credentials(row)
+			return row.Name, row.IP, c, cerr
+		}
+	}
+	return "", "", connectivity.Credentials{}, apperr.NotFound("Docker 环境 " + ref)
+}
+
 // ── 内部工具 ────────────────────────────────────────────────
 
 // run 通过 SSH 在远端执行 docker 命令。统一 30 秒超时，避免一台失联机器拖住整个请求。

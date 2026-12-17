@@ -1,9 +1,79 @@
 package releases
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
+
+// TestMain 装一份工具链夹具再跑测试。
+//
+// 编译镜像与编译命令已经从代码搬到数据库（「构建工具链」页面），
+// 所以渲染结果取决于数据库里的配置；测试显式装一份同形的数据，
+// 既覆盖了「配置驱动」这条主链路，也不让测试依赖某个 MySQL 实例。
+func TestMain(m *testing.M) {
+	SetToolchains(templateToolchains())
+	os.Exit(m.Run())
+}
+
+// templateToolchains 与 SQL 里 build_toolchains 的初始数据同形。
+// 编译命令的约束（每行一条、平台内构建用 && 串起来执行）由 SplitCommands 保证，
+// 因此 Java 的 ci-settings 条件分支要写成单行 if/then/else/fi。
+func templateToolchains() []Toolchain {
+	return []Toolchain{
+		{
+			ID: "tc-java", Language: "java", Label: "Java (Maven)", Container: "maven",
+			Image: "ci-maven:3.9-temurin-17",
+			CompileCmds: []string{
+				"if [ -f .mvn/ci-settings.xml ]; then mvn -B -ntp -s .mvn/ci-settings.xml clean package -DskipTests; else mvn -B -ntp clean package -DskipTests; fi",
+			},
+			ArtifactCheck: "ls -lh */target/*.jar 2>/dev/null || ls -lh target/*.jar 2>/dev/null || true",
+			BaseImage:     "ci-jre:17",
+			BuildNote:     "Maven 编译打包，产物 jar 留在 workspace；运行镜像基于 ci-jre。",
+			Sort:          10, Enabled: true,
+		},
+		{
+			ID: "tc-node", Language: "node", Label: "Node (npm)", Container: "node",
+			Image: "ci-node:20",
+			CompileCmds: []string{
+				`if [ ! -f package.json ]; then echo "!! 仓库根目录没有 package.json：语言可能选错，或前端在子目录"; exit 1; fi`,
+				"if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi",
+				"if npm run build; then :; else npm run build:prod; fi",
+			},
+			ArtifactCheck: "ls -lh dist 2>/dev/null || true",
+			BaseImage:     "ci-nginx:1.27",
+			BuildNote:     "npm 安装依赖并构建，产物 dist 留在 workspace；运行镜像基于 ci-nginx。",
+			Sort:          20, Enabled: true,
+		},
+		{
+			ID: "tc-python", Language: "python", Label: "Python (pip)", Container: "python",
+			Image:         "ci-python:3.12",
+			CompileCmds:   []string{"pip install --no-cache-dir -r requirements.txt"},
+			ArtifactCheck: `python -m compileall -q . > /dev/null && echo "bytecode ok"`,
+			BaseImage:     "ci-python:3.12",
+			BuildNote:     "pip 安装依赖并做字节码预编译；运行镜像基于同一套 ci-python。",
+			Sort:          30, Enabled: true,
+		},
+		{
+			ID: "tc-go", Language: "go", Label: "Go (go build)", Container: "go",
+			Image:         "ci-golang:1.23",
+			CompileCmds:   []string{"go build -trimpath -o bin/app ./..."},
+			ArtifactCheck: "ls -lh bin 2>/dev/null || true",
+			BaseImage:     "ci-alpine:3.20",
+			BuildNote:     "go build 输出静态二进制到 bin/app；运行镜像基于 ci-alpine。",
+			Sort:          40, Enabled: true,
+		},
+		{
+			ID: "tc-other", Language: "other", Label: "其他 (Makefile)", Container: "build",
+			Image:         "ci-build-tools:1",
+			CompileCmds:   []string{"make build"},
+			ArtifactCheck: "ls -lh 2>/dev/null | head -20",
+			BaseImage:     "ci-alpine:3.20",
+			BuildNote:     "通用构建镜像，按仓库 Makefile 执行 make build。",
+			Sort:          50, Enabled: true,
+		},
+	}
+}
 
 func TestScriptK8sMatchesStages(t *testing.T) {
 	script := Script(ScriptInput{
@@ -304,5 +374,36 @@ func TestJavaCompileCommandsSettingsFallback(t *testing.T) {
 	}
 	if !strings.Contains(joined, "else mvn -B -ntp clean package") {
 		t.Errorf("java 编译命令缺少无 ci-settings 时的兜底：%s", joined)
+	}
+}
+
+// 服务级覆盖要真的顶掉工具链默认值，且完整镜像地址（含 /）不再加 Harbor 前缀。
+// 这条是「同一个 Java，A 服务用 8、B 服务用 17」的落地保证。
+func TestServiceBuildOverrides(t *testing.T) {
+	script := Script(ScriptInput{
+		ServiceKey: "legacy-erp", Runtime: "java", Env: "test", TargetType: "k8s",
+		Version: "v1.0.0", Branch: "master", Namespace: "test", Deployment: "legacy-erp",
+		Container: "app", ImageRepo: "192.168.0.102/demo/legacy-erp",
+		BuildImage:     "192.168.2.102/demo/ci-maven:3.9-temurin-8",
+		BuildCommands:  "mvn -B -ntp clean package -DskipTests",
+		BuildBaseImage: "192.168.2.102/demo/ci-jre:8",
+	})
+
+	for _, want := range []string{
+		"    - name: maven\n",
+		"image: 192.168.2.102/demo/ci-maven:3.9-temurin-8\n",
+		"mvn -B -ntp clean package -DskipTests\n",
+		"--build-arg=BASE_IMAGE='192.168.2.102/demo/ci-jre:8'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("服务级覆盖未生效，缺少 %q\n---\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "ci-settings") {
+		t.Errorf("覆盖了编译命令就不该再出现工具链默认命令\n%s", script)
+	}
+	// 完整地址不能被再拼一次 ciRegistry()，否则会变成 .../demo/192.168.2.102/...
+	if strings.Contains(script, "${ciRegistry()}/192.168.2.102") {
+		t.Errorf("完整镜像地址被重复加了 Harbor 前缀\n%s", script)
 	}
 }
